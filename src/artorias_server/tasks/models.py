@@ -67,7 +67,11 @@ class StepSpec(PlanObject):
     wait_for: list[Wait] = Field(default_factory=list)
 
 
+from artorias_server.work.models import WorkProposal
+
+
 class Item(PlanObject):
+    work_proposal: WorkProposal | None = None
     key: Text
     relation: Literal["new", "continue", "refine", "followup"] = "new"
     task_id: str | None = None

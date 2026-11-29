@@ -259,6 +259,18 @@ class DeepAgentRuntime:
                     work_budget = WorkBudget(self.store,plan['id'],attempt,tools)
                     middleware.insert(-2,work_budget)
                     start_revision = self.store.query('SELECT revision FROM analyses WHERE id=?',(analysis.id,))[0]['revision']
+        from artorias_server.work.general import Execution, SliceEnded, StepBudgetEnded
+        general = None
+        if run.get('step_key') and not analysis_plan:
+            general = Execution(self.store, run)
+            thread_id = 'unit:' + general.unit['id'] + (':combine' if general.unit['name']=='root' and general.unit['dependencies']!='[]' else '')
+            if general.unit['name'] != 'root':
+                tools = [t for t in tools if t.name != 'finish_step']
+            tools.extend(general.control_tools())
+            middleware.append(general)
+            deps = json.loads(general.unit['dependencies'])
+            messages.append({'role':'system','content': '独立调度可减少重做或上下文时可调用 propose_work_plan。子单元只调用 finish_work_unit 交付，root 调用 finish_step。当前单元：' + json.dumps([general.unit['name'],general.unit['goal'],{k:general.results[k] for k in deps}],ensure_ascii=False)})
+            emit('work.execution.started', dict(step_id=general.step, unit_id=general.unit['id'], execution_run_id=general.id))
         async with self.checkpoint_provider.open() as saver:
             internal_files=FilesystemMiddleware(
                 tools=['read_file'],
@@ -288,6 +300,8 @@ class DeepAgentRuntime:
             from langgraph.types import Command
             config={'configurable':{'thread_id':thread_id},'recursion_limit':200}
             payload=Command(resume=run['decision']) if run.get('decision') else {'messages':messages}
+            if general and general.unit['resume_graph'] and not run.get('decision'):
+                payload = None
             seen_calls=set()
             seen_results=set()
             if run.get('decision'):
@@ -351,6 +365,16 @@ class DeepAgentRuntime:
                             seen_results.add(msg.tool_call_id)
                             if msg.tool_call_id not in detailed_results:
                                 yield 'tool.result',{'call_id':msg.tool_call_id,'name':msg.name,'status':msg.status,'content':msg.content}
+            except (SliceEnded, StepBudgetEnded) as boundary:
+                with self.store.tx() as db:
+                    db.execute("UPDATE execution_units SET resume_graph=1 WHERE id=?", (general.unit['id'],))
+                if isinstance(boundary, StepBudgetEnded):
+                    general.close('paused_budget')
+                    yield 'execution.pause', {'step_id':general.step,'step_key':run['step_key']}
+                    return
+                general.close('yielded')
+                yield 'execution.requeue', {'step_key':run['step_key']}
+                return
             except LocationReady:
                 pass
             except WorkUnitReady:
@@ -414,6 +438,10 @@ class DeepAgentRuntime:
                 emit('runtime.graph_metrics', dict(
                     metrics, thread_id=thread_id, invocation_id=invocation_id, graph_steps=len(steps),
                 ))
+            if general and general.changed:
+                general.close('completed')
+                yield 'execution.requeue', {'step_key':run['step_key']}
+                return
             state=await agent.aget_state(config)
             pending=[i for task in state.tasks for i in task.interrupts]
             if pending:
@@ -423,6 +451,10 @@ class DeepAgentRuntime:
                     for i in pending
                 ]}
                 return
+            if general:
+                general.close('completed')
+                if general.unit['name'] != 'root':
+                    raise ValueError('子单元缺少 finish_work_unit 交付')
             if location:
                 location_state = location.state()
                 selection = location_state.get('selection')

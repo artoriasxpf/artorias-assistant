@@ -23,6 +23,17 @@ class Scheduler:
         try:
             async with aclosing(self.runtime.execute(run)) as events:
                 async for kind,payload in events:
+                    if kind=='execution.pause':
+                        with self.store.tx() as db:
+                            db.execute('UPDATE execution_limits SET paused=1,generation=generation+1 WHERE step_id=?',(payload['step_id'],))
+                            db.execute("UPDATE runs SET status='work_waiting' WHERE id=?",(run['id'],))
+                            db.execute("UPDATE jobs SET status='done' WHERE run=?",(run['id'],))
+                            db.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)",(run['session'],run['id'],kind,json.dumps(payload)))
+                        return
+                    if kind=='execution.requeue':
+                        with self.store.tx() as db:
+                            self.store.requeue_step(db,run['id'],payload['step_key'])
+                        return
                     if kind=='work.idle':
                         with self.store.tx() as db:
                             if db.execute("SELECT 1 FROM work_plans WHERE run=? AND status='running'", (run['id'],)).fetchone():

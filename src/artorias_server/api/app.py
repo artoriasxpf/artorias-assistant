@@ -104,6 +104,27 @@ def create_http_app(data,store,scheduler=None, *, workspace_registry=None, web_r
         with store.tx() as db:
             return resume(db,sid,text,body.request_key,workspace['id'],pid,body.generation,body.additional_calls)
 
+    @app.get('/api/sessions/{sid}/execution-steps/paused')
+    def paused_execution_steps(sid: str):
+        store.require(sid)
+        return store.query("""SELECT s.id,s.origin_run,s.step_key,l.generation,l.call_limit
+            FROM execution_steps s JOIN execution_limits l ON l.step_id=s.id
+            JOIN runs r ON r.id=s.origin_run WHERE r.session=? AND r.status='work_waiting'
+            AND l.paused=1""",(sid,))
+
+    @app.post('/api/sessions/{sid}/execution-steps/{step_id}/resume')
+    def resume_execution(sid: str, step_id: str, body: WorkResume):
+        with store.tx() as db:
+            row = db.execute("""SELECT s.origin_run,s.step_key FROM execution_steps s
+                JOIN runs r ON r.id=s.origin_run JOIN execution_limits l ON l.step_id=s.id
+                WHERE s.id=? AND r.session=? AND r.status='work_waiting' AND l.paused=1
+                AND l.generation=?""",(step_id,sid,body.generation)).fetchone()
+            if not row or body.additional_calls <= 0:
+                raise ValueError('需要当前暂停版本与正数追加额度')
+            db.execute('UPDATE execution_limits SET paused=0,call_limit=call_limit+? WHERE step_id=?',(body.additional_calls,step_id))
+            store.requeue_step(db,row['origin_run'],row['step_key'])
+            return {'id':row['origin_run'],'step_id':step_id}
+
     @app.get('/api/sessions/{sid}/timeline')
     def timeline(sid: str, before: int | None = Query(default=None, ge=1),
                  limit: int = Query(default=1, ge=1, le=10)):

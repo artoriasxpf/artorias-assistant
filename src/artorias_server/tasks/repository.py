@@ -129,6 +129,7 @@ class TaskRepository:
     def deliver(self, run, step, result, evidence, verdicts, *, analysis_result=None):
         with self.store.tx() as c:
             status = deliver_result(c, self.search, run, step, result, evidence, verdicts)
+            c.execute("UPDATE execution_units SET status='done',result=? WHERE name='root' AND step_id IN (SELECT id FROM execution_steps WHERE origin_run=? AND step_key=?)",(result.final_text,run['id'],step['key']))
             if step['status']=='waiting':
                 c.execute('DELETE FROM decisions WHERE run=?',(run['id'],))
             plan = c.execute('SELECT * FROM work_plans WHERE run=? AND step_key=?',(run['id'],step['key'])).fetchone()
