@@ -60,3 +60,13 @@ def finish_message(text):
             }
         ],
     )
+
+
+async def drive_scheduler(scheduler, first):
+    run = first
+    for _ in range(100):
+        if run is None:
+            return
+        await scheduler.execute(run)
+        run = scheduler.store.claim()
+    raise AssertionError('Scheduler did not quiesce')

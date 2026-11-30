@@ -123,8 +123,8 @@ def test_request_budget_preserves_pending_batch_with_newer_tool_result():
         ]
 
     pending = exchange('read', 'project_read', '原始正文' * 200, protected=True)
-    history = exchange('history', 'read_analysis_notes', '旧内容' * 2000)
-    latest = exchange('next', 'read_analysis_notes', '新笔记')
+    history = exchange('history', 'read_work_unit_result', '旧内容' * 2000)
+    latest = exchange('next', 'read_work_unit_result', '新笔记')
     fitted = _fit_messages([*history, *pending, *latest], {}, 5000)
     assert _size({'messages': [message.model_dump() for message in fitted]}) <= 5000
     assert all(message in fitted for message in pending)

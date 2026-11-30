@@ -1,3 +1,4 @@
+from task_fixtures import drive_scheduler
 import asyncio
 import json
 
@@ -42,7 +43,7 @@ def review_run(tmp_path):
 
     runtime = TaskRuntime(tmp_path, store, Engine(), planner)
     scheduler = Scheduler(store, runtime)
-    asyncio.run(scheduler.execute(run))
+    asyncio.run(drive_scheduler(scheduler, run))
     pending = store.query("""SELECT r.id,a.criterion_version,a.evidence_version FROM task_review_requests r
         JOIN task_criterion_assessments a ON a.id=r.assessment_id WHERE a.criterion_id='layout'""")[
         0
@@ -65,7 +66,7 @@ def test_review_gate_survives_restart_and_repeated_decision(tmp_path, choice):
     assert decide(*args, decision) == decide(*args, decision)
     resumed = store.claim()
     assert resumed["id"] == run["id"]
-    asyncio.run(scheduler.execute(resumed))
+    asyncio.run(drive_scheduler(scheduler, resumed))
     assert calls == (
         ["preview", "other", "final"] if choice == "accept" else ["preview", "other"]
     )

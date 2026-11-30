@@ -62,5 +62,8 @@ class ContextBuilder:
             size=len(json.dumps(record,ensure_ascii=False))
             if essential+size+100>self.budget: continue
             essential+=size+100; used.add(m['id']);body['history'].append(record)
-        with store.tx() as c:c.execute('INSERT INTO context_snapshots(run,key,body) VALUES(?,?,?)',(run['id'],step['key'],json.dumps(body,ensure_ascii=False)))
-        return body
+        with store.tx() as c:
+            c.execute('INSERT OR IGNORE INTO context_snapshots(run,key,body) VALUES(?,?,?)',
+                      (run['id'], step['key'], json.dumps(body, ensure_ascii=False)))
+            return json.loads(c.execute('SELECT body FROM context_snapshots WHERE run=? AND key=?',
+                                        (run['id'], step['key'])).fetchone()[0])

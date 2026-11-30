@@ -1,110 +1,108 @@
+"""Local scheduler with a bounded coroutine pool for work-unit attempts."""
 import asyncio
 import json
+import os
 from contextlib import aclosing
 
+from artorias_server.work import repository as work
+
+
 class Scheduler:
-    """Single local worker; replace queue/lease adapter before running multiple processes."""
-    def __init__(self,store,runtime):self.store,self.runtime=store,runtime;self.active={}
+    def __init__(self, store, runtime):
+        self.store, self.runtime = store, runtime
+        self.active = {}
+
     async def loop(self):
         self.store.recover()
+        workers = max(1, int(os.getenv('ARTORIAS_RUNTIME_WORKERS', '4')))
+        async with asyncio.TaskGroup() as group:
+            for _ in range(workers):
+                group.create_task(self._worker())
+
+    async def _worker(self):
         while True:
-            run=self.store.claim()
-            if not run:await asyncio.sleep(.2);continue
-            task=asyncio.create_task(self.execute(run));self.active[run['id']]=task
-            try:await task
+            run = self.store.claim()
+            if run is None:
+                await asyncio.sleep(.15)
+                continue
+            key = run.get('unit_id', run['id'])
+            task = asyncio.create_task(self.execute(run))
+            self.active[key] = (run['id'], task)
+            try:
+                await task
             except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():raise
-            finally:self.active.pop(run['id'],None)
-    async def execute(self,run):
-        self.store.emit(run['session'],run['id'],'run.started',{})
-        final=''
-        approval=None
-        suspension=None
+                if asyncio.current_task().cancelling():
+                    raise
+            finally:
+                self.active.pop(key, None)
+
+    async def execute(self, run):
+        if run.get('unit_id'):
+            try:
+                await self.runtime.execute_unit(run)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                with self.store.tx() as db:
+                    work.finish(db, run, 'fail', {'reason': str(error)[:1000]})
+            return
+
+        # The request run groups messages and events. It orchestrates TaskSteps
+        # and produces the final reply after independently scheduled units settle.
+        self.store.emit(run['session'], run['id'], 'run.started', {})
+        final = ''
+        approval = None
         try:
-            async with aclosing(self.runtime.execute(run)) as events:
-                async for kind,payload in events:
-                    if kind=='execution.pause':
-                        with self.store.tx() as db:
-                            db.execute('UPDATE execution_limits SET paused=1,generation=generation+1 WHERE step_id=?',(payload['step_id'],))
-                            db.execute("UPDATE runs SET status='work_waiting' WHERE id=?",(run['id'],))
-                            db.execute("UPDATE jobs SET status='done' WHERE run=?",(run['id'],))
-                            db.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)",(run['session'],run['id'],kind,json.dumps(payload)))
-                        return
-                    if kind=='execution.requeue':
-                        with self.store.tx() as db:
-                            self.store.requeue_step(db,run['id'],payload['step_key'])
-                        return
-                    if kind=='work.idle':
-                        with self.store.tx() as db:
-                            if db.execute("SELECT 1 FROM work_plans WHERE run=? AND status='running'", (run['id'],)).fetchone():
-                                db.execute("UPDATE runs SET status='queued' WHERE id=?",(run['id'],))
-                                db.execute("UPDATE jobs SET status='queued' WHERE run=?",(run['id'],))
-                                return
-                            db.execute("UPDATE runs SET status='work_waiting' WHERE id=?",(run['id'],))
-                            db.execute("UPDATE jobs SET status='done' WHERE run=?",(run['id'],))
-                            db.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'work.idle','{}')",
-                                       (run['session'],run['id']))
-                        return
-                    if kind=='task.awaiting_review':
+            scoped = dict(run, dispatch_work=hasattr(self.runtime, 'execute_unit'))
+            async with aclosing(self.runtime.execute(scoped)) as events:
+                async for kind, payload in events:
+                    if kind == 'task.awaiting_review':
                         from artorias_server.tasks.reviews import park_or_requeue
-                        park_or_requeue(self.store,run)
+                        park_or_requeue(self.store, run)
                         return
-                    if kind in ('analysis.suspended','work.pause','work.requeue'):
-                        suspension = (kind,payload)
+                    if kind == 'approval.requested':
+                        approval = payload
                         break
-                    if kind=='approval.requested':
-                        approval=payload
-                        break
-                    self.store.emit(run['session'],run['id'],kind,payload)
-                    if kind=='assistant.final':final=payload['text']
-            if suspension is not None:
-                kind,suspension = suspension
-                from artorias_server.work.repository import park
-                if kind == 'work.pause':
-                    park(self.store,run,suspension)
-                    return
-                if kind == 'work.requeue':
-                    with self.store.tx() as db:
-                        plan = db.execute('SELECT * FROM work_plans WHERE id=? AND run=?',
-                                          (suspension['plan_id'],run['id'])).fetchone()
-                        from artorias_server.work.repository import suspend_attempt
-                        suspend_attempt(db,plan,'重新调度工作单元')
-                        self.store.requeue_step(db,run['id'],plan['step_key'])
-                    return
-                if not self.store.suspend_analysis(run, suspension['dependency_id']):
-                    plans = self.store.query("SELECT id FROM work_plans WHERE run=? AND step_key=? AND status='running'",(run['id'],suspension['step_key']))
-                    if plans:
-                        park(self.store,run,dict(plan_id=plans[0]['id'],reason='自动续跑次数或时限已到'))
-                        return
-                    raise ValueError('分析续跑次数已达上限，已提交的批次可在后续运行中使用')
-                self.store.emit(run['session'], run['id'], 'analysis.suspended', suspension)
-                return
+                    if kind == 'assistant.final':
+                        final = payload['text']
+                    else:
+                        self.store.emit(run['session'], run['id'], kind, payload)
             if approval is not None:
-                self.store.finish(run,'waiting',approval=approval);return
-            self.store.finish(run,'completed',final)
-            self.store.emit(run['session'],run['id'],'run.completed',{})
+                self.store.finish(run, 'waiting', approval=approval)
+                return
+            if self.store.query('SELECT status FROM runs WHERE id=?', (run['id'],))[0]['status'] != 'running':
+                return
+            self.store.finish(run, 'completed', final)
         except asyncio.CancelledError:
-            self.store.finish(run,'cancelled');self.store.emit(run['session'],run['id'],'run.cancelled',{});raise
-        except Exception as e:
-            self.store.finish(run,'failed');self.store.emit(run['session'],run['id'],'run.failed',{'error':str(e)[:1000]})
-    def cancel(self,rid):
-        rows=self.store.query('SELECT * FROM runs WHERE id=?',(rid,))
-        if not rows:raise KeyError(rid)
-        if rid in self.active:self.active[rid].cancel()
-        elif rows[0]['status'] in ('queued','waiting','awaiting_review','analysis_waiting','work_waiting'):
-            if rows[0]['status']=='waiting':
-                self._close_pending_approval(rows[0],'cancelled')
-            self.store.finish(rows[0],'cancelled');self.store.emit(rows[0]['session'],rid,'run.cancelled',{})
-    def _close_pending_approval(self,run,reason):
-        request=self.store.query(
-            "SELECT seq,payload FROM events WHERE session=? AND run=? AND kind='approval.requested' ORDER BY seq DESC LIMIT 1",
-            (run['session'],run['id']),
-        )
-        if not request:return
-        pending=json.loads(request[0]['payload'])
-        self.store.emit(run['session'],run['id'],'approval.closed',{
-            'task_id':pending.get('task_id'),
-            'request_seq':request[0]['seq'],
-            'request_ids':[item.get('request_id') for item in pending.get('requests',[]) if isinstance(item,dict)],
-            'reason':reason,
-        })
+            # Explicit cancellation is persisted by cancel(). App shutdown
+            # leaves the claim recoverable on the next startup.
+            raise
+        except Exception as error:
+            self.store.finish(run, 'failed')
+            self.store.emit(run['session'], run['id'], 'run.failed', {'error': str(error)[:1000]})
+
+    def cancel(self, rid):
+        rows = self.store.query('SELECT * FROM runs WHERE id=?', (rid,))
+        if not rows:
+            raise KeyError(rid)
+        run = rows[0]
+        if run['status'] in ('queued', 'running', 'waiting', 'awaiting_review', 'work_waiting', 'work_active'):
+            if run['status'] == 'waiting' and not self.store.query(
+                "SELECT 1 FROM execution_steps WHERE origin_run=?", (rid,)
+            ):
+                requests = self.store.query(
+                    "SELECT seq,payload FROM events WHERE run=? AND kind='approval.requested' ORDER BY seq DESC LIMIT 1",
+                    (rid,),
+                )
+                if requests:
+                    request = requests[0]
+                    pending = json.loads(request['payload'])
+                    self.store.emit(run['session'], rid, 'approval.closed', {
+                        'request_seq': request['seq'], 'reason': 'cancelled', 'task_id': pending.get('task_id'),
+                        'request_ids': [item.get('request_id') for item in pending.get('requests', [])],
+                    })
+            self.store.finish(run, 'cancelled')
+            self.store.emit(run['session'], rid, 'run.cancelled', {})
+            for origin, task in list(self.active.values()):
+                if origin == rid:
+                    task.cancel()

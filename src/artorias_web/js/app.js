@@ -33,7 +33,7 @@ const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|worksp
 const EVENT_CARD_TERMINAL = new Set(['run.failed', 'run.cancelled', 'run.interrupted']);
 const TURN_STATES = {
   'message.accepted': '已排队',
-  'work.idle': '等待继续', 'work.plan.waiting': '等待继续', 'work.plan.resumed': '已排队',
+  'execution.pause': '等待继续', 'execution.resumed': '已排队',
   'run.started': '处理中',
   'tool.call': '执行工具',
   'execution.started': '执行工具',
@@ -52,9 +52,9 @@ const EVENT_LABELS = {
   'run.cancelled': '运行取消', 'run.interrupted': '运行中断',
   'task.plan': '任务计划', 'task.started': '任务开始', 'task.resumed': '任务恢复',
   'task.delivered': '任务交付', 'task.failed': '任务失败', 'task.interrupted': '任务中断',
-  'work.plan.created': '工作计划已创建', 'work.unit.started': '分组开始',
-  'work.unit.completed': '分组完成', 'work.unit.suspended': '分组暂停', 'work.source.changed': '来源已变更', 'work.plan.waiting': '工作计划已暂停',
-  'work.plan.resumed': '继续工作计划', 'work.idle': '等待继续',
+  'work.plan.created': '工作计划已创建', 'work.execution.started': '工作单元开始',
+  'work.unit.completed': '工作单元完成', 'work.unit.failed': '工作单元失败',
+  'execution.pause': '执行预算已耗尽', 'execution.resumed': '继续执行',
   'task.revised': '任务修订',
   'workspace.selected': '切换工作空间',
   'execution.started': '执行开始', 'execution.finished': '执行完成',
@@ -293,7 +293,7 @@ const STEP_STATUSES = {
 const EVENT_STATUSES = {
   'task.started': '进行中', 'task.resumed': '已恢复', 'task.delivered': '已交付',
   'task.failed': '失败', 'task.interrupted': '已中断', 'task.needs_replan': '待重规划',
-  'task.awaiting_review': '等待验收', 'work.plan.waiting': '等待继续',
+  'task.awaiting_review': '等待验收', 'execution.pause': '等待继续',
   'work.unit.started': '进行中', 'work.unit.completed': '已完成', 'work.unit.suspended': '已暂停',
   'run.failed': '失败', 'run.cancelled': '已取消', 'run.interrupted': '已中断',
 };
@@ -378,8 +378,11 @@ function addArtifactActions(container, event) {
 }
 
 function closeApproval(run) {
-  for (const control of approvals.get(run) || []) control.remove();
-  approvals.delete(run);
+  for (const [key, controls] of approvals) {
+    if (JSON.parse(key)[0] !== run) continue;
+    for (const control of controls) control.remove();
+    approvals.delete(key);
+  }
 }
 
 function approvalEvent(event) {
@@ -395,7 +398,8 @@ function approvalEvent(event) {
   const batchKey = JSON.stringify([run, batchSeq]);
   if (!ids.size) for (const id of approvalBatches.get(batchKey) || [null]) ids.add(id);
   if (requested) approvalBatches.set(batchKey, ids);
-  closeApproval(run);
+  for (const control of approvals.get(batchKey) || []) control.remove();
+  approvals.delete(batchKey);
   const actions = [];
   const buttons = [];
   const choices = new Map();
@@ -424,7 +428,7 @@ function approvalEvent(event) {
   }
 
   for (const id of ids) {
-    const key = JSON.stringify([run, id ?? batchSeq]);
+    const key = JSON.stringify([run, batchSeq, id]);
     const request = (payload.requests || []).find(item => item.request_id === id);
     let row = approvalRows.get(key);
     if (!row) {
@@ -478,12 +482,12 @@ function approvalEvent(event) {
     actions.push(action);
     row.article.append(action);
   }
-  if (actions.length) approvals.set(run, actions);
+  if (actions.length) approvals.set(batchKey, actions);
 }
 
 function toolEventCard(event) {
   const { kind, run, payload, seq } = event;
-  const key = payload.call_id ? JSON.stringify([run, payload.call_id]) : null;
+  const key = payload.call_id ? JSON.stringify([run, payload.unit_id ?? null, payload.call_id]) : null;
   let card = key ? toolCards.get(key) : null;
   if (!card) {
     const entry = bubble('event', '工具执行', '执行中', run);
@@ -575,17 +579,13 @@ function eventCard(event, container) {
   setStepNote(note, typeof reason === 'string' ? reason : '', Boolean(problem));
   if (fields.length) addFields(details, fields);
 
-  if (kind === 'work.plan.waiting') {
-    const extra = payload.calls >= payload.call_limit || payload.task_calls >= payload.task_limit ? 80 : 0;
-    addTextBlock(entry.article, '暂停原因', payload.reason);
-    addTextBlock(entry.article, '执行进度', [payload.units_completed + '/' + payload.units_total + ' 个单元已完成',
-      '本步模型调用 ' + payload.calls + '/' + payload.call_limit].join('，'));
-    const button = element('button', extra ? '追加 80 次模型调用并继续' : '继续');
-    button.dataset.workPlan = payload.plan_id;
+  if (kind === 'execution.pause') {
+    const button = element('button', '追加 80 次模型调用并继续');
+    button.dataset.workStep = payload.step_id;
     const key = crypto.randomUUID();
     button.onclick = handle(async () => {
-      await api('sessions/' + event.session + '/work-plans/' + payload.plan_id + '/resume', {
-        generation: payload.generation, request_key: key, additional_calls: extra,
+      await api('sessions/' + event.session + '/execution-steps/' + payload.step_id + '/resume', {
+        generation: payload.generation, request_key: key, additional_calls: 80,
       });
       button.disabled = true;
     });
@@ -691,22 +691,16 @@ function renderEvent(event, replay = false) {
   } else if (kind === 'assistant.final') {
     promoteStream(run, payload.text);
   } else {
-    if (kind === 'run.started') {
-      runs.set(run, 'running');
-      closeApproval(run);
-    }
-    if (kind === 'work.plan.waiting' || kind === 'work.idle') runs.set(run, 'waiting');
-    if (kind === 'work.plan.resumed' || TERMINAL.has(kind)) {
-      turnFor(run).section.querySelectorAll('button[data-work-plan]').forEach(button => {
-        if (TERMINAL.has(kind) || button.dataset.workPlan === payload.plan_id) button.disabled = true;
+    if (kind === 'run.started' || kind === 'work.execution.started') runs.set(run, 'running');
+    if (kind === 'execution.pause') runs.set(run, 'waiting');
+    if (kind === 'execution.resumed' || TERMINAL.has(kind)) {
+      turnFor(run).section.querySelectorAll('button[data-work-step]').forEach(button => {
+        if (TERMINAL.has(kind) || button.dataset.workStep === payload.step_id) button.disabled = true;
       });
-      if (kind === 'work.plan.resumed') {
-        userBubble(run, payload.text);
-        runs.set(run, 'queued');
-      }
+      if (kind === 'execution.resumed') runs.set(run, 'queued');
     }
     if (kind === 'task.awaiting_review') runs.delete(run);
-    if (kind === 'approval.requested' || kind === 'analysis.suspended') runs.set(run, 'waiting');
+    if (kind === 'approval.requested') runs.set(run, 'waiting');
     if (kind === 'approval.decided') runs.set(run, 'queued');
     if (kind === 'run.completed') promoteStream(run, null);
     // A tool call or a new task step finalizes the current model output bubble.
@@ -723,7 +717,7 @@ function renderEvent(event, replay = false) {
     else if (kind.startsWith('approval.')) approvalEvent(event);
     else if (kind === 'task.plan' && payload.kind === 'tasks') taskPlanBubble(event);
     else if (kind.startsWith('work.unit.') || kind === 'work.plan.created' ||
-      kind === 'work.source.changed' || kind === 'work.idle') workProgressCard(event);
+      kind === 'work.execution.started') workProgressCard(event);
     else if (EVENT_CARD_KINDS.test(kind) || EVENT_CARD_TERMINAL.has(kind)) eventCard(event);
   }
   if (run && (turns.has(run) || kind === 'model.started')) {
@@ -732,9 +726,7 @@ function renderEvent(event, replay = false) {
   if (replay) return;
   if (kind === 'run.failed') $('status').textContent = payload.error || '运行失败';
   else if (kind === 'approval.requested') $('status').textContent = '等待审批';
-  else if (kind === 'work.plan.waiting') $('status').textContent = payload.reason;
-  else if (kind === 'work.idle') $('status').textContent = '工作计划已暂停';
-  else if (kind === 'analysis.suspended') $('status').textContent = '分析已保存，等待继续…';
+  else if (kind === 'execution.pause') $('status').textContent = '执行预算已耗尽，等待继续';
   else if (kind === 'run.started') $('status').textContent = '处理中…';
   else if (TERMINAL.has(kind) && !activeRun()) $('status').textContent = '';
   updateComposer();
@@ -745,7 +737,7 @@ function renderEvent(event, replay = false) {
 const SNAPSHOT_STATES = {
   queued: ['已排队', 'queued'], running: ['处理中', 'running'], waiting: ['等待审批', 'waiting'],
   work_waiting: ['等待继续', 'waiting'], awaiting_review: ['等待验收'],
-  analysis_waiting: ['等待继续', 'waiting'], completed: ['已完成'],
+  work_active: ['执行中', 'running'], completed: ['已完成'],
   failed: ['失败'], cancelled: ['已取消'], interrupted: ['已中断'],
 };
 
@@ -853,7 +845,7 @@ function updateLatestButton() {
 }
 
 function pendingAction() {
-  return $('log').querySelector('.approval-buttons, .review-actions, button[data-work-plan]:not(:disabled)');
+  return $('log').querySelector('.approval-buttons, .review-actions, button[data-work-step]:not(:disabled)');
 }
 
 async function loadOlder() {

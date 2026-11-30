@@ -36,16 +36,22 @@ def turn_summary(db, session, row, has_reviews):
         event = latest_event(db, session, run, kind)
         if event:
             rows.append(event)
-    if row['status'] == 'waiting':
+    approvals = db.execute("""
+        SELECT e.* FROM events e JOIN unit_jobs j ON j.approval_seq=e.seq
+        WHERE e.session=? AND e.run=?
+    """, (session, run)).fetchall()
+    rows.extend(approvals)
+    if not approvals and row['status'] == 'waiting':
         pending = latest_event(db, session, run, 'approval.requested')
         if pending:
             rows.append(pending)
-    rows.extend(db.execute(
-        """SELECT e.* FROM work_plans p JOIN events e ON e.seq=(
-          SELECT max(seq) FROM events WHERE session=p.session AND run=p.run
-          AND kind='work.plan.waiting' AND json_extract(payload,'$.plan_id')=p.id)
-          WHERE p.session=? AND p.run=? AND p.status='waiting'""", (session, run),
-    ))
+    rows.extend(db.execute("""
+        SELECT e.* FROM execution_steps s JOIN execution_limits l ON l.step_id=s.id
+        JOIN events e ON e.seq=(
+            SELECT max(seq) FROM events WHERE session=? AND run=s.origin_run AND kind='execution.pause'
+            AND json_extract(payload,'$.step_id')=s.id)
+        WHERE s.origin_run=? AND l.paused=1
+    """, (session, run)))
     if has_reviews:
         rows.extend(db.execute(
             """SELECT e.* FROM task_review_requests r JOIN events e ON e.seq=(
@@ -53,10 +59,7 @@ def turn_summary(db, session, row, has_reviews):
               AND kind='review.requested' AND json_extract(payload,'$.id')=r.id)
               WHERE r.session=? AND r.run=? AND r.state='pending'""", (session, run),
         ))
-    resumed = latest_event(db, session, run, 'work.plan.resumed')
-    if resumed:
-        rows.append(resumed)
-    if row['status'] == 'running':
+    if row['status'] in ('running', 'work_active'):
         # Restore the in-flight model bubble. Completed/intermediate bubbles are
         # loaded with the rest of this turn's process.
         boundary = db.execute(
@@ -127,8 +130,7 @@ def page(store, session, before, limit):
                 WHERE review.session=r.session AND review.run=r.id AND review.state='pending')""" if has_reviews else ''
             active = db.execute(
                 f"""SELECT {RUN_COLUMNS} FROM runs r WHERE r.session=? AND (
-                 r.status IN ('queued','running','waiting','work_waiting','awaiting_review','analysis_waiting')
-                 OR EXISTS (SELECT 1 FROM work_plans p WHERE p.session=r.session AND p.run=r.id AND p.status='waiting')
+                 r.status IN ('queued','running','waiting','work_waiting','awaiting_review','work_active')
                  {review_filter})""",
                 (session,),
             )

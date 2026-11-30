@@ -126,28 +126,21 @@ class TaskRepository:
             c.execute('UPDATE task_plans SET plan=? WHERE run=?',(plan.model_dump_json(),run['id']))
         return plan
 
-    def deliver(self, run, step, result, evidence, verdicts, *, analysis_result=None):
+    def deliver(self, run, step, result, evidence, verdicts):
+        from artorias_server.work import repository as work
         with self.store.tx() as c:
+            if run.get('unit_id') and work.owned(c, run) is None:
+                return None
+            current = c.execute("""SELECT t.revision FROM task_steps s JOIN tasks t ON s.task=t.id
+                WHERE s.run=? AND s.key=?""", (run['id'], step['key'])).fetchone()
+            if current[0] != step['applied_revision']:
+                raise ValueError('任务要求已修改，当前步骤需要重新规划')
             status = deliver_result(c, self.search, run, step, result, evidence, verdicts)
-            c.execute("UPDATE execution_units SET status='done',result=? WHERE name='root' AND step_id IN (SELECT id FROM execution_steps WHERE origin_run=? AND step_key=?)",(result.final_text,run['id'],step['key']))
-            if step['status']=='waiting':
-                c.execute('DELETE FROM decisions WHERE run=?',(run['id'],))
-            plan = c.execute('SELECT * FROM work_plans WHERE run=? AND step_key=?',(run['id'],step['key'])).fetchone()
-            if plan:
-                from artorias_server.work.repository import complete_unit
-                unit = c.execute("SELECT * FROM work_units WHERE plan=? AND status='running'",(plan['id'],)).fetchone()
-                attempt = c.execute("SELECT id FROM work_attempts WHERE unit=? AND status='running'",(unit['id'],)).fetchone()
-                evidence_id = analysis_result['analysis_id'] if analysis_result else None
-                complete_unit(c,plan,unit,attempt[0],result.final_text[:1000],evidence_id)
-                if unit['kind'] == 'locate_file' and result.step_outcome == 'blocked':
-                    c.execute("UPDATE work_units SET status='obsolete' WHERE plan=? AND status NOT IN ('completed','obsolete')",
-                              (plan['id'],))
-                c.execute("UPDATE work_plans SET status='completed' WHERE id=?",(plan['id'],))
-            if analysis_result:
-                c.execute('UPDATE analyses SET status=? WHERE id=? AND revision=?',
-                          ('open' if analysis_result['partial'] else 'completed',
-                           analysis_result['analysis_id'], analysis_result['revision']))
-            if c.execute("SELECT 1 FROM sqlite_master WHERE name='analysis_executions'").fetchone():
-                c.execute('DELETE FROM analysis_executions WHERE run_id=? AND step_key=?',
-                          (run['id'], step['key']))
+            if run.get('unit_id'):
+                work.event(c, run, 'task.delivered', {'task_id': step['task'], 'key': step['key'],
+                    'text': result.final_text, 'step_outcome': result.step_outcome, 'status': status,
+                    'unit_id': run['unit_id']})
+                work.finish(c, run, 'complete', {'result': result.final_text})
+            elif step['status'] == 'waiting':
+                c.execute('DELETE FROM decisions WHERE run=?', (run['id'],))
             return status

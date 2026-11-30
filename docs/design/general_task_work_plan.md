@@ -1,6 +1,6 @@
 # 通用 Task Work Plan 与跨 Run 执行设计
 
-状态为待实现。代码基线为 master 的 `25f68dcd6b913a060febcf95c896f48965ceaca6`。本文定义通用执行模型，并取代旧 [Task Work Plan 设计](task_workplan.md) 中以只读分析驱动调度的目标架构。旧文档保留其历史实现说明。
+当前实现见文末。代码基线为 master 的 `25f68dcd6b913a060febcf95c896f48965ceaca6`。本文定义通用执行模型，并取代旧 [Task Work Plan 设计](task_workplan.md) 中以只读分析驱动调度的目标架构。旧文档保留其历史实现说明。
 
 ## 1. 要解决的两件事
 
@@ -8,7 +8,7 @@
 
 例如，“根据历次谈判逐项推导最终报价”可能很长，每项依赖上一项。它适合一个执行单元、多次尝试。“比较三家供应商并给出采购建议”可以在同一 step 内分别评估三家，再综合。两种情况享有相同的预算保护和恢复保证。
 
-## 2. master 代码现状
+## 2. 改造前的 master 基线
 
 | 入口 | 实际行为 | 改造落点 |
 |---|---|---|
@@ -118,34 +118,14 @@ flowchart TD
 
 建议应用层入口：install_step、propose_work_plan、claim_unit、commit_progress、yield_attempt、register_wait、resume_unit、finish_work_unit、deliver_step。worker 的写入口统一验证 attempt、epoch、revision；模型可见工具仅提供当下允许的提案、进度摘要或交付能力。调用方身份、数据库键、序号和所有权由程序注入。
 
-## 7. Analysis 收敛为批次结果存储
+## 当前实现
 
-通用执行、续跑和单元完成均可在 analysis 完全关闭时工作。一个 unit 有零到多个 batch，一个 batch 可在创建它的 attempt 结束后补交笔记。batch 不获得调度权，不决定下一 unit、预算或 step 完成。
+`runs` 保留请求、消息和 SSE 的关联。`execution_steps.id` 标识可持续执行的 TaskStep，`execution_units.id` 标识稳定的 WorkUnit。`unit_dependencies` 保存 DAG 边，`unit_jobs` 保存领取、审批和待提交状态。每次领取创建新的 `execution_runs` 记录。普通步骤创建一个 root，预设或动态提案可创建多个子单元。步骤协调器在登记执行后释放 worker，由独立的单元队列继续。
 
-| 能力 | 工程契约 |
-|---|---|
-| 批次和客观回执 | analysis_batches 绑定 step_id、unit_id、逻辑 batch_key、状态；analysis_receipts 保存 batch_id、operation_key、来源/版本/范围、结果引用、摘要校验值和工具状态。批次及回执按逻辑键去重。实际读取、调用或产出由原工具完成。 |
-| 记录语义结果 | record_batch_note 接受 summary，可附 findings、open_questions；runtime 绑定当前批次和 receipt。多个待记批次时由运行上下文提供不透明短句柄供选择。单批可用唯一活动批次自动绑定。回执已保存但语义结果尚缺时，恢复同一批次并仅补笔记。 |
-| 查询 | read_batch_notes 支持 step、unit 或批次过滤、有界分页、按需取回执；服务端限制当前 session/workspace 的可见范围。综合时先取前驱 unit 结果，必要时查笔记。工具成功和模型已形成判断分别记录。 |
+单进程默认有 4 个协程 worker，可用 `ARTORIAS_RUNTIME_WORKERS` 调整。领取和预算计数通过 SQLite 事务串行更新。依赖都成功的单元可以领取，独立分支可以并行。子单元默认只读，可显式申请 step 范围内的写入或执行工具。同一步骤内，写入或命令单元与其他单元互斥运行。未声明的跨步骤或跨请求文件冲突仍走工作空间的版本检查。
 
-工作进度可以引用 batch/note，也可以引用报价表、已确认决定、外部 job 或其他成果。旧 analysis 的 run 占用、续跑计数、计划扩展、定位与分组策略从存储能力中移出。按领域确有需要的定位与读取保留在领域工具；已有来源范围与覆盖信息可作为回执元数据保留。已有笔记可保留只读访问。新的通用调度器不得导入 analysis 策略或查询其 revision。
+前置单元失败会阻塞依赖链，其余分支仍可执行。root 在全部子单元成功后开启独立汇总线程，带上有界结果预览，并可用 `read_work_unit_result` 分页取全文。最终 `finish_step` 与本步骤交付一并提交，最后一条用户回复与请求完成状态在同一事务中保存。
 
-## 8. 改造计划和验收
+审批和换段保留 unit 的图线程，恢复时只领取该 unit。每次尝试的调用数与整个 step 的累计调用数分别由 `ARTORIAS_WORK_ATTEMPT_CALLS`、`ARTORIAS_WORK_MODEL_CALLS` 控制。累计额度用完后，用户可在页面追加额度。单次模型请求仍受 `ARTORIAS_REQUEST_MAX_BYTES` 约束，历史工具结果只在该单元内部按需裁剪。
 
-| 阶段 | 代码改动 | 合入条件 |
-|---|---|---|
-| 1. 稳定身份和通用续跑 | 改 storage/task_schema.sql、storage/sqlite.py、tasks/repository.py、tasks/executor.py 和 workspace 绑定。拆开入站规划与领取执行。work/ 新增通用进度、租约、预算和持久派工入口；scheduler/service.py 按 unit 派工。 | 关闭 analysis，一个无 plan 的 step 连续在两个预算边界换段，以三个不同 run 完成，同一 step、同一 workspace，规划一次、交付一次。 |
-| 2. 可选规划与 DAG | 改 tasks/models.py、tasks/planner.py，work/ 新增提案校验和计划修订；runtime/service.py 提供执行中的规划入口，tasks/context.py 分别构建直接、子单元和综合上下文。 | 初始提案和探索后提案走同一入口。无环校验、重复提案、旧版本回报、单 worker 串行和多 worker 独立节点并行均有测试。 |
-| 3. 恢复与业务一致性 | 将 runtime/checkpoints.py、工具执行、审批、task review、预算结算接入稳定 ID 和回执。补齐等待、对账及取消协议。更新 API、SSE timeline 和 Web 恢复/追加额度入口。 | 杀死 worker、重复回调、审批早到、外部副作用已执行但未应答、两个 worker 争抢、用户取消与迟到交付等故障注入通过。 |
-| 4. Analysis 边界切换 | 修改 tools/analysis/repository.py、service.py；从 runtime/scheduler 移除 analysis 特有派工和续跑分支。替换 tools/analysis/workplan.py 对通用路径的挂接。 | 有笔记和零笔记的 unit 均可完成；跨 attempt 查回执并补记，无重复副作用；其他任务的批次无法越权读取。 |
-| 5. 整体切换 | 更新 task_workplan.md、analysis_memory.md 的状态说明和运维指标。存量 (run,key) 建立稳定 ID 映射；部署切换前停接旧任务，将在途任务排空或停在已确认边界后导入。 | 运行态外键无悬挂；老 turn 时间线可回查；新 turn 含多个 step 时单个暂停不妨碍其他就绪 step；重复恢复无法重复生成最终回复。 |
-
-回归套件以 tests/test_tasks.py、tests/test_work_plans.py、tests/test_analysis_memory.py、tests/test_timeline.py 为基础，新增独立的跨 run 恢复与副作用故障测试。上线观测 attempt 结束原因、换段次数、连续无进度次数、恢复后重做量、重复动作拦截量、等待时长及每次交付的总调用量。
-
-**端到端验收场景。** 同一采购建议 step 先探索并保存三份材料引用，按实际发现生成两个独立 unit；其中一个超出单次额度并换 worker，另一个等待报价确认。先后恢复后由 root 综合交付。断言用户只看到一次最终交付，task 的需求版本与初始一致，每个执行 run 独立可追踪，所有用量累计可核对。随后以串行谈判报价任务重复额度耗尽测试，断言全程零 plan 也能正确续跑。两例同时通过，才说明规划和资源续跑已经真正解耦。
-
-### 当前实现映射（本次改动）
-
-普通业务 step 通过 execution_steps 获得稳定 ID，origin_run 保留原用户请求与时间线。execution_units 包含 root 和子单元，execution_plans 只在安装提案时写入。每次派工生成 execution_runs 行，作为本次执行 run/attempt；原 runs 行继续聚合请求。运行中的 propose_work_plan 与初始 work_proposal 共用安装函数。直接执行的换段在模型调用前停下，下一派工用相同 unit 的 SQLite 图 checkpoint 继续；综合阶段使用单独线程。单次和 step 累计模型调用上限分别使用 ARTORIAS_WORK_ATTEMPT_CALLS 和 ARTORIAS_WORK_MODEL_CALLS。累计额度用完后，可通过 GET /api/sessions/{sid}/execution-steps/paused 获取版本，再通过 POST /api/sessions/{sid}/execution-steps/{step_id}/resume 提交 generation、request_key、additional_calls。
-
-当前调度仍采用本地单 worker，DAG 中多个就绪单元依次领取。保留原 analysis 执行链。当前通用路径的恢复边界是模型调用额度，后续还需要多 worker 租约、按 token 和时间结算、通用副作用对账、在途 plan 修订以及 analysis 存储能力切换。
+单进程重启可从 unit 检查点继续，或补提交已持久化的交付。中断时有未核对写入或命令的 unit 进入失败，避免自动重放。跨进程、跨 Pod 部署需要共享队列及检查点、租约和过期领取保护。旧专用分析计划在升级前应结束或由用户重新发起。

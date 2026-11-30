@@ -1,3 +1,4 @@
+from task_fixtures import drive_scheduler
 from task_fixtures import plan_item, finish_message, deliver
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import asyncio
@@ -121,7 +122,7 @@ def test_followup_saves_previous_delivery_without_reopening_files(tmp_path, monk
         return Plan(kind='tasks',items=[plan_item(key='save',goal='保存已有摘要',relation='followup',task_id=source['task'])])
 
     runtime=TaskRuntime(tmp_path,store,engine=DeepAgentRuntime(tmp_path,store,model_factory=lambda:model),planner=planner)
-    asyncio.run(Scheduler(store,runtime).execute(save))
+    asyncio.run(drive_scheduler(Scheduler(store,runtime), save))
     calls=[json.loads(event['payload'])['name'] for event in store.events(sid,0) if event['kind']=='tool.call']
     assert calls==['project_write','finish_step']
     assert create_workspace(store,sid,save['id']).read('summary.md')==summary
@@ -196,7 +197,7 @@ def test_invalid_finish_step_repairs_without_reexecuting_tools(tmp_path):
     store.submit(session, "生成报告", "run")
     run = store.claim()
     engine = DeepAgentRuntime(tmp_path, store, model_factory=lambda: model)
-    asyncio.run(Scheduler(store, TaskRuntime(tmp_path, store, engine, planner)).execute(run))
+    asyncio.run(drive_scheduler(Scheduler(store, TaskRuntime(tmp_path, store, engine, planner)), run))
     assert store.query("SELECT status FROM runs")[0]["status"] == "completed"
     step = store.query("SELECT status,result FROM task_steps")[0]
     assert step == {"status": "delivered", "result": "最终正文"}
@@ -231,7 +232,7 @@ def test_exhausted_finish_repairs_preserve_pending_and_summary(tmp_path):
     baseline = store.query(query)
     assert json.loads(baseline[0]["progress"])["assessment_heads"]["C1"]["verdict"] == "pending"
 
-    asyncio.run(Scheduler(store, runtime).execute(run))
+    asyncio.run(drive_scheduler(Scheduler(store, runtime), run))
 
     assert store.query("SELECT status FROM runs")[0]["status"] == "failed"
     step = store.query("SELECT status,result_json FROM task_steps")[0]

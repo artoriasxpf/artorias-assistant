@@ -1,261 +1,222 @@
-"""Durable execution units. A run job is the dispatcher; the step owns the plan."""
-
+"""Transactional queue for general work units. Request IDs correlate delivery events."""
 import json
 import os
 
 from artorias_shared.ids import uid
 
 
-def initial_budget():
-    return max(1, int(os.getenv("ARTORIAS_WORK_MODEL_CALLS", "80")))
+def event(db, run, kind, payload):
+    return db.execute(
+        'INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',
+        (run['session'], run['id'], kind, json.dumps(payload, ensure_ascii=False)),
+    ).lastrowid
 
 
-def add_unit(db, plan, kind, inputs, dependencies=()):
-    ordinal = db.execute(
-        "SELECT COALESCE(MAX(ordinal),0)+1 FROM work_units WHERE plan=?", (plan,)
-    ).fetchone()[0]
-    unit = uid()
-    db.execute(
-        "INSERT INTO work_units(id,plan,ordinal,kind,inputs,dependencies,status) VALUES(?,?,?,?,?,?,'pending')",
-        (unit, plan, ordinal, kind, json.dumps(inputs), json.dumps(dependencies)),
-    )
-    return unit
+def _add_unit(db, step_id, name, goal, groups=None):
+    unit_id = uid()
+    db.execute('INSERT INTO execution_units(id,step_id,name,goal,dependencies) VALUES(?,?,?,?,?)',
+               (unit_id, step_id, name, goal, '[]'))
+    exclusive = bool(set(groups or ()) & {'project_write', 'execution'})
+    db.execute('INSERT INTO unit_jobs(unit_id,tool_groups,exclusive) VALUES(?,?,?)',
+               (unit_id, json.dumps(groups), exclusive))
+    return unit_id
 
 
-def event(db, plan, kind, **fields):
-    payload = dict(plan_id=plan["id"], step_key=plan["step_key"], task_id=plan["task_id"], **fields)
-    db.execute(
-        "INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)",
-        (plan["session"], plan["run"], kind, json.dumps(payload, ensure_ascii=False)),
-    )
+def _dependencies(db, unit_id, names, units):
+    db.execute('UPDATE execution_units SET dependencies=? WHERE id=?', (json.dumps(names), unit_id))
+    db.executemany('INSERT INTO unit_dependencies(unit_id,prerequisite_id) VALUES(?,?)',
+                   [(unit_id, units[name]) for name in names])
 
 
-def claim(store, run, workspace, initial):
+def install(db, step_id, root_id, proposal):
+    units = {item.key: _add_unit(db, step_id, item.key, f'{item.goal}；产出 {item.output}', item.tool_groups)
+             for item in proposal.units}
+    for item in proposal.units:
+        _dependencies(db, units[item.key], item.depends_on, units)
+    _dependencies(db, root_id, list(units), units)
+    db.execute("UPDATE execution_units SET resume_graph=0,goal=?,status='ready' WHERE id=?",
+               (proposal.combine, root_id))
+    db.execute('INSERT INTO execution_plans(step_id,proposal) VALUES(?,?)',
+               (step_id, proposal.model_dump_json()))
+
+
+def start_step(store, run, step, proposal):
     with store.tx() as db:
-        plan = db.execute(
-            "SELECT * FROM work_plans WHERE run=? AND step_key=?", (run["id"], run["step_key"])
-        ).fetchone()
-        if plan is None:
-            revision = db.execute(
-                "SELECT applied_revision FROM task_steps WHERE run=? AND key=?",
-                (run["id"], run["step_key"]),
-            ).fetchone()[0]
-            db.execute(
-                "INSERT OR IGNORE INTO work_task_budgets(task_id,call_limit) VALUES(?,?)",
-                (run["task_id"], max(1, int(os.getenv("ARTORIAS_WORK_TASK_MODEL_CALLS", "300")))),
-            )
-            key = uid()
-            db.execute(
-                """INSERT INTO work_plans(id,run,step_key,task_id,session,workspace_id,revision,status,call_limit)
-                VALUES(?,?,?,?,?,?,?,'running',?)""",
-                (
-                    key,
-                    run["id"],
-                    run["step_key"],
-                    run["task_id"],
-                    run["session"],
-                    workspace,
-                    revision,
-                    initial_budget(),
-                ),
-            )
-            plan = db.execute("SELECT * FROM work_plans WHERE id=?", (key,)).fetchone()
-            for kind, inputs in initial:
-                add_unit(db, key, kind, inputs)
-            event(db, plan, "work.plan.created")
-        if plan["workspace_id"] != workspace or plan["status"] != "running":
-            raise ValueError("工作计划状态或工作空间已变化")
-        unit = db.execute(
-            """SELECT u.* FROM work_units u WHERE u.plan=? AND u.status NOT IN ('completed','obsolete')
-                AND NOT EXISTS (
-                    SELECT 1 FROM json_each(u.dependencies) d
-                    LEFT JOIN work_units parent ON parent.id=d.value AND parent.plan=u.plan
-                    WHERE parent.status IS NULL OR parent.status!='completed'
-                )
-                ORDER BY u.ordinal LIMIT 1""",
-            (plan["id"],),
-        ).fetchone()
-        if unit is None:
-            raise ValueError("工作计划没有依赖已就绪的单元")
-        active = db.execute(
-            "SELECT id FROM work_attempts WHERE unit=? AND status='running'", (unit["id"],)
-        ).fetchone()
-        if active and run.get("decision"):
-            attempt = active[0]
-        else:
-            if active:
-                db.execute("UPDATE work_attempts SET status='interrupted' WHERE id=?", (active[0],))
-            attempt = uid()
-            db.execute(
-                "INSERT INTO work_attempts(id,unit,status) VALUES(?,?,'running')", (attempt, unit["id"])
-            )
-            db.execute("UPDATE work_units SET status='running' WHERE id=?", (unit["id"],))
-            event(
-                db,
-                plan,
-                "work.unit.started",
-                unit_id=unit["id"],
-                attempt_id=attempt,
-                kind_name=unit["kind"],
-            )
-        return dict(plan), dict(unit), attempt
+        previous = db.execute('SELECT id FROM execution_steps WHERE origin_run=? AND step_key=?',
+                              (run['id'], step['key'])).fetchone()
+        if previous:
+            raise ValueError('步骤已有执行记录，请核对执行状态')
+        step_id = uid()
+        db.execute('INSERT INTO execution_steps(id,origin_run,step_key) VALUES(?,?,?)',
+                   (step_id, run['id'], step['key']))
+        root = _add_unit(db, step_id, 'root', '')
+        db.execute('INSERT INTO execution_limits(step_id,call_limit) VALUES(?,?)',
+                   (step_id, max(1, int(os.getenv('ARTORIAS_WORK_MODEL_CALLS', '80')))))
+        if proposal:
+            install(db, step_id, root, proposal)
+        db.execute("UPDATE task_steps SET status='executing' WHERE run=? AND key=?",
+                   (run['id'], step['key']))
+        db.execute("UPDATE runs SET status='work_active' WHERE id=?", (run['id'],))
+        db.execute("UPDATE jobs SET status='parked' WHERE run=?", (run['id'],))
+        event(db, run, 'task.started', {'task_id': step['task'], 'key': step['key']})
+    return step_id
 
 
-def consume(db, plan, attempt):
-    row = db.execute(
-        """UPDATE work_plans SET calls=calls+1 WHERE id=? AND status='running' AND calls<call_limit
-        AND EXISTS(SELECT 1 FROM work_task_budgets b WHERE b.task_id=work_plans.task_id AND b.calls<b.call_limit)
-        AND EXISTS(SELECT 1 FROM work_attempts WHERE id=? AND status='running' AND started_at>=unixepoch()-3600)
-        RETURNING calls""",
-        (plan, attempt),
-    ).fetchone()
-    if row:
-        db.execute(
-            "UPDATE work_task_budgets SET calls=calls+1 WHERE task_id=(SELECT task_id FROM work_plans WHERE id=?)",
-            (plan,),
+def claim(db):
+    row = db.execute("""
+        SELECT r.*, u.id AS unit_id, u.step_id, s.step_key, j.decision, j.submission, j.tool_groups, j.repair_pending
+        FROM unit_jobs j JOIN execution_units u ON u.id=j.unit_id
+        JOIN execution_steps s ON s.id=u.step_id JOIN execution_limits l ON l.step_id=s.id
+        JOIN runs r ON r.id=s.origin_run
+        WHERE u.status='ready' AND (l.paused=0 OR j.submission IS NOT NULL)
+          AND r.status IN ('work_active','work_waiting','waiting')
+          AND NOT EXISTS (
+            SELECT 1 FROM unit_dependencies d JOIN execution_units p ON p.id=d.prerequisite_id
+            WHERE d.unit_id=u.id AND p.status!='done')
+          AND NOT EXISTS (
+            SELECT 1 FROM execution_units sibling JOIN unit_jobs active ON active.unit_id=sibling.id
+            WHERE sibling.step_id=u.step_id AND sibling.status='running'
+              AND (active.exclusive=1 OR j.exclusive=1))
+        ORDER BY u.updated_at, u.rowid LIMIT 1
+    """).fetchone()
+    if row is None:
+        return None
+    attempt = uid()
+    db.execute("UPDATE execution_units SET status='running' WHERE id=?", (row['unit_id'],))
+    db.execute("INSERT INTO execution_runs(id,unit_id,status) VALUES(?,?,'running')",
+               (attempt, row['unit_id']))
+    db.execute('UPDATE unit_jobs SET attempt_id=? WHERE unit_id=?', (attempt, row['unit_id']))
+    db.execute("UPDATE runs SET status='work_active' WHERE id=?", (row['id'],))
+    result = dict(row)
+    result['attempt_id'] = attempt
+    result['decision'] = json.loads(row['decision']) if row['decision'] else None
+    result['unit_tool_groups'] = json.loads(row['tool_groups'])
+    return result
+
+
+def owned(db, run):
+    return db.execute("""
+        SELECT u.* FROM unit_jobs j JOIN execution_units u ON u.id=j.unit_id
+        WHERE j.unit_id=? AND j.attempt_id=? AND u.status='running'
+    """, (run['unit_id'], run['attempt_id'])).fetchone()
+
+
+def refresh(db, run):
+    step_id = run['step_id']
+    db.execute("""
+        WITH RECURSIVE blocked(id) AS (
+            SELECT d.unit_id FROM unit_dependencies d JOIN execution_units u ON u.id=d.prerequisite_id
+            WHERE u.step_id=? AND u.status IN ('failed','blocked')
+            UNION
+            SELECT d.unit_id FROM unit_dependencies d JOIN blocked b ON b.id=d.prerequisite_id
         )
-        db.execute("UPDATE work_attempts SET calls=calls+1 WHERE id=?", (attempt,))
-    return bool(row)
+        UPDATE execution_units SET status='blocked'
+        WHERE id IN (SELECT id FROM blocked) AND status='ready'
+    """, (step_id,))
+    states = {row[0] for row in db.execute('SELECT status FROM execution_units WHERE step_id=?', (step_id,))}
+    runnable = db.execute("""
+        SELECT 1 FROM execution_units u WHERE u.step_id=? AND u.status='ready'
+        AND NOT EXISTS (SELECT 1 FROM unit_dependencies d JOIN execution_units p ON p.id=d.prerequisite_id
+                        WHERE d.unit_id=u.id AND p.status!='done')
+    """, (step_id,)).fetchone()
+    paused = db.execute('SELECT paused FROM execution_limits WHERE step_id=?', (step_id,)).fetchone()[0]
+    if 'running' in states or (runnable and not paused):
+        status = 'work_active'
+    elif 'waiting' in states:
+        status = 'waiting'
+    elif runnable and paused:
+        status = 'work_waiting'
+    else:
+        if states & {'failed', 'blocked'}:
+            db.execute("UPDATE task_steps SET status='failed' WHERE run=? AND key=? AND status='executing'",
+                       (run['id'], run['step_key']))
+        db.execute("UPDATE jobs SET status='queued' WHERE run=?", (run['id'],))
+        status = 'queued'
+    db.execute('UPDATE runs SET status=? WHERE id=?', (status, run['id']))
 
 
-def complete_unit(db, plan, unit, attempt, summary, evidence):
-    if not db.execute(
-        "UPDATE work_attempts SET status='completed' WHERE id=? AND status='running'", (attempt,)
-    ).rowcount:
-        raise ValueError("执行尝试已失效")
-    db.execute(
-        "UPDATE work_units SET status='completed',summary=?,evidence=? WHERE id=?",
-        (summary, evidence, unit["id"]),
-    )
-    event(
-        db, plan, "work.unit.completed", unit_id=unit["id"], attempt_id=attempt, kind_name=unit["kind"]
-    )
+def finish(db, run, action, payload=None):
+    unit = owned(db, run)
+    if unit is None:
+        return
+    payload = payload or {}
+    state, resume = 'ready', 1
+    approval_seq = None
+    if action == 'plan':
+        event(db, run, 'work.plan.created', {'step_id': run['step_id'], 'units': [item['key'] for item in payload['units']]})
+        from .models import WorkProposal
+        install(db, run['step_id'], unit['id'], WorkProposal.model_validate(payload))
+        resume = 0
+    elif action == 'complete':
+        state, resume = 'done', 0
+        db.execute('UPDATE execution_units SET result=? WHERE id=?', (payload['result'], unit['id']))
+        event(db, run, 'work.unit.completed', {'unit_id': unit['id'], 'name': unit['name']})
+    elif action == 'approval':
+        state = 'waiting'
+        approval_seq = event(db, run, 'approval.requested', dict(payload, unit_id=unit['id']))
+    elif action == 'pause':
+        changed = db.execute("""UPDATE execution_limits SET paused=1,generation=generation+1
+            WHERE step_id=? AND paused=0 RETURNING generation,call_limit""", (run['step_id'],)).fetchone()
+        if changed:
+            event(db, run, 'execution.pause', dict(changed, step_id=run['step_id'], step_key=run['step_key']))
+    elif action == 'fail':
+        state, resume = 'failed', 0
+        event(db, run, 'work.unit.failed', dict(payload, unit_id=unit['id'], step_key=run['step_key']))
+    db.execute('UPDATE execution_runs SET status=? WHERE id=?', (action, run['attempt_id']))
+    db.execute('UPDATE execution_units SET status=?,resume_graph=? WHERE id=?', (state, resume, unit['id']))
+    db.execute('UPDATE unit_jobs SET attempt_id=NULL,decision=NULL,approval_seq=?,submission=NULL,side_effect_started=0,repair_pending=? WHERE unit_id=?',
+               (approval_seq, int(payload.get('repair_pending', False)), unit['id']))
+    refresh(db, run)
 
 
-def suspend_attempt(db, plan, reason):
-    rows = db.execute(
-        """UPDATE work_attempts SET status='suspended' WHERE status='running'
-        AND unit IN (SELECT id FROM work_units WHERE plan=?) RETURNING unit,id""",
-        (plan["id"],),
-    ).fetchall()
-    for unit, attempt in rows:
-        db.execute("UPDATE work_units SET status='suspended' WHERE id=?", (unit,))
-        event(db, plan, "work.unit.suspended", unit_id=unit, attempt_id=attempt, reason=reason)
-
-
-def park(store, run, payload):
+def save_submission(store, run, action, payload):
+    """Persist return_direct output before the graph exits, for process recovery."""
     with store.tx() as db:
-        plan = db.execute(
-            "SELECT * FROM work_plans WHERE run=? AND id=?", (run["id"], payload["plan_id"])
-        ).fetchone()
-        if plan["status"] != "running":
-            return
-        db.execute(
-            "UPDATE work_plans SET status='waiting',reason=?,generation=generation+1 WHERE id=?",
-            (payload["reason"], plan["id"]),
-        )
-        suspend_attempt(db, plan, payload["reason"])
-        store.requeue_step(db, run["id"], plan["step_key"])
-        task = db.execute(
-            "SELECT calls,call_limit FROM work_task_budgets WHERE task_id=?", (plan["task_id"],)
-        ).fetchone()
-        progress = db.execute(
-            """SELECT count(*) total,sum(status='completed') done FROM work_units
-            WHERE plan=? AND status!='obsolete'""",
-            (plan["id"],),
-        ).fetchone()
-        event(
-            db,
-            plan,
-            "work.plan.waiting",
-            units_completed=progress["done"],
-            units_total=progress["total"],
-            task_calls=task["calls"],
-            task_limit=task["call_limit"],
-            reason=payload["reason"],
-            generation=plan["generation"] + 1,
-            calls=plan["calls"],
-            call_limit=plan["call_limit"],
-        )
+        if owned(db, run) is None:
+            raise ValueError('工作单元已结束')
+        changed = db.execute('UPDATE unit_jobs SET submission=? WHERE unit_id=? AND submission IS NULL',
+                             (json.dumps({'action': action, 'payload': payload}, ensure_ascii=False), run['unit_id']))
+        if not changed.rowcount:
+            raise ValueError('本次单元已提交结果')
 
 
-def resume(db, session, text, key, workspace, plan_id=None, generation=None, extra=0):
-    old = db.execute(
-        "SELECT * FROM work_commands WHERE session=? AND request_key=?", (session, key)
-    ).fetchone()
-    if old:
-        if old["input"] != text or (plan_id and plan_id != old["plan"]):
-            raise ValueError("幂等键对应其他操作")
-        return dict(
-            db.execute(
-                "SELECT r.* FROM runs r JOIN work_plans p ON p.run=r.id WHERE p.id=?", (old["plan"],)
-            ).fetchone()
-        )
-    if (
-        plan_id
-        and db.execute(
-            "SELECT 1 FROM runs WHERE session=? AND request_key=?", (session, key)
-        ).fetchone()
-    ):
-        raise ValueError("幂等键对应其他消息")
-    if not plan_id and text.strip() not in ("继续", "继续执行", "继续任务"):
-        return
-    plans = db.execute(
-        """SELECT p.* FROM work_plans p JOIN runs r ON r.id=p.run
-        WHERE p.session=? AND p.status='waiting' AND r.status IN ('work_waiting','queued','running','waiting','awaiting_review','analysis_waiting') AND (? IS NULL OR p.id=?)""",
-        (session, plan_id, plan_id),
-    ).fetchall()
-    if not plans and not plan_id:
-        return
-    if len(plans) != 1:
-        raise ValueError("请选择要继续的工作计划" if plans else "工作计划已恢复或结束")
-    plan = plans[0]
-    if (
-        db.execute("SELECT 1 FROM decisions WHERE run=?", (plan["run"],)).fetchone()
-        or db.execute(
-            "SELECT 1 FROM runs WHERE id=? AND status IN ('waiting','analysis_waiting')", (plan["run"],)
-        ).fetchone()
-    ):
-        raise ValueError("当前 run 正在处理其他审批或设备请求，请在其完成后继续")
-    binding = db.execute(
-        "SELECT workspace_id FROM run_workspace_bindings WHERE run=? AND task=''", (plan["run"],)
-    ).fetchone()
-    task_revision = db.execute(
-        "SELECT revision FROM tasks WHERE id=?", (plan["task_id"],)
-    ).fetchone()
-    if (
-        not binding
-        or binding[0] != workspace
-        or not task_revision
-        or task_revision[0] != plan["revision"]
-    ):
-        raise ValueError("工作空间或任务需求已变化，请重新规划")
-    if generation is not None and plan["generation"] != generation:
-        raise ValueError("工作计划版本已变化")
-    task = db.execute("SELECT * FROM work_task_budgets WHERE task_id=?", (plan["task_id"],)).fetchone()
-    if (plan["calls"] >= plan["call_limit"] or task["calls"] >= task["call_limit"]) and extra == 0:
-        raise ValueError("模型调用预算已用完，请选择追加预算并继续")
-    if task["calls"] >= task["call_limit"]:
-        db.execute(
-            "UPDATE work_task_budgets SET call_limit=call_limit+? WHERE task_id=?",
-            (extra, plan["task_id"]),
-        )
-    db.execute(
-        "UPDATE work_plans SET status='running',reason='',call_limit=call_limit+? WHERE id=?",
-        (extra, plan["id"]),
-    )
-    if db.execute(
-        "UPDATE runs SET status='queued' WHERE id=? AND status IN ('work_waiting','awaiting_review')",
-        (plan["run"],),
-    ).rowcount:
-        db.execute("UPDATE jobs SET status='queued' WHERE run=?", (plan["run"],))
-    db.execute(
-        "INSERT INTO work_commands(session,request_key,plan,input) VALUES(?,?,?,?)",
-        (session, key, plan["id"], text),
-    )
-    db.execute(
-        "INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,'user',?)",
-        (uid(), session, plan["run"], text),
-    )
-    event(db, plan, "work.plan.resumed", text=text, added_calls=extra, control_turn=uid())
-    return dict(db.execute("SELECT * FROM runs WHERE id=?", (plan["run"],)).fetchone())
+def cancel(db, run):
+    for job in db.execute("""
+        SELECT j.* FROM unit_jobs j JOIN execution_units u ON u.id=j.unit_id
+        JOIN execution_steps s ON s.id=u.step_id WHERE s.origin_run=? AND u.status NOT IN ('done','failed','blocked')
+    """, (run['id'],)).fetchall():
+        if job['attempt_id']:
+            db.execute("UPDATE execution_runs SET status='cancelled' WHERE id=?", (job['attempt_id'],))
+        if job['approval_seq']:
+            event(db, run, 'approval.closed', {'request_seq': job['approval_seq'], 'reason': 'cancelled'})
+        db.execute("UPDATE execution_units SET status='cancelled' WHERE id=?", (job['unit_id'],))
+        db.execute('UPDATE unit_jobs SET attempt_id=NULL,approval_seq=NULL,decision=NULL WHERE unit_id=?', (job['unit_id'],))
+
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='task_steps'").fetchone():
+        steps = db.execute("""UPDATE task_steps SET status='interrupted'
+            WHERE run=? AND status='executing' RETURNING key,task""", (run['id'],)).fetchall()
+        for step in steps:
+            event(db, run, 'task.interrupted', {'key': step['key'], 'task_id': step['task']})
+
+
+def begin_side_effect(store, run):
+    with store.tx() as db:
+        if owned(db, run) is None:
+            raise ValueError('工作单元已结束')
+        db.execute('UPDATE unit_jobs SET side_effect_started=1 WHERE unit_id=?', (run['unit_id'],))
+
+
+def recover(db):
+    # The local app has one scheduler process. Its former workers are gone.
+    for row in db.execute("""
+        SELECT r.*, s.id AS step_id, s.step_key, j.unit_id, j.attempt_id
+        FROM unit_jobs j JOIN execution_units u ON u.id=j.unit_id
+        JOIN execution_steps s ON s.id=u.step_id JOIN runs r ON r.id=s.origin_run
+        WHERE j.attempt_id IS NOT NULL AND j.submission IS NULL AND j.side_effect_started=1
+    """).fetchall():
+        finish(db, row, 'fail', {'reason': '执行中断时存在未核对的写入或命令，请检查实际产物后继续。'})
+    db.execute("""UPDATE execution_runs SET status='interrupted' WHERE id IN
+        (SELECT attempt_id FROM unit_jobs WHERE attempt_id IS NOT NULL)""")
+    db.execute("""UPDATE execution_units SET status='ready',resume_graph=1 WHERE status='running'
+        AND id IN (SELECT unit_id FROM unit_jobs WHERE attempt_id IS NOT NULL)""")
+    db.execute('UPDATE unit_jobs SET attempt_id=NULL WHERE attempt_id IS NOT NULL')
