@@ -97,7 +97,7 @@ class Store:
             c.execute("UPDATE jobs SET status='done' WHERE run=?",(run['id'],))
             if status in ('cancelled','failed','interrupted'):
                 from artorias_server.work.repository import cancel
-                cancel(c, run)
+                cancel(c, run, status=status)
             if status=='cancelled' and c.execute("SELECT 1 FROM sqlite_master WHERE name='task_review_requests'").fetchone():
                 for row in c.execute("SELECT id FROM task_review_requests WHERE run=? AND state='pending'",(run['id'],)).fetchall():
                     c.execute("UPDATE task_review_requests SET state='cancelled' WHERE id=?",(row[0],))

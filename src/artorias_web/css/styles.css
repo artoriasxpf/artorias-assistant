@@ -272,7 +272,6 @@ h1 { margin: 0; font-size: 1.02rem; font-weight: 650; overflow: hidden; white-sp
   background: currentColor;
   box-shadow: 0 0 0 4px var(--bg);
 }
-.work-progress-events > .timeline-step::before { width: 4px; height: 4px; top: 13px; left: 2px; }
 .timeline-step .entry-head { margin-bottom: 0; }
 .timeline-step > .step-details { margin-top: 0; }
 .step-columns, .timeline-step .step-summary {
@@ -355,7 +354,28 @@ details[open] > .step-summary .step-link::before { transform: rotate(90deg); }
 .event-json summary:hover { color: var(--text); }
 .event-json pre { max-height: min(52dvh, 440px); overflow: auto; }
 .tool-details .event-block + .event-block { padding-top: 8px; border-top: 1px solid var(--line); }
-.work-progress-events { display: grid; gap: 8px; margin-top: 10px; }
+.work-progress-steps {
+  margin: 6px 0 2px;
+  padding-inline-start: 2.1em;
+  font-size: .85rem;
+}
+.work-progress-steps > li { padding-inline-start: 4px; }
+.work-progress-steps > li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
+.work-progress-steps > li + li .work-progress-step { border-top: 1px solid var(--line-soft); }
+.work-progress-step {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: baseline;
+  gap: 12px;
+  padding-block: 7px;
+  overflow-wrap: anywhere;
+}
+.work-progress-goal { color: var(--text); }
+.work-progress-target, .work-progress-state { color: var(--muted); font-size: .78rem; }
+.work-progress-target { margin-top: 2px; }
+.work-progress-state[data-tone="success"] { color: var(--green); }
+.work-progress-state[data-tone="warning"] { color: var(--amber); }
+.work-progress-state[data-tone="error"] { color: var(--red); }
 @container (max-width: 490px) {
   .step-columns { display: none; }
   .timeline-step .step-summary {

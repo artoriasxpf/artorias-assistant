@@ -131,7 +131,8 @@ class DeepAgentRuntime:
             )})
             if child:
                 messages[1]['content'] = messages[1]['content'].split(' 当前任务结束时必须单独调用 finish_step')[0]
-            emit('work.execution.started', {'step_id': run['step_id']})
+            if not run.get('planned'):
+                emit('work.execution.started', {'step_id': run['step_id']})
         async with self.checkpoint_provider.open() as saver:
             if os.getenv('ARTORIAS_ENABLE_SUBAGENTS', '0') != '1':
                 middleware.append(DisabledSubagents())

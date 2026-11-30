@@ -140,7 +140,7 @@ class TaskRepository:
                 work.event(c, run, 'task.delivered', {'task_id': step['task'], 'key': step['key'],
                     'text': result.final_text, 'step_outcome': result.step_outcome, 'status': status,
                     'unit_id': run['unit_id']})
-                work.finish(c, run, 'complete', {'result': result.final_text})
+                work.finish(c, run, 'complete', {'result': result.final_text, 'outcome': result.step_outcome})
             elif step['status'] == 'waiting':
                 c.execute('DELETE FROM decisions WHERE run=?', (run['id'],))
             return status

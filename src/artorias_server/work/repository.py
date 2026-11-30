@@ -3,6 +3,7 @@ import json
 import os
 
 from artorias_shared.ids import uid
+from .progress import general_steps
 
 
 def event(db, run, kind, payload):
@@ -10,6 +11,16 @@ def event(db, run, kind, payload):
         'INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',
         (run['session'], run['id'], kind, json.dumps(payload, ensure_ascii=False)),
     ).lastrowid
+
+
+def progress_event(db, run, kind, payload=None, *, outcome=None, always=False):
+    payload = dict(payload or {}, step_id=run['step_id'], step_key=run['step_key'])
+    steps = general_steps(db, run['step_id'], unit_id=payload.get('unit_id'), outcome=outcome)
+    if steps:
+        payload.update(plan_id=run['step_id'], steps=steps)
+    if steps or always:
+        event(db, run, kind, payload)
+    return bool(steps)
 
 
 def _add_unit(db, step_id, name, goal, groups=None):
@@ -59,6 +70,9 @@ def start_step(store, run, step, proposal):
         db.execute("UPDATE runs SET status='work_active' WHERE id=?", (run['id'],))
         db.execute("UPDATE jobs SET status='parked' WHERE run=?", (run['id'],))
         event(db, run, 'task.started', {'task_id': step['task'], 'key': step['key']})
+        if proposal:
+            progress_event(db, dict(run, step_id=step_id, step_key=step['key']), 'work.plan.created',
+                           {'units': [item.key for item in proposal.units]})
     return step_id
 
 
@@ -91,6 +105,8 @@ def claim(db):
     result['attempt_id'] = attempt
     result['decision'] = json.loads(row['decision']) if row['decision'] else None
     result['unit_tool_groups'] = json.loads(row['tool_groups'])
+    result['planned'] = progress_event(db, result, 'work.unit.started',
+                                       {'unit_id': row['unit_id'], 'attempt_id': attempt})
     return result
 
 
@@ -142,15 +158,18 @@ def finish(db, run, action, payload=None):
     payload = payload or {}
     state, resume = 'ready', 1
     approval_seq = None
+    progress = None
+    outcome = None
     if action == 'plan':
-        event(db, run, 'work.plan.created', {'step_id': run['step_id'], 'units': [item['key'] for item in payload['units']]})
         from .models import WorkProposal
         install(db, run['step_id'], unit['id'], WorkProposal.model_validate(payload))
         resume = 0
+        progress = ('work.plan.created', {'units': [item['key'] for item in payload['units']]})
     elif action == 'complete':
         state, resume = 'done', 0
         db.execute('UPDATE execution_units SET result=? WHERE id=?', (payload['result'], unit['id']))
-        event(db, run, 'work.unit.completed', {'unit_id': unit['id'], 'name': unit['name']})
+        outcome = payload.get('outcome')
+        progress = ('work.unit.completed', {'unit_id': unit['id'], 'name': unit['name'], 'outcome': outcome})
     elif action == 'approval':
         state = 'waiting'
         approval_seq = event(db, run, 'approval.requested', dict(payload, unit_id=unit['id']))
@@ -158,15 +177,19 @@ def finish(db, run, action, payload=None):
         changed = db.execute("""UPDATE execution_limits SET paused=1,generation=generation+1
             WHERE step_id=? AND paused=0 RETURNING generation,call_limit""", (run['step_id'],)).fetchone()
         if changed:
-            event(db, run, 'execution.pause', dict(changed, step_id=run['step_id'], step_key=run['step_key']))
+            outcome = 'suspended'
+            progress = ('execution.pause', dict(changed, unit_id=unit['id'], status=outcome))
     elif action == 'fail':
         state, resume = 'failed', 0
-        event(db, run, 'work.unit.failed', dict(payload, unit_id=unit['id'], step_key=run['step_key']))
+        progress = ('work.unit.failed', dict(payload, unit_id=unit['id']))
     db.execute('UPDATE execution_runs SET status=? WHERE id=?', (action, run['attempt_id']))
     db.execute('UPDATE execution_units SET status=?,resume_graph=? WHERE id=?', (state, resume, unit['id']))
     db.execute('UPDATE unit_jobs SET attempt_id=NULL,decision=NULL,approval_seq=?,submission=NULL,side_effect_started=0,repair_pending=? WHERE unit_id=?',
                (approval_seq, int(payload.get('repair_pending', False)), unit['id']))
     refresh(db, run)
+    if progress:
+        kind, details = progress
+        progress_event(db, run, kind, details, outcome=outcome, always=True)
 
 
 def save_submission(store, run, action, payload):
@@ -180,17 +203,23 @@ def save_submission(store, run, action, payload):
             raise ValueError('本次单元已提交结果')
 
 
-def cancel(db, run):
+def cancel(db, run, *, status='cancelled'):
+    steps = {}
     for job in db.execute("""
-        SELECT j.* FROM unit_jobs j JOIN execution_units u ON u.id=j.unit_id
+        SELECT j.*,s.id AS step_id,s.step_key FROM unit_jobs j JOIN execution_units u ON u.id=j.unit_id
         JOIN execution_steps s ON s.id=u.step_id WHERE s.origin_run=? AND u.status NOT IN ('done','failed','blocked')
     """, (run['id'],)).fetchall():
+        steps[job['step_id']] = job['step_key']
         if job['attempt_id']:
             db.execute("UPDATE execution_runs SET status='cancelled' WHERE id=?", (job['attempt_id'],))
         if job['approval_seq']:
             event(db, run, 'approval.closed', {'request_seq': job['approval_seq'], 'reason': 'cancelled'})
         db.execute("UPDATE execution_units SET status='cancelled' WHERE id=?", (job['unit_id'],))
         db.execute('UPDATE unit_jobs SET attempt_id=NULL,approval_seq=NULL,decision=NULL WHERE unit_id=?', (job['unit_id'],))
+
+    for step_id, step_key in steps.items():
+        progress_event(db, dict(run, step_id=step_id, step_key=step_key), 'work.plan.stopped',
+                       {'status': status})
 
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='task_steps'").fetchone():
         steps = db.execute("""UPDATE task_steps SET status='interrupted'

@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from langchain_core.messages import AIMessage
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -43,13 +44,32 @@ def exercise(path, replies, *, initial=None, expected="completed"):
 
 
 def test_dynamic_units(tmp_path):
-    units = [dict(key=k,goal=k,output=k) for k in ['price','risk']]
+    units = [dict(key='risk', goal='核对风险', output='风险清单', depends_on=['price']),
+             dict(key='price', goal='核算价格', output='报价')]
     store = exercise(tmp_path, [
         call('propose_work_plan',dict(units=units,combine='汇总'),'p'),
         call('finish_work_unit',dict(result='价格'), 'a'),
         call('finish_work_unit',dict(result='风险'), 'b'),
         finish_message('报告')])
     assert len(store.query("SELECT * FROM execution_units WHERE status='done' AND name!='root'"))==2
+    rows = store.query("""SELECT kind, payload FROM events
+        WHERE kind IN ('work.plan.created','work.unit.completed') ORDER BY seq""")
+    assert [row['kind'] for row in rows] == ['work.plan.created'] + ['work.unit.completed'] * 3
+    snapshots = [json.loads(row['payload'])['steps'] for row in rows]
+    assert [[step['goal'] for step in version] for version in snapshots] == [
+        ['核算价格', '核对风险', '汇总']] * 4
+    assert [[step['status'] for step in version] for version in snapshots] == [
+        ['completed'] * n + ['pending'] * (3 - n) for n in range(4)]
+    assert snapshots[0][1]['output'] == '风险清单'
+
+    # Older records can show persisted state without inventing historical snapshots.
+    from artorias_server.sse.timeline import page
+    session = store.query('SELECT session FROM runs')[0]['session']
+    assert not page(store, session, None, 1)['turns'][0]['historical_work']
+    with store.tx() as db:
+        db.execute("UPDATE events SET payload=json_remove(payload,'$.steps') WHERE kind LIKE 'work.%'")
+    (historical,) = page(store, session, None, 1)['turns'][0]['historical_work']
+    assert historical['payload']['steps'] == snapshots[-1]
 
 
 def test_direct_step_continues_across_three_runs(tmp_path,monkeypatch):
@@ -69,6 +89,13 @@ def test_initial_proposal(tmp_path):
                                call('finish_work_unit',dict(result='B'),'b'),finish_message('完成')],
                      initial=proposal)
     assert len(store.query('SELECT * FROM execution_plans'))==1
+    rows = store.query("""SELECT kind,payload FROM events
+        WHERE kind IN ('work.plan.created','work.unit.started') ORDER BY seq""")
+    assert rows[0]['kind'] == 'work.plan.created'
+    assert [unit['status'] for unit in json.loads(rows[0]['payload'])['steps']] == ['pending'] * 3
+    assert [unit['status'] for unit in json.loads(rows[1]['payload'])['steps']] == [
+        'running', 'pending', 'pending',
+    ]
 
 
 def test_step_budget_parks_without_delivery(tmp_path,monkeypatch):

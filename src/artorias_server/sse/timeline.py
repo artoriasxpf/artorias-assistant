@@ -29,6 +29,41 @@ def latest_event(db, session, run, kind):
     ).fetchone()
 
 
+def historical_work(db, session, run):
+    """Show persisted state for older runs whose events predate step snapshots."""
+    from artorias_server.work.progress import analysis_steps, general_steps
+
+    plans = db.execute(
+        """SELECT s.id,s.step_key,1 AS general FROM execution_steps s
+           JOIN execution_plans p ON p.step_id=s.id WHERE s.origin_run=?""",
+        (run,),
+    ).fetchall()
+    if db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+                     AND name IN ('work_plans','work_units')""").fetchone()[0] == 2:
+        plans.extend(db.execute(
+            'SELECT id,step_key,0 AS general FROM work_plans WHERE run=? AND session=?',
+            (run, session),
+        ))
+    snapshots = []
+    for plan in plans:
+        if db.execute(
+            """SELECT 1 FROM events WHERE session=? AND run=? AND json_extract(payload,'$.plan_id')=?
+               AND kind IN ('work.plan.created','work.plan.updated','work.unit.completed','work.unit.failed',
+                            'work.plan.waiting','work.source.changed','work.plan.stopped','execution.pause')
+               AND json_type(payload,'$.steps')='array' LIMIT 1""",
+            (session, run, plan['id']),
+        ).fetchone():
+            continue
+        if plan['general']:
+            steps = general_steps(db, plan['id'])
+        else:
+            steps = analysis_steps(db, plan['id'])
+        if steps:
+            snapshots.append(dict(run=run, kind='work.plan.snapshot',
+                                  payload=dict(plan_id=plan['id'], step_key=plan['step_key'], steps=steps)))
+    return snapshots
+
+
 def turn_summary(db, session, row, has_reviews):
     run = row['id']
     rows = []
@@ -77,7 +112,8 @@ def turn_summary(db, session, row, has_reviews):
         (session, run),
     ).fetchone()
     return dict(id=run, order=row['position'], number=row['number'], first_seq=row['first_seq'], input=row['input'],
-                status=row['status'], reply=reply['content'] if reply else None, events=events)
+                status=row['status'], reply=reply['content'] if reply else None, events=events,
+                historical_work=historical_work(db, session, run))
 
 
 def require_session(db, session):
