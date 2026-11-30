@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessage
 from artorias_server.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS
 
 from .models import UnitSpec, WorkProposal
+from .prompts import WORK_PLAN_GUIDANCE
 from .repository import begin_side_effect, owned, save_submission
 
 
@@ -74,9 +75,11 @@ class Execution(AgentMiddleware):
             stop = offset + 4000
             return {'key': key, 'text': value[offset:stop], 'next_offset': stop if stop < len(value) else None}
 
-        @tool(return_direct=True)
+        @tool(return_direct=True, description=(
+            '根据已经确认的输入和边界提交工作计划。边界不清时先探索，探索后仍适合直接执行时继续当前单元。'
+            '需要拆分时单独调用本工具。\n' + WORK_PLAN_GUIDANCE
+        ))
         def propose_work_plan(units: list[UnitSpec], combine: str):
-            """Split the step into independently schedulable deliverables with explicit dependencies."""
             proposal = WorkProposal(units=units, combine=combine)
             save_submission(self.store, self.run, 'plan', proposal.model_dump())
             return '工作计划已保存'

@@ -459,7 +459,17 @@ function approvalEvent(event) {
     if (request.tool && request.kind === 'code_execution') {
       action.append(element('p', [request.execution_location, request.working_directory,
         request.mode, request.notice].filter(Boolean).join(' · ')));
+      if (request.read_roots?.length || request.write_roots?.length) {
+        const scopes = [
+          ...(request.read_roots || []).map(path => '只读 · ' + path),
+          ...(request.write_roots || []).map(path => '读写 · ' + path),
+        ];
+        action.append(element('pre', scopes.join('\n')));
+      }
       action.append(element('pre', request.argv ? JSON.stringify(request.argv) : request.code || request.path));
+    }
+    if (request.kind === 'file_access' && request.directory_access?.length) {
+      action.append(element('pre', request.path));
     }
     if (ids.size > 1 && !actions.length) {
       action.append(element('p', '逐项选择，选完自动提交', 'approval-batch-hint'));

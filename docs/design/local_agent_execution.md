@@ -162,6 +162,8 @@ runtime 可部署在云端，负责 agent loop、审批和执行记录。每次�
 
 workspaces 的映射值也可填写，例如 `{"root":"/absolute/project","access":"read"}`。设备端在 prepare 和 start 时分别核验该范围，允许值为 read 和 write。
 
+macOS Seatbelt runner 的 `run_python` 和 `run_command` 支持额外就地目录。调用时通过 `read_roots` 声明只读目录，使用 `workspace_rw` 时也可通过 `write_roots` 声明读写目录。两者都使用同一设备上的绝对路径。运行时复用已有授权，缺少授权时先请求本次目录许可，再走执行审批。独立 runner 还需在设备配置中声明可委托目录，例如 `"external_roots":{"/absolute/shared":"read","/absolute/reports":"write"}`。未列出的范围由设备端拒绝。
+
 设置 ARTORIAS_RUNNER_TOKEN 为双方共享的高熵随机密钥（至少 32 字符），ARTORIAS_RUNNER_CONFIG 指向上述文件，再启动单 worker：
 
 ~~~sh

@@ -124,8 +124,8 @@ class DeepAgentRuntime:
             messages.insert(0, {'role': 'system', 'content': (
                 '以下是当前工作单元及其直接依赖的结果。只执行本单元目标，保留任务约束。'
                 '子单元用 finish_work_unit 提交结论、来源和未核实范围。汇总单元用 finish_step 交付。'
-                '当可独立调度的子问题有明确产物、依赖和汇总方式，且拆分能缩小上下文、减少重做或允许并行时，'
-                '直接执行的 root 可以单独调用 propose_work_plan。已经完成的探索可写入子目标，预算不足由程序续跑。'
+                '根单元直接执行时可先探索以确认输入和范围。需要拆分时按 propose_work_plan 的说明提交计划。'
+                '预算不足由程序续跑。'
                 + json.dumps({'unit': general.unit['name'], 'goal': general.unit['goal'],
                               'dependency_results': general.dependency_context()}, ensure_ascii=False)
             )})

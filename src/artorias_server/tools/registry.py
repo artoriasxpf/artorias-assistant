@@ -212,9 +212,14 @@ def build_tools(ws, emit, *, sandbox=None, execution_service=None):
         allow_delete: bool = False, execution_hint: str = 'auto',
         environment: str = 'python-default', timeout_seconds: int = 120,
         dependencies: list[str] | None = None,
+        read_roots: list[str] | None = None, write_roots: list[str] | None = None,
     ) -> dict:
         """Run Python from exactly one of path (workspace script) or code (inline source).
-        workspace_ro reads the live workspace; workspace_rw writes it immediately. Use relative paths.
+        workspace_ro reads the live workspace; workspace_rw writes it immediately.
+        Declare external absolute directories in read_roots or write_roots before
+        accessing them. Specify write_roots only in workspace_rw. Use relative
+        working_directory and script paths. An empty glob does not verify access;
+        use os.scandir to surface enumeration errors.
         Execution requires approval. Auto uses the linked
         workspace's execution environment. Inputs are staged under /inputs,
         code under /app, and outputs under /outputs. workspace_copy requires
@@ -234,6 +239,8 @@ def build_tools(ws, emit, *, sandbox=None, execution_service=None):
             working_directory=working_directory,
             code_directory=code_directory, allow_delete=allow_delete, execution_hint=execution_hint,
             environment=environment, timeout_seconds=timeout_seconds, dependencies=dependencies or [],
+            **({'read_roots': read_roots} if read_roots else {}),
+            **({'write_roots': write_roots} if write_roots else {}),
             **publication,
         )
         if in_place:
@@ -252,12 +259,17 @@ def build_tools(ws, emit, *, sandbox=None, execution_service=None):
     @tool(args_schema=CommandArguments)
     async def run_command(tool_call_id: Annotated[str, InjectedToolCallId], argv: list[str],
                           mode: str = 'workspace_ro', working_directory: str | None = None,
-                          inputs: list[InputResource] | None = None, timeout_seconds: int = 120):
+                          inputs: list[InputResource] | None = None, timeout_seconds: int = 120,
+                          read_roots: list[str] | None = None, write_roots: list[str] | None = None):
         """Run argv in the bound workspace sandbox after approval. Supports installed rg, git status
         and ruff format. Use workspace_ro to inspect, workspace_rw for immediate changes, or
-        isolated with declared inputs at /inputs/name. No shell syntax or interactive stdin."""
+        isolated with declared inputs at /inputs/name. Declare additional absolute
+        directories in read_roots, or in write_roots for workspace_rw.
+        No shell syntax or interactive stdin."""
         request = CommandRequest(argv=argv,mode=mode,working_directory=working_directory,
-                                 inputs=inputs or [],timeout_seconds=timeout_seconds)
+                                 inputs=inputs or [],timeout_seconds=timeout_seconds,
+                                 **({'read_roots': read_roots} if read_roots else {}),
+                                 **({'write_roots': write_roots} if write_roots else {}))
         return await run_bound(tool_call_id, request, 'run_command')
 
     tools = [project_tree, project_list, project_read, project_write, project_edit,
