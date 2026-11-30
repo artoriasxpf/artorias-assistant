@@ -2,6 +2,7 @@ from task_fixtures import plan_item, finish_message, deliver
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import asyncio
 import json
+import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
@@ -11,6 +12,32 @@ from artorias_device.workspace.local_workspace import LocalWorkspace
 
 class FakeModel(GenericFakeChatModel):
     def bind_tools(self,tools,**kwargs):return self
+
+
+@pytest.mark.parametrize(('setting', 'enabled'), [(None, False), ('0', False), ('1', True)])
+def test_subagent_environment_switch(tmp_path, monkeypatch, setting, enabled):
+    if setting is None:
+        monkeypatch.delenv('ARTORIAS_ENABLE_SUBAGENTS', raising=False)
+    else:
+        monkeypatch.setenv('ARTORIAS_ENABLE_SUBAGENTS', setting)
+    offered = set()
+
+    class ToolProbe(FakeModel):
+        def bind_tools(self, tools, **kwargs):
+            offered.update(tool.name for tool in tools)
+            return self
+
+    store = Store(tmp_path/'app.sqlite')
+    store.submit(store.session(), '检查工具', 'key')
+    model = ToolProbe(messages=iter([AIMessage(content='完成')]), disable_streaming=True)
+    runtime = DeepAgentRuntime(tmp_path, store, model_factory=lambda: model)
+
+    async def execute():
+        return [event async for event in runtime.execute(store.claim())]
+
+    assert asyncio.run(execute())[-1] == ('assistant.final', {'text': '完成'})
+    assert 'project_read' in offered
+    assert ('task' in offered) is enabled
 
 class StreamingToolModel(FakeModel):
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):

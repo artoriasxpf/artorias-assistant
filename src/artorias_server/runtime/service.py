@@ -5,6 +5,7 @@ from artorias_server.permissions import MissingPermission
 from artorias_shared.workspace import ConnectorUnavailable
 from deepagents import create_deep_agent
 from deepagents.middleware.filesystem import FilesystemMiddleware
+from langchain.agents.middleware import AgentMiddleware
 from artorias_server.model_provider.factory import create_model
 from .budget import RequestBudget, RequestTooLarge
 from .model_activity import ModelActivity
@@ -15,6 +16,15 @@ from .step_repair import repair_submission
 from artorias_server.workspace.factory import WorkspaceFactory
 from artorias_server.tools.registry import build_tools
 from artorias_server.tools.analysis.location import LocationReady
+
+
+class DisabledSubagents(AgentMiddleware):
+    """Replace DeepAgents' built-in subagent middleware by name."""
+
+    @property
+    def name(self):
+        return 'SubAgentMiddleware'
+
 
 class DeepAgentRuntime:
     def __init__(self, data, store, *, workspace_factory=None, model_factory=None,
@@ -272,6 +282,8 @@ class DeepAgentRuntime:
             messages.insert(0, {'role':'system','content': '独立调度可减少重做或上下文时可调用 propose_work_plan。子单元只调用 finish_work_unit 交付，root 调用 finish_step。当前单元：' + json.dumps([general.unit['name'],general.unit['goal'],{k:general.results[k] for k in deps}],ensure_ascii=False)})
             emit('work.execution.started', dict(step_id=general.step, unit_id=general.unit['id'], execution_run_id=general.id))
         async with self.checkpoint_provider.open() as saver:
+            if os.getenv('ARTORIAS_ENABLE_SUBAGENTS', '0') != '1':
+                middleware.append(DisabledSubagents())
             internal_files=FilesystemMiddleware(
                 tools=['read_file'],
                 custom_tool_descriptions={'read_file': (
