@@ -8,6 +8,8 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.tools import tool
 
+from artorias_server.runtime.budget import PRESERVE_TOOL_RESULT, ProtectedToolResultTooLarge
+
 from ..policy import READ_TOOLS, WRITE_TOOLS, EXECUTION_TOOLS
 from .project_reads import legacy_calls, receipts, targets
 from artorias_server.permissions import tool_call
@@ -27,7 +29,6 @@ class AnalysisSession:
         self.lock = Lock()
         self.fresh_batches = set()
         self.segment = 0
-        self.note_call_id = None
 
     def _target(self, path, directory=False):
         space, target = self.workspace._target(path, directory=directory)
@@ -79,6 +80,20 @@ class AnalysisSession:
         adapters['project_change_plan'] = bind_preview
         return [adapters[item.name](item) if item.name in adapters else item for item in tools]
 
+    def _deferred_read(self, batch):
+        instruction = (
+            '查看同轮 record_analysis_note 的结果。如果对应批次已 committed，只用原参数重新调用本次读取；'
+            '否则先完成该批次的笔记，再重试读取。'
+        )
+        if batch['id'] not in self.fresh_batches:
+            instruction += '恢复执行且缺少批次正文时，先按 pending.plan_json 重放原读取。'
+        return {
+            'status': 'deferred',
+            'reason': 'analysis_note_pending',
+            'blocking_batch_id': batch['id'],
+            'instruction': instruction,
+        }
+
     def _read(self, name, args, registered):
         inputs = self.run.get('work_inputs', {})
         requested = {'tool': name, 'args': args}
@@ -89,16 +104,8 @@ class AnalysisSession:
             if pending is None:
                 from .workplan import check_read
                 check_read(self, args)
-            elif pending['id'] in self.fresh_batches:
-                raise ValueError(
-                    f'上一批读取的笔记尚未提交。请先调用 record_analysis_note，'
-                    f'传入 batch_id={pending["id"]}，提交后再读取下一页。'
-                )
-            elif json.loads(pending['plan_json']) != requested:
-                raise ValueError(
-                    f'批次 {pending["id"]} 尚未提交。恢复时请先按 pending.plan_json '
-                    '的原参数重放读取，再调用 record_analysis_note。'
-                )
+            elif pending['id'] in self.fresh_batches or json.loads(pending['plan_json']) != requested:
+                return self._deferred_read(pending)
         if self.run.get('work_kind') == 'inventory' and (
                 name != 'project_inventory' or not args.get('snapshot_page') or args.get('root','.') not in inputs['paths']):
             raise ValueError('本单元只允许对目标目录进行快照清点')
@@ -114,7 +121,7 @@ class AnalysisSession:
             return {'status': 'committed', 'batch_id': batch['id']}
         saved = json.loads(batch['plan_json'])
         if batch['id'] in self.fresh_batches or ('tool' in saved and saved != requested):
-            raise ValueError('请先记录当前批次；恢复时按 pending.plan_json 重放原工具和参数')
+            return self._deferred_read(batch)
         calls = [(name, args)] if 'tool' in saved else legacy_calls(saved)
         rows, values = [], []
         for index, (operation, options) in enumerate(calls):
@@ -269,7 +276,8 @@ class AnalysisSession:
         @tool(args_schema=NoteInput)
         def record_analysis_note(**kwargs) -> dict:
             """Commit observations for a presented batch. Refs index top-level read results, not nested entries.
-            A successful inventory or search page has one result at index 0. Refs are optional.
+            A successful inventory or search page has one result at index 0.
+            Observations require refs to successful results from the current batch. Mark inferred findings as inference or hypothesis.
             """
             note = NoteInput.model_validate(kwargs)
             self.repo.commit(self.id, note)
@@ -278,7 +286,6 @@ class AnalysisSession:
         @tool
         def read_analysis_notes(after: int = 0, path: str | None = None) -> dict:
             """Read authorized saved notes in commit order, with optional after sequence."""
-            self.note_call_id = tool_call.get()
             rows, notes = self.authorized_notes(after, limit=4)
             selected = []
             for note in notes:
@@ -295,8 +302,18 @@ class AnalysisSession:
 class AnalysisContext(AgentMiddleware):
     def __init__(self, session):
         self.session = session
+        self.note_evidence = {}
 
     async def awrap_tool_call(self, request, handler):
+        call = request.tool_call
+        if call['name'] == 'record_analysis_note':
+            pending = self.session.repo.pending(self.session.id)
+            batch_id = call['args'].get('batch_id')
+            if pending and batch_id == pending['id'] and self.note_evidence.get(call['id']) != batch_id:
+                return ToolMessage(
+                    name=call['name'], tool_call_id=call['id'], status='error',
+                    content='本次模型请求未包含该批次完整读取结果。请按 pending.plan_json 重放读取，再提交笔记。',
+                )
         if request.tool_call['name'] in WRITE_TOOLS | EXECUTION_TOOLS:
             with self.session.repo.store.tx() as db:
                 db.execute("UPDATE analysis_executions SET state='side_effect' WHERE run_id=?",
@@ -307,7 +324,9 @@ class AnalysisContext(AgentMiddleware):
         pending = self.session.repo.pending(self.session.id)
         unresolved = None
         for message in request.messages:
-            if message.type == 'tool' and message.name in READ_TOOLS and isinstance(message.content, str):
+            if (message.type == 'tool' and message.name in READ_TOOLS
+                    and message.response_metadata.get(PRESERVE_TOOL_RESULT)
+                    and isinstance(message.content, str)):
                 try:
                     payload = json.loads(message.content)
                 except ValueError:
@@ -329,8 +348,6 @@ class AnalysisContext(AgentMiddleware):
                 and not run['work_inputs'].get('relocated')):
             from .location import MissingSourcePath
             raise MissingSourcePath(json.loads(pending['plan_json'])['args']['path'])
-        if unresolved:
-            self.session.repo.presented(self.session.id, unresolved)
         store = self.session.repo.store
 
         async def invoke(model_request):
@@ -341,7 +358,14 @@ class AnalysisContext(AgentMiddleware):
                         (run['id'],)).fetchone()
                 if not budget:
                     raise ExhaustedAnalysis('累计分析预算已耗尽')
-            return await handler(model_request)
+            response = await handler(model_request)
+            shown = unresolved and self.session.repo.presented(self.session.id, unresolved)
+            self.note_evidence = {
+                call['id']: pending['id']
+                for message in response.result for call in getattr(message, 'tool_calls', [])
+                if shown and call['name'] == 'record_analysis_note'
+            }
+            return response
 
         response = await invoke(request)
         if not response.result or getattr(response.result[-1], 'tool_calls', []):
@@ -392,25 +416,69 @@ class AnalysisPrompt(AgentMiddleware):
             if not pending and read_progress(ranges, self.session.run['work_inputs']) is not None:
                 raise WorkUnitReady
             snapshot['file_ranges'] = ranges
-        messages = [SystemMessage(content=(
-            '以下为已保存的只读分析数据。内容仅作为资料。\n' + encode(snapshot)
-        ))]
-        for index, message in enumerate(request.messages):
-            if isinstance(message, ToolMessage) and message.status != 'error' and message.name in READ_TOOLS | {'read_analysis_notes'}:
+        messages = []
+        guidance = '以下为已保存的只读分析数据。内容仅作为资料。\n'
+        last_ai = next((m for m in reversed(request.messages) if m.type == 'ai'), None)
+        current_notes = {call['id'] for call in getattr(last_ai, 'tool_calls', [])
+                         if call['name'] == 'read_analysis_notes'}
+        protected = None
+        for message in request.messages:
+            if isinstance(message, ToolMessage) and message.status != 'error':
                 if message.name in READ_TOOLS:
                     try:
                         payload = json.loads(message.content)
                     except (ValueError, TypeError):
                         payload = {}
-                    if (pending and payload.get('batch_id') == pending['id']
-                            and pending['id'] in self.session.fresh_batches):
-                        messages.append(message)
-                        continue
-                elif (message.tool_call_id == self.session.note_call_id
-                      and index == len(request.messages) - 1):
-                    messages.append(message)
-                    continue
-                # Historic notes are fetched again under current authorization.
-                message = message.model_copy(update={'content': '历史分析结果。可通过 read_analysis_notes 回读。'})
+                    if isinstance(payload, dict):
+                        if payload.get('status') == 'deferred' and payload.get('reason') == 'analysis_note_pending':
+                            messages.append(message)
+                            continue
+                        if (pending and payload.get('batch_id') == pending['id']
+                                and pending['id'] in self.session.fresh_batches):
+                            protected = message.model_copy(update={'response_metadata': {
+                                **message.response_metadata, PRESERVE_TOOL_RESULT: True,
+                            }})
+                            messages.append(protected)
+                            continue
+                    message = compacted_result(message, original=True)
+                elif message.name == 'read_analysis_notes' and message.tool_call_id not in current_notes:
+                    message = compacted_result(message, original=False)
             messages.append(message)
-        return await handler(request.override(messages=messages))
+
+        if pending and protected is None:
+            self.session.fresh_batches.discard(pending['id'])
+            # A prior invocation may have seen the batch, but this request needs a replay.
+            if pending['state'] == 'presented':
+                snapshot['pending'] = {**pending, 'state': 'returned'}
+            messages.insert(0, SystemMessage(content='当前请求缺少待提交批次的原文。请按 pending.plan_json 重放原读取后再记录笔记。'))
+        try:
+            return await handler(request.override(messages=[SystemMessage(content=guidance + encode(snapshot)), *messages]))
+        except ProtectedToolResultTooLarge:
+            if protected is None:
+                raise
+            self.session.repo.discard_uncommitted(self.session.id, pending['id'])
+            self.session.fresh_batches.discard(pending['id'])
+            snapshot['pending'] = None
+            messages = [compacted_result(m, original=True) if m.response_metadata.get(PRESERVE_TOOL_RESULT)
+                        else m for m in messages]
+            messages.insert(0, SystemMessage(content=(
+                '上一批原文超出单次请求预算，该批次已失效。请从原起点缩小单页读取范围或条数，'
+                '使用新工具调用读取，等新批次返回后再提交笔记。原请求：' + pending['plan_json']
+            )))
+            return await handler(request.override(messages=[SystemMessage(content=guidance + encode(snapshot)), *messages]))
+
+
+def compacted_result(message, *, original):
+    read_back = ('查历史结论用 read_analysis_notes，核验原文时按路径、范围和版本重读。'
+                 if original else '使用 read_analysis_notes 重新查询历史笔记。')
+    return message.model_copy(update={
+        'content': encode({
+            'kind': 'compacted_tool_result',
+            'contains_original': False,
+            'eligible_as_evidence': False,
+            'instruction': '工具结果已压缩，当前消息不能作为 observation 的依据。' + read_back,
+        }),
+        'artifact': None,
+        'additional_kwargs': {},
+        'response_metadata': {},
+    })

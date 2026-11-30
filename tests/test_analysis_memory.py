@@ -23,8 +23,10 @@ class AnalysisModel(GenericFakeChatModel):
         for message in reversed(messages):
             if isinstance(message, ToolMessage) and message.name == 'project_read':
                 if message.content.startswith('{'):
-                    batch = json.loads(message.content)
-                    break
+                    payload = json.loads(message.content)
+                    if 'batch_id' in payload:
+                        batch = payload
+                        break
         names = [item.name for item in messages if isinstance(item, ToolMessage)]
         if batch:
             assert batch['content'] == '示例文件\n'
@@ -65,7 +67,25 @@ def test_analysis_pipeline_commits_actual_presented_range(tmp_path, monkeypatch)
             'roots': ['example.txt'],
         })])
 
-    model = AnalysisModel(messages=iter([]), disable_streaming=True)
+    class EvidenceModel(AnalysisModel):
+        rejected_observation: bool = False
+
+        def _reply(self, reply, messages, *args, **kwargs):
+            if reply.tool_calls and reply.tool_calls[0]['name'] == 'record_analysis_note':
+                errors = [m.content for m in messages if isinstance(m, ToolMessage) and m.status == 'error']
+                if not self.rejected_observation:
+                    reply.tool_calls[0]['id'] = 'unsupported-observation'
+                    reply.tool_calls[0]['args']['findings'][0].pop('refs')
+                    self.rejected_observation = True
+                else:
+                    assert any('observation 必须引用' in error for error in errors)
+            if any(m.name == 'record_analysis_note' and m.status == 'success'
+                   for m in messages if isinstance(m, ToolMessage)):
+                old_read = next(m for m in messages if isinstance(m, ToolMessage) and m.name == 'project_read')
+                assert json.loads(old_read.content)['eligible_as_evidence'] is False
+            return super()._reply(reply, messages, *args, **kwargs)
+
+    model = EvidenceModel(messages=iter([]), disable_streaming=True)
     runtime = TaskRuntime(data, store, engine=create_engine(data, store, model_factory=lambda: model), planner=plan)
     asyncio.run(Scheduler(store, runtime).execute(run))
     assert store.query('SELECT status,result FROM task_steps') == [
@@ -272,10 +292,36 @@ def test_analysis_policy_and_project_receipts(tmp_path, monkeypatch):
         token = tool_call.set(str(i))
         try:
             result = bound[name].invoke(args)
-            with pytest.raises(ValueError, match='先记录'):
-                bound['project_tree'].invoke({})
+            deferred = bound['project_tree'].invoke({})
+            assert deferred['status'] == 'deferred'
+            assert deferred['blocking_batch_id'] == result['batch_id']
+            assert 'batch_id' not in deferred
+            assert analysis.repo.pending(analysis.id)['id'] == result['batch_id']
             analysis.repo.presented(analysis.id, result)
-            bound['record_analysis_note'].invoke({'batch_id': result['batch_id'], 'summary': name})
+            note = {'batch_id': result['batch_id'], 'summary': name}
+            if name == 'project_read':
+                from concurrent.futures import ThreadPoolExecutor
+                from threading import Event
+
+                started, release = Event(), Event()
+                commit = analysis.repo.commit
+
+                def delayed_commit(*args):
+                    started.set()
+                    assert release.wait(5)
+                    return commit(*args)
+
+                with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+                    patch.setattr(analysis.repo, 'commit', delayed_commit)
+                    future = pool.submit(bound['record_analysis_note'].invoke, note)
+                    try:
+                        assert started.wait(5)
+                        assert bound[name].invoke(args)['blocking_batch_id'] == result['batch_id']
+                    finally:
+                        release.set()
+                    assert future.result()['status'] == 'committed'
+            else:
+                bound['record_analysis_note'].invoke(note)
             row = json.loads(analysis.repo.notes(analysis.id, after=i)[0]['body_json'])['receipt'][0]
             assert (row['kind'], row['status']) == (kind, 'ok')
         finally:
@@ -338,3 +384,62 @@ def test_mixed_analysis_writes_once_after_read_and_note(tmp_path, monkeypatch, i
         asyncio.run(Scheduler(store, runtime).execute(run))
         assert store.query('SELECT status FROM runs') == [{'status': 'completed'}], store.events(session, 0)
     assert (tmp_path / 'project' / 'report.txt').read_text() == '找到示例'
+
+
+def test_oversized_pending_result_requires_smaller_reread(tmp_path, monkeypatch):
+    from dataclasses import dataclass, replace
+
+    from artorias_server.runtime.budget import RequestBudget
+    from artorias_server.tools.analysis.service import AnalysisPrompt, AnalysisSession
+
+    monkeypatch.setenv('ARTORIAS_WORKSPACE', str(tmp_path / 'project'))
+    monkeypatch.setenv('ARTORIAS_REQUEST_MAX_BYTES', '4000')
+    monkeypatch.setattr('artorias_server.runtime.budget.get_stream_writer', lambda: lambda _: None)
+    (tmp_path / 'data').mkdir()
+    store = Store(tmp_path / 'data' / 'state.sqlite')
+    session = store.session()
+    store.submit(session, '分析文件', 'run')
+    run = store.claim()
+    workspace = create_workspace(store, session, run['id'])
+    analysis = AnalysisSession(store, dict(run, step_key='inspect', task_id='task', analysis_plan={
+        'analysis_type': 'document_directory', 'intent': 'summary', 'goal': '分析文件', 'roots': ['.'],
+    }), workspace)
+    args = {'path': 'example.txt', 'unit': 'byte', 'limit': 12000}
+    batch = analysis.repo.plan(analysis.id, 'wide', {'tool': 'project_read', 'args': args})
+    payload = {'batch_id': batch['id'], 'content': 'x' * 12000}
+    analysis.repo.returned(batch['id'], [], payload)
+    analysis.fresh_batches.add(batch['id'])
+
+    @dataclass
+    class Request:
+        messages: list
+        system_message = None
+        tools = ()
+        model_settings = {}
+
+        def override(self, **kwargs):
+            return replace(self, **kwargs)
+
+    request = Request([
+        AIMessage(content='', tool_calls=[
+            {'id': 'read', 'name': 'project_read', 'args': args},
+            {'id': 'notes', 'name': 'read_analysis_notes', 'args': {}},
+        ]),
+        ToolMessage(content='recent note', name='read_analysis_notes', tool_call_id='notes'),
+        ToolMessage(content=json.dumps(payload), name='project_read', tool_call_id='read'),
+    ])
+
+    async def model(fitted):
+        assert any('缩小单页读取范围' in message.content for message in fitted.messages)
+        assert any(message.content == 'recent note' for message in fitted.messages)
+        result = next(message for message in fitted.messages if getattr(message, 'name', None) == 'project_read')
+        assert json.loads(result.content)['eligible_as_evidence'] is False
+        return 'smaller request'
+
+    async def check_budget(assembled):
+        return await RequestBudget().awrap_model_call(assembled, model)
+
+    assert asyncio.run(AnalysisPrompt(analysis).awrap_model_call(request, check_budget)) == 'smaller request'
+    assert analysis.repo.pending(analysis.id) is None
+    assert not analysis.repo.notes(analysis.id)
+    assert store.query('SELECT state FROM analysis_batches') == [{'state': 'obsolete'}]

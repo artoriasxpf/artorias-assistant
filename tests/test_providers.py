@@ -109,3 +109,23 @@ def test_deepseek_budget_compaction_does_not_invent_assistant_turns():
 
     # Even the last-resort fallback must not drop the current reasoning exchange.
     assert _fit_messages(messages, {}, 100)[-2] is latest[0]
+
+
+def test_request_budget_preserves_pending_batch_with_newer_tool_result():
+    from langchain_core.messages import AIMessage, ToolMessage
+    from artorias_server.runtime.budget import PRESERVE_TOOL_RESULT, _fit_messages, _size
+
+    def exchange(call_id, tool_name, content, *, protected=False):
+        return [
+            AIMessage(content='', tool_calls=[{'id': call_id, 'name': tool_name, 'args': {}}]),
+            ToolMessage(content=content, name=tool_name, tool_call_id=call_id,
+                        response_metadata={PRESERVE_TOOL_RESULT: protected}),
+        ]
+
+    pending = exchange('read', 'project_read', '原始正文' * 200, protected=True)
+    history = exchange('history', 'read_analysis_notes', '旧内容' * 2000)
+    latest = exchange('next', 'read_analysis_notes', '新笔记')
+    fitted = _fit_messages([*history, *pending, *latest], {}, 5000)
+    assert _size({'messages': [message.model_dump() for message in fitted]}) <= 5000
+    assert all(message in fitted for message in pending)
+    assert all(message in _fit_messages([*pending, *latest], {}, 100) for message in pending)

@@ -307,7 +307,29 @@ def test_multiple_pages_ranges_reduction_and_changed_source(tmp_path, monkeypatc
             ],
         )
 
-    model = PartitionModel(messages=iter([]), disable_streaming=True)
+    class PartialSynthesisModel(PartitionModel):
+        repaired: bool = False
+
+        def _generate(self, messages, *args, **kwargs):
+            if messages[-1].text.startswith("修正本步交付"):
+                from langchain_anthropic.chat_models import _format_messages
+
+                _format_messages(messages, model="claude-sonnet-4-5")
+                assert sum(isinstance(m, SystemMessage) for m in messages) == 1
+                assert "final_text" in messages[-1].text
+                assert isinstance(messages[-2], HumanMessage)
+                assert "已核验清单" in messages[-2].text and "coverage" in messages[-2].text
+                self.repaired = True
+                reply = finish_message("已分析可读文件，二进制文件尚未核验。")
+                reply.tool_calls[0]["args"]["step_outcome"] = "partial"
+                return ChatResult(generations=[ChatGeneration(message=reply)])
+            response = super()._generate(messages, *args, **kwargs)
+            for call in response.generations[0].message.tool_calls:
+                if call["name"] == "finish_step":
+                    call["args"] = {"step_outcome": "partial"}
+            return response
+
+    model = PartialSynthesisModel(messages=iter([]), disable_streaming=True)
     runtime = TaskRuntime(
         data, store, engine=create_engine(data, store, model_factory=lambda: model), planner=planner
     )
@@ -324,6 +346,7 @@ def test_multiple_pages_ranges_reduction_and_changed_source(tmp_path, monkeypatc
     assert store.query("SELECT status FROM runs") == [{"status": "completed"}], store.query(
         "SELECT kind,payload FROM events WHERE kind IN ('run.failed','work.plan.waiting')"
     )
+    assert model.repaired
     assert changed and store.query(
         "SELECT 1 FROM work_units WHERE kind='reduce' AND status='completed'"
     )
@@ -471,13 +494,15 @@ def test_full_notes_are_partitioned_without_truncation(tmp_path, monkeypatch):
     errors = store.query("""SELECT json_extract(payload,'$.content') AS content FROM events
         WHERE kind='tool.result' AND json_extract(payload,'$.name')='project_read'
         AND json_extract(payload,'$.status')='error'""")
-    assert len(errors) == 4
-    assert all(
-        "record_analysis_note" in row["content"]
-        and "batch_id=" in row["content"]
-        and "offset=" not in row["content"]
-        for row in errors
-    )
+    assert not errors
+    deferred = store.query("""SELECT json_extract(payload,'$.content') AS content FROM events
+        WHERE kind='tool.result' AND json_extract(payload,'$.name')='project_read'
+        AND json_extract(payload,'$.content') LIKE '%analysis_note_pending%'""")
+    assert len(deferred) == 4
+    for row in deferred:
+        result = json.loads(row["content"])
+        assert result["status"] == "deferred"
+        assert store.query("SELECT 1 FROM analysis_notes WHERE batch_id=?", (result["blocking_batch_id"],))
     assert store.query("SELECT count(*) AS count FROM analysis_batches") == [{"count": 5}]
     summaries = store.query("SELECT summary FROM work_units WHERE kind='reduce' ORDER BY ordinal")
     assert [len(row["summary"].encode()) for row in summaries] == [len("已重新综合".encode()), 4986]

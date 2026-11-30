@@ -90,7 +90,7 @@ class DeepAgentRuntime:
 
             @tool(args_schema=FinishStep, return_direct=True)
             def finish_step(**kwargs):
-                """Deliver final_text. For applicable criteria give id, claim and a plain-language reason. File deliveries are optional. Milestones and blocker changes may cite response, a declared delivery, or a saved execution ID from this step."""
+                """Always provide nonblank final_text for completed, partial, blocked and failed. Explain delivered work and outstanding limitations. For applicable criteria give id, claim and a plain-language reason. File deliveries are optional. Milestones and blocker changes may cite response, a declared delivery, or a saved execution ID from this step."""
                 if analysis and analysis.repo.pending(analysis.id):
                     raise ValueError("请先调用 record_analysis_note 提交当前批次，再交付")
                 submission = validate_submission(kwargs)
@@ -98,7 +98,7 @@ class DeepAgentRuntime:
                 return submission.final_text
 
             tools.append(finish_step)
-            messages[0]['content'] += ' 当前任务结束时必须单独调用 finish_step，提交 final_text、step_outcome。final_text 写本步实际成果、结论及仍未解决的限制，使用面向用户的自然语言。内部标准编号、约束编号和步骤 key 留在结构化字段中。根据本步目标、相关历史交互和实际工具结果，对 criterion_refs 指定的标准和必选 local_reviews 填写 id、claim 和自然语言 reason。未指定 criterion_refs 时填写快照中全部必选标准。没有足够依据时填 partial 或 unmet。普通文字无需证据编号或 deliveries。milestones 和 blocker_changes 的 evidence_refs 默认使用 response，也可引用本步工具返回的 execution_id。显式要求用户审阅文件时，使用发布工具返回的 artifact_id 并声明 deliveries。'
+            messages[0]['content'] += ' 当前任务结束时必须单独调用 finish_step，所有 step_outcome（含 partial、blocked、failed）都必须提交非空 final_text。final_text 写本步实际成果、结论及仍未解决的限制，使用面向用户的自然语言。内部标准编号、约束编号和步骤 key 留在结构化字段中。根据本步目标、相关历史交互和实际工具结果，对 criterion_refs 指定的标准和必选 local_reviews 填写 id、claim 和自然语言 reason。未指定 criterion_refs 时填写快照中全部必选标准。没有足够依据时填 partial 或 unmet。普通文字无需证据编号或 deliveries。milestones 和 blocker_changes 的 evidence_refs 默认使用 response，也可引用本步工具返回的 execution_id。显式要求用户审阅文件时，使用发布工具返回的 artifact_id 并声明 deliveries。'
 
         thread_id=run.get('thread_id',run['id'])
         analysis = None
@@ -269,7 +269,7 @@ class DeepAgentRuntime:
             tools.extend(general.control_tools())
             middleware.append(general)
             deps = json.loads(general.unit['dependencies'])
-            messages.append({'role':'system','content': '独立调度可减少重做或上下文时可调用 propose_work_plan。子单元只调用 finish_work_unit 交付，root 调用 finish_step。当前单元：' + json.dumps([general.unit['name'],general.unit['goal'],{k:general.results[k] for k in deps}],ensure_ascii=False)})
+            messages.insert(0, {'role':'system','content': '独立调度可减少重做或上下文时可调用 propose_work_plan。子单元只调用 finish_work_unit 交付，root 调用 finish_step。当前单元：' + json.dumps([general.unit['name'],general.unit['goal'],{k:general.results[k] for k in deps}],ensure_ascii=False)})
             emit('work.execution.started', dict(step_id=general.step, unit_id=general.unit['id'], execution_run_id=general.id))
         async with self.checkpoint_provider.open() as saver:
             internal_files=FilesystemMiddleware(
@@ -543,13 +543,21 @@ class DeepAgentRuntime:
                             problem = str(message.content)[:1500]
                             break
                     if analysis:
-                        from langchain_core.messages import SystemMessage
-                        history = [
-                            message.model_copy(update={'content': '本次分析已保存的结论见分析快照。', 'artifact': None})
-                            if message.type == 'tool' and message.name in READ_TOOLS | {'read_analysis_notes','read_work_notes'}
-                            else message for message in history
-                        ]
-                        history.append(SystemMessage(content=json.dumps(analysis.snapshot(), ensure_ascii=False)))
+                        from langchain_core.messages import HumanMessage
+                        from artorias_server.tools.analysis.service import compacted_result
+                        snapshot = analysis.snapshot()
+                        # A pending batch can still have original evidence in this transcript.
+                        if not snapshot['pending']:
+                            history = [
+                                compacted_result(message, original=message.name in READ_TOOLS)
+                                if message.type == 'tool' and message.status != 'error'
+                                and message.name in READ_TOOLS | {'read_analysis_notes', 'read_work_notes'}
+                                else message for message in history
+                            ]
+                        context = '以下为本次分析的上下文资料。\n'
+                        if unit and unit['kind'] == 'synthesis':
+                            context += file_guidance + '\n'
+                        history = [*history, HumanMessage(content=context + json.dumps(snapshot, ensure_ascii=False))]
                     try:
                         submission = await repair_submission(
                             model, finish_step, validate_submission, history, emit, problem,

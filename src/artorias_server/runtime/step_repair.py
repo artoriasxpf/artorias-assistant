@@ -1,6 +1,7 @@
 """Retry a malformed Step submission using the existing execution transcript."""
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages.base import merge_content
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ValidationError
 
@@ -32,9 +33,18 @@ async def repair_submission(
     attempts=MAX_REPAIRS,
     stage="step_repair",
 ):
+    # Checkpoints can contain runtime guidance interleaved with conversation.
+    # Providers must see a single system prefix and intact tool-call/result pairs.
+    systems = [message for message in history if isinstance(message, SystemMessage)]
+    history = [message for message in history if not isinstance(message, SystemMessage)]
+    if systems:
+        content = systems[0].content
+        for message in systems[1:]:
+            content = merge_content(content, "\n\n", message.content)
+        history.insert(0, systems[0].model_copy(update={"content": content}))
     if instructions is None:
         instructions = (
-            "修正本步交付。只调用一次 finish_step，提交完整参数。"
+            "修正本步交付。只调用一次 finish_step，所有 step_outcome 均须提交非空 final_text。partial 也要向用户说明已有成果和剩余工作。"
             "沿用已有输出和工具结果，切勿重新执行工作。"
             "没有足够证据的标准用 partial 或 unmet 并解释。"
         )

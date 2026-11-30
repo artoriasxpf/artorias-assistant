@@ -133,7 +133,7 @@ class Claim(PlanObject):
 class FinishStep(PlanObject):
     schema_version: Literal[2] = 2
     step_outcome: Literal["completed", "partial", "blocked", "failed"]
-    final_text: str = Field(min_length=1, max_length=100000)
+    final_text: str = Field(min_length=1, max_length=100000, description="所有 step_outcome 均必填。面向用户说明实际成果，以及尚未完成的内容或阻塞原因。")
     delivery_summary: Text | None = None
     deliveries: list[Delivery] = Field(default_factory=list, max_length=30)
     milestones: list[Milestone] = Field(default_factory=list, max_length=30)

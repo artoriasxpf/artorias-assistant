@@ -95,6 +95,8 @@ class AnalysisRepository:
             return
         if batch['state'] != 'presented':
             raise ValueError('批次尚未进入模型上下文')
+        if any(finding.basis == 'observation' and not finding.refs for finding in note.findings):
+            raise ValueError('observation 必须引用本批成功结果的 refs；推断请标为 inference 或 hypothesis')
         receipt = json.loads(batch['receipt_json'])
         if any(index < 0 or index >= len(receipt) or receipt[index]['status'] != 'ok'
                for finding in note.findings for index in finding.refs):
@@ -132,8 +134,12 @@ class AnalysisRepository:
                                   (analysis_id, call_id)).fetchone()
             pending = db.execute("""SELECT * FROM analysis_batches WHERE analysis_id=?
                 AND state NOT IN ('committed','obsolete') ORDER BY ordinal LIMIT 1""", (analysis_id,)).fetchone()
-            if existing or pending:
-                return dict(existing or pending)
+            if existing:
+                if existing['state'] == 'obsolete':
+                    raise ValueError('旧读取批次已失效，请发起新的读取调用')
+                return dict(existing)
+            if pending:
+                return dict(pending)
             number = db.execute('SELECT COALESCE(MAX(ordinal),0)+1 FROM analysis_batches WHERE analysis_id=?',
                                 (analysis_id,)).fetchone()[0]
             batch_id = uid()
@@ -144,13 +150,18 @@ class AnalysisRepository:
     def returned(self, batch_id, rows, payload):
         with self.store.tx() as db:
             db.execute("""UPDATE analysis_batches SET state='returned',receipt_json=?,receipt_digest=?
-                WHERE id=? AND state!='committed'""", (encode(rows), digest(payload), batch_id))
+                WHERE id=? AND state NOT IN ('committed','obsolete')""", (encode(rows), digest(payload), batch_id))
 
     def presented(self, analysis_id, payload):
         with self.store.tx() as db:
-            db.execute("""UPDATE analysis_batches SET state='presented' WHERE id=? AND analysis_id=?
-                AND receipt_digest=? AND state='returned'""",
-                (payload['batch_id'], analysis_id, digest(payload)))
+            return db.execute("""UPDATE analysis_batches SET state='presented' WHERE id=? AND analysis_id=?
+                AND receipt_digest=? AND state IN ('returned','presented')""",
+                (payload['batch_id'], analysis_id, digest(payload))).rowcount == 1
+
+    def discard_uncommitted(self, analysis_id, batch_id):
+        with self.store.tx() as db:
+            db.execute("""UPDATE analysis_batches SET state='obsolete' WHERE id=? AND analysis_id=?
+                AND state IN ('returned','presented')""", (batch_id, analysis_id))
 
     def notes(self, analysis_id, after=0, limit=12):
         return self.store.query('''SELECT batch_id,seq,body_json FROM analysis_notes WHERE analysis_id=?

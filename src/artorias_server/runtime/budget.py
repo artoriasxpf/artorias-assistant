@@ -20,6 +20,13 @@ class RequestTooLarge(ValueError):
     pass
 
 
+class ProtectedToolResultTooLarge(RequestTooLarge):
+    """The request cannot fit with its pending evidence intact."""
+
+
+PRESERVE_TOOL_RESULT = 'artorias_preserve_tool_result'
+
+
 def check_budget(payload, limit=None):
     limit = _request_limit() if limit is None else limit
     size = _size(payload)
@@ -130,7 +137,11 @@ def _fit_messages(messages, envelope, limit):
 
     if fits(messages):
         return messages
-    batches = list(_completed_batches(messages))
+    batches = [
+        (start, stop) for start, stop in _completed_batches(messages)
+        if not any(message.response_metadata.get(PRESERVE_TOOL_RESULT)
+                   for message in messages[start + 1:stop])
+    ]
     if not batches:
         return messages
 
@@ -180,7 +191,12 @@ class RequestBudget(AgentMiddleware):
         }
         limit = _request_limit()
         messages = _fit_messages(request.messages, envelope, limit)
-        request_bytes = check_budget({**envelope, 'messages': [m.model_dump() for m in messages]}, limit)
+        try:
+            request_bytes = check_budget({**envelope, 'messages': [m.model_dump() for m in messages]}, limit)
+        except RequestTooLarge as error:
+            if any(m.response_metadata.get(PRESERVE_TOOL_RESULT) for m in messages):
+                raise ProtectedToolResultTooLarge(str(error)) from error
+            raise
         get_stream_writer()({'kind': 'runtime.request_metrics', 'payload': {'request_bytes': request_bytes}})
         if messages is not request.messages:
             request = request.override(messages=messages)
