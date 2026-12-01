@@ -157,6 +157,54 @@ class WorkspaceService:
             raise ConnectorUnavailable('目标连接器不支持有界正文搜索')
         return operation(relative, **options)
 
+    def _lsp_readable(self, space, path):
+        try:
+            self.catalog.authorize(space['location_id'], str(Path(path).resolve()), 'read', self.run)
+            return True
+        except (PermissionError, KeyError, ValueError):
+            return False
+
+    async def lsp_symbols(self, root='.', *, path=None, query='', kind=None, language=None,
+                          max_tokens=4000, cursor=None):
+        if path:
+            endpoint, relative, space, _ = self._resolve(path, 'read')
+            operation = getattr(endpoint, 'lsp_symbols', None)
+            if operation is None:
+                raise ConnectorUnavailable('目标连接器不支持语义查询')
+            result = await operation('.', path=relative, query=query, kind=kind,
+                                     language=language, max_tokens=max_tokens, cursor=cursor)
+        else:
+            endpoint, relative, space, _ = self._resolve(
+                root, 'read', directory=True, create_default=root == '.')
+            operation = getattr(endpoint, 'lsp_symbols', None)
+            if operation is None:
+                raise ConnectorUnavailable('目标连接器不支持语义查询')
+            result = await operation(relative, query=query, kind=kind,
+                                     language=language, max_tokens=max_tokens, cursor=cursor)
+        symbols = result.get('symbols', [])
+        kept = [item for item in symbols if item.get('path') and self._lsp_readable(space, item['path'])]
+        result['symbols'] = kept
+        result['count'] = len(kept)
+        result['filtered'] = len(symbols) - len(kept)
+        return result
+
+    async def lsp_query(self, path, operation, *, line, character,
+                        include_declaration=True, max_results=100, language=None):
+        endpoint, relative, space, _ = self._resolve(path, 'read')
+        handler = getattr(endpoint, 'lsp_query', None)
+        if handler is None:
+            raise ConnectorUnavailable('目标连接器不支持语义查询')
+        result = await handler(relative, operation, line=line, character=character,
+                               include_declaration=include_declaration,
+                               max_results=max_results, language=language)
+        if 'locations' in result:
+            kept = [item for item in result['locations']
+                    if item.get('path') and self._lsp_readable(space, item['path'])]
+            result['filtered'] = len(result['locations']) - len(kept)
+            result['locations'] = kept
+            result['count'] = len(kept)
+        return result
+
     def write_bytes(self, path, content, *, expected, operation_id=None):
         ws,p,w,target=self._resolve(path,'write')
         result=ws.write_bytes(p,content,expected=expected,operation_id=operation_id)

@@ -118,6 +118,8 @@ def create_app(data=None, runtime_factory=None):
                     await task
             if search_client:
                 search_client.close()
+            from artorias_device.workspace.lsp import manager as lsp_manager
+            await lsp_manager.close_all()
     import artorias_web
     from artorias_device.folder_picker import pick_folder
     return create_http_app(data, store, scheduler, workspace_registry=registry,

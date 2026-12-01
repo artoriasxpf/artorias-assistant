@@ -264,6 +264,67 @@ class LocalWorkspace:
         from .analysis import search_text
         return search_text(self, path, **options)
 
+    async def lsp_symbols(self, root_relative, *, path=None, query='', kind=None,
+                          language=None, max_tokens=4000, cursor=None):
+        from .lsp import symbols, detect_language, language_for
+        from artorias_shared.symbols import encode_symbol_id
+        if path:
+            relative = self.path(path)
+            text, _ = self.read_version(relative)
+            language = language or language_for(relative)
+            if language is None:
+                raise ValueError('LSP_UNAVAILABLE: 无法识别文件语言；支持 python、java、typescript')
+            result = await symbols(str(self.root), file=relative, text=text, language=language,
+                                   query=query, kind=kind, max_tokens=max_tokens, cursor=cursor)
+        else:
+            self._directory(root_relative)
+            files = self.files_under(root_relative)
+            language = language or detect_language(files)
+            if language is None:
+                raise ValueError('LSP_UNAVAILABLE: 无法从目录推断语言；请指定 language（python、java、typescript）')
+            result = await symbols(str(self.root), file=None, text=None, language=language,
+                                   query=query, kind=kind, max_tokens=max_tokens, cursor=cursor)
+        prefix = '' if root_relative in ('', '.') else root_relative.rstrip('/') + '/'
+        kept = []
+        for item in result.get('symbols', []):
+            relative = item.get('relative_path') or ''
+            if prefix and not relative.startswith(prefix):
+                continue
+            if relative:
+                try:
+                    item['version'] = self.head(relative)
+                except (FileNotFoundError, ValueError):
+                    item['version'] = None
+            if item.get('path'):
+                item['symbol_id'] = encode_symbol_id(
+                    item['path'], item['start_line'], item['start_character'],
+                    item.get('name') or '', item.get('kind') or '')
+            kept.append(item)
+        result['symbols'] = kept
+        result['count'] = len(kept)
+        result['truncated'] = bool(result.get('next_cursor'))
+        return result
+
+    async def lsp_query(self, path, operation, *, line, character,
+                        include_declaration=True, max_results=100, language=None):
+        from .lsp import query, language_for
+        relative = self.path(path)
+        text, _ = self.read_version(relative)
+        language = language or language_for(relative)
+        if language is None:
+            raise ValueError('LSP_UNAVAILABLE: 无法识别文件语言；支持 python、java、typescript')
+        result = await query(str(self.root), file=relative, text=text, language=language,
+                             operation=operation, line=line, character=character,
+                             include_declaration=include_declaration, max_results=max_results)
+        for location in result.get('locations', []):
+            relative = location.get('relative_path')
+            if relative:
+                try:
+                    location['version'] = self.head(relative)
+                except (FileNotFoundError, ValueError):
+                    location['version'] = None
+        return result
+
     def _backup(self, data):
         if data is None:
             return None

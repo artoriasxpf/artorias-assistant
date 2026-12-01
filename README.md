@@ -76,6 +76,7 @@ docker pull python:3.12-slim
 - SQLite 会话、消息、Run、Job、Event 和文件变更；请求幂等。
 - 一个输入对应一个 Turn ID 和一个 Run，Task 关联/拆分后按依赖顺序执行。
 - project_list/read/write/edit/delete 工具；不可变内容 Blob、前后版本、事件关联、冲突安全撤销。
+- LSP 语义查询：`project_symbols`、`project_references`、`project_navigate`，覆盖 Python、Java、TypeScript；按工作区授权过滤结果并返回文件版本，语言服务器缺失时报告 `LSP_UNAVAILABLE` 并回退文本搜索。
 - run_python：默认隔离执行；可选工作副本。声明输入，脚本写入 /outputs，产物经 workspace 授权和版本检查提交；支持二进制、冲突保留与下载。Docker 无网络、非 root，默认 120 秒、上限 300 秒。
 - 编码执行使用 LangGraph interrupt 审批，恢复使用同一个 Run/thread；拒绝返回工具结果。网页可批准、拒绝、取消。
 - 本地单用户访问令牌、Host/Origin 检查；默认只监听 loopback。不要直接暴露公网。

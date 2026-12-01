@@ -9,6 +9,7 @@ from artorias_server.permissions import tool_call
 from pydantic import BaseModel, ConfigDict, Field
 
 from artorias_shared.execution.models import CommandRequest, InputResource, OutputPolicy, PythonRequest
+from artorias_shared.symbols import decode_symbol_id, language_for
 from .executor import WorkspaceToolExecutor
 from .change_plans import ChangePlans, PlanArguments
 from .project_analysis import (
@@ -273,6 +274,55 @@ def build_tools(ws, emit, *, sandbox=None, execution_service=None):
                                  **({'write_roots': write_roots} if write_roots else {}))
         return await run_bound(tool_call_id, request, 'run_command')
 
+    @tool
+    async def project_symbols(root: str = '.', query: str = '', path: str | None = None,
+                              kind: str | None = None,
+                              language: Literal['python', 'java', 'typescript'] | None = None,
+                              max_tokens: Annotated[int, Field(ge=200, le=16000)] = 4000,
+                              cursor: str | None = None) -> dict:
+        """List code symbols through the workspace language server. Give path for one
+        file's document symbols, otherwise query for workspace symbols under root.
+        Results carry name, qualified_name, kind, path, 1-based line/character range,
+        file version and symbol_id. Supported languages: python, java, typescript.
+        Language is inferred from the file or root. A missing server reports
+        LSP_UNAVAILABLE; fall back to project_search for text candidates.
+        """
+        return await ws.lsp_symbols(root, path=path, query=query, kind=kind,
+                                    language=language, max_tokens=max_tokens, cursor=cursor)
+
+    @tool
+    async def project_references(symbol_id: str | None = None, path: str | None = None,
+                                 line: Annotated[int, Field(ge=1)] | None = None,
+                                 character: Annotated[int, Field(ge=1)] | None = None,
+                                 include_declaration: bool = True,
+                                 max_results: Annotated[int, Field(ge=1, le=500)] = 100) -> dict:
+        """Find references to a symbol at a position. Pass symbol_id from project_symbols,
+        or path plus 1-based line and character. include_declaration keeps the declaration.
+        Returns workspace-relative locations with ranges and file versions; locations
+        outside the workspace are counted but not returned as paths. Language is inferred
+        from the file; a missing server reports LSP_UNAVAILABLE.
+        """
+        if symbol_id:
+            spec = decode_symbol_id(symbol_id)
+            path, line, character = spec['path'], spec['line'], spec['character']
+        if not path or line is None or character is None:
+            raise ValueError('需要 symbol_id，或 path、line、character')
+        return await ws.lsp_query(path, 'references', line=line, character=character,
+                                  include_declaration=include_declaration,
+                                  max_results=max_results)
+
+    @tool
+    async def project_navigate(path: str, line: Annotated[int, Field(ge=1)],
+                               character: Annotated[int, Field(ge=1)],
+                               operation: Literal['definition', 'implementation', 'hover'] = 'definition') -> dict:
+        """Navigate from a 1-based UTF-16 position with the workspace language server:
+        definition, implementation, or hover. Use project_references for reference
+        lookup and project_symbols to list symbols. A missing server reports
+        LSP_UNAVAILABLE; fall back to project_search.
+        """
+        return await ws.lsp_query(path, operation, line=line, character=character,
+                                  include_declaration=True, max_results=100)
+
     tools = [project_tree, project_list, project_read, project_write, project_edit,
              project_delete, project_move, project_mkdir, project_change_plan,
              project_change_apply, project_authorize, run_python]
@@ -289,4 +339,18 @@ def build_tools(ws, emit, *, sandbox=None, execution_service=None):
                 tools.append(run_command)
     if os.getenv('ARTORIAS_PROJECT_ANALYSIS', '1') == '1':
         tools[:0] = [project_inventory, project_search, project_read_many]
+    lsp_mode = os.getenv('ARTORIAS_LSP', 'auto')
+    if lsp_mode == '1' or (lsp_mode != '0' and _has_source_files(ws)):
+        tools.extend([project_symbols, project_references, project_navigate])
     return tools
+
+
+def _has_source_files(ws):
+    """Register LSP tools only for code workspaces (or when explicitly forced)."""
+    try:
+        tree = ws.tree('.', max_depth=2, max_entries=120, include_hidden=False)
+    except Exception:
+        return False
+    entries = tree.get('entries') if isinstance(tree, dict) else None
+    return any(isinstance(entry, dict) and entry.get('type') == 'file'
+               and language_for(entry.get('path') or '') for entry in entries or ())

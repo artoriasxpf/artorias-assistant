@@ -38,9 +38,29 @@
 | 能力 | 接口方向 |
 |---|---|
 | 文本搜索与上下文读取 | 继续使用 project_search 和 project_read_many。文本命中作为候选定位 |
-| 语义查询 | 后续接入语言服务，project_reference 可按 markdown_link 或 code_symbol 分派。代码查询输入路径、位置和查询类型，输出资源、范围、关联版本和覆盖限制 |
+| 语义查询 | 已实施。`project_symbols` 列工作区/文档符号，`project_references` 查引用，`project_navigate` 查定义/实现/悬停。经 LSP（Python、Java、TypeScript）返回资源、1-based UTF-16 范围、文件版本和覆盖限制；结果按工作区授权过滤，语言服务器不可用时返回 `LSP_UNAVAILABLE` 并回退 `project_search` |
 | 代码检索的分析记忆 | 语义结果可作为可追溯的来源记录。文件内容仍通过当前 workspace 读取和审批入口取得 |
 | 语义重构 | 后续将 rename_symbol 等语言服务输出转换为同一套版本化编辑。适配层将服务协商的坐标编码转换为字符范围，校验编辑涉及的资源与版本，再送入统一计划 |
 | 文件级变更 | 首版批次只修改既有文件。未来需要在计划中显式区分创建、移动、删除，保存原生变更 ID 和分项结果 |
 
-LSP、Markdown 引用查询以及批量移动和删除属于后续扩展。首版可完成文本检索、单点修改、按范围编辑和跨文件文本替换。
+LSP 语义查询已实施（首版覆盖 Python、Java、TypeScript）；Markdown 引用查询以及批量移动和删除仍属后续扩展。首版可完成文本检索、单点修改、按范围编辑和跨文件文本替换。
+
+## LSP 语义查询实施
+
+设备端点持有语言服务器会话（按工作区根和语言复用，查询时临时打开再关闭文档），服务端只经 `WorkspaceService` 授权后调用；结果只保留当前授权范围内的文件，并附带读取版本。
+
+| 工具 | 输入 | 输出 |
+|---|---|---|
+| `project_symbols` | `root`、`query`（工作区符号）或 `path`（文档符号）、`kind`、`language`、`max_tokens`、`cursor` | `symbols[]`（名称、限定名、kind、路径、起止行列、`version`、`symbol_id`）、`truncated`、`next_cursor`、`coverage` |
+| `project_references` | `symbol_id` 或 `path` + `line` + `character`、`include_declaration`、`max_results` | `locations[]`（路径、范围、`version`）、`filtered`（授权外）、`coverage` |
+| `project_navigate` | `path`、`line`、`character`、`operation`=`definition` / `implementation` / `hover` | `locations[]` 或 `hover` |
+
+语言服务器按 PATH 自动发现（`pyright-langserver --stdio` 或 `pylsp`、`jdtls`、`typescript-language-server --stdio`），也可用 `ARTORIAS_LSP_<LANGUAGE>_COMMAND` 指定。`ARTORIAS_LSP` 控制注册：`auto`（默认，工作区含源码时启用）、`1` 强制、`0` 关闭；`ARTORIAS_LSP_TIMEOUT` 控制查询超时。缺失服务器、超时、协议错误和越界路径分别映射为稳定的 `LSP_*` 错误码。
+
+语言服务器需自行安装并加入 PATH：
+
+- Python：`npm i -g pyright`（`pyright-langserver --stdio`）或 `pip install python-lsp-server`（`pylsp`）；
+- Java：安装 Eclipse JDT LS 与 JDK 17+，提供 `jdtls`；
+- TypeScript：`npm i -g typescript typescript-language-server`。
+
+也可用 `ARTORIAS_LSP_<LANGUAGE>_COMMAND` 指向自定义命令。未安装或启动失败时工具返回稳定的 `LSP_*` 错误码，agent 应回退 `project_search`。

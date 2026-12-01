@@ -84,6 +84,11 @@ class DeepAgentRuntime:
             '仍有未解决问题或用户要求更高覆盖时才继续分页。报告枚举、实际读取、跳过、截断及失败范围。'
             '名称、元数据或预览只能支持相应范围的判断。引用原文结论时记录路径和范围。'
         )
+        if {'project_symbols', 'project_references', 'project_navigate'} <= tool_names:
+            file_guidance += (
+                '需要语义定位时用 project_symbols 查符号、project_references 查引用、'
+                'project_navigate 查定义/实现/悬停；语言服务器不可用或语言不支持时回退 project_search。'
+            )
         if run.get('task_id'):
             from artorias_server.tasks.results import result_tool
             tools.append(result_tool(self.store,run['session'],run['task_id'],run['id'],run['task_step_id']))

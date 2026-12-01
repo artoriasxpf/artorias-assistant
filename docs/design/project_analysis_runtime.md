@@ -109,6 +109,8 @@ Task 仍代表用户目标，Task Step 仍代表该轮执行范围。**执行段
 | project_references | symbol_id、direction=callers/callees、depth、max_edges → 边、来源位置、解析方式及未解析项 | 优先精确的模块和限定名；同名、动态分派和装饰器注册返回候选。默认一跳，最多两跳，以 project_read_many 核实实现和运行时注册 |
 | explore_code | question、allowed_roots、depth=quick/normal、budget → findings、引用、未解问题、用量 | 主图至多派发一个只读研究子图；仅开放 inventory/search/read_many/symbols/references，禁止派生子图和写工具。只传问题、相关标准与已授权范围，子图独立上下文，回传有限摘要 |
 
+**实施记录（LSP）。** `project_symbols`、`project_references` 和 `project_navigate` 已通过 LSP 落地，覆盖 Python、Java、TypeScript；设备端点按工作区根复用语言服务器会话，查询时临时打开/关闭文档，结果按当前授权过滤并附带文件版本。首版不建持久符号索引，`symbol_id` 编码路径与位置；`explore_code` 子图仍未实现。
+
 地图以当前出现的符号、入口文件和引用次数排序；将签名及来源裁入指定 token 预算。跨模块别名需显式解析，不能确定时只记录文本候选。调用链回答要求每一条已确认边有 path、行范围和版本，可从原文回查。普通文件整理继续使用阶段一、二。索引绝对路径、搜索摘要与代码内容同属用户数据；任何索引查询及摘要恢复前检查当前授权。增量索引只处理当前获准范围；撤权后先阻止返回，再异步清理缓存。
 
 **表设计。** 由拥有代码的端点维护独立派生 SQLite 索引，本机 Device 与云存储位置分别建库。业务库不复制源码。以下表含 owner/位置隔离键和时间列，可整库重建。首版单用户，部署多用户时按 owner 分区。
