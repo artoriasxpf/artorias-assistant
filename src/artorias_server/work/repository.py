@@ -168,7 +168,15 @@ def finish(db, run, action, payload=None):
     elif action == 'complete':
         state, resume = 'done', 0
         db.execute('UPDATE execution_units SET result=? WHERE id=?', (payload['result'], unit['id']))
-        outcome = payload.get('outcome')
+        outcome = payload.get('outcome', 'completed')
+        details = {key: payload[key] for key in (
+            'evidence', 'covered', 'not_covered', 'assumptions', 'blockers', 'references', 'limitations',
+        ) if payload.get(key)}
+        if outcome != 'completed':
+            details['outcome'] = outcome
+        if details:
+            db.execute('INSERT INTO unit_result_details(unit_id,details) VALUES(?,?)',
+                       (unit['id'], json.dumps(details, ensure_ascii=False)))
         progress = ('work.unit.completed', {'unit_id': unit['id'], 'name': unit['name'], 'outcome': outcome})
     elif action == 'approval':
         state = 'waiting'

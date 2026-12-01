@@ -63,6 +63,8 @@ class ToolErrorBoundary(AgentMiddleware):
             detail = submission_error(exc)
         else:
             detail = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
+        if call.get("name") == "finish_work_unit":
+            detail += '\n请按工具 schema 修正参数，再单独调用 finish_work_unit。必填 result 为 1 到 16000 字符的非空字符串。'
         if count >= _REMIND_AFTER:
             content = (
                 f"工具调用失败：{detail}\n\n"

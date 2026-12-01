@@ -123,7 +123,7 @@ class DeepAgentRuntime:
             middleware.append(general)
             messages.insert(0, {'role': 'system', 'content': (
                 '以下是当前工作单元及其直接依赖的结果。只执行本单元目标，保留任务约束。'
-                '子单元用 finish_work_unit 提交结论、来源和未核实范围。汇总单元用 finish_step 交付。'
+                '子单元结束时单独调用 finish_work_unit，必须提交非空 result，说明实际产出。请根据依赖预览的 outcome 和实际产出判断是否具备继续条件，把部分完成或受阻的原因纳入交接。依赖预览标有 has_details 时，可用 read_work_unit_result 从 offset 0 读取交付明细。汇总单元用 finish_step 交付。'
                 '根单元直接执行时可先探索以确认输入和范围。需要拆分时按 propose_work_plan 的说明提交计划。'
                 '预算不足由程序续跑。'
                 + json.dumps({'unit': general.unit['name'], 'goal': general.unit['goal'],

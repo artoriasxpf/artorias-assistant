@@ -155,3 +155,16 @@ Execution 收集工具结果元数据，在下一次 awrap_model_call 成功预�
 ### 验收
 
 覆盖浅层目录只见子目录、截断后续扫、重复页、改变深度或过滤条件、list 无大小、少量大文本、单个大二进制、连续三轮有效分页、换 attempt 和汇总阶段。验证候选范围表述准确，且允许模型在命中阈值后直接交付。用相同仓库分别回放定点查找和跨模块核验，比较交付质量、重复读取字节、调用数及耗时。
+
+### 子单元交付接口
+
+子单元通过 `finish_work_unit` 提交实际产出。最小参数为 `{"result":"预计成本 120 元"}`，`result` 去除首尾空白后须为 1 到 16000 字符。正文应可独立使用，并在开头给出关键结论和缺口。参数校验失败时返回具体错误和补交提示，成功保存交付后结束图执行。
+
+| 字段 | 语义 |
+|---|---|
+| `outcome` | 默认 `completed`。有可用结果但交付不完整时用 `partial`，缺少继续条件时用 `blocked`。 |
+| `evidence` | 可选引用列表。每条必填 `ref`，`kind` 默认 `other`，支持 file、tool_result、execution、artifact、change、message、external 和 other。`note` 可说明用途。 |
+| `covered`、`not_covered` | 实际完成的范围，以及影响交付的未覆盖范围。 |
+| `assumptions`、`blockers` | 影响结论的前提和阻碍继续的原因。`partial` 或 `blocked` 时建议写明原因。 |
+
+交付成功后的调度状态为 `done`。下游与 root 继续领取，读取交付预览中的 `outcome` 与正文，并判断哪些结论可以复用。运行故障仍遵循调度器的失败传播。交付明细和正文在同一事务中保存，`read_work_unit_result(key, offset=0)` 返回首段正文、outcome 及已保存的交付明细，兼容旧记录中的 references 和 limitations。

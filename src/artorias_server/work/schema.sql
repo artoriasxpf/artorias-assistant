@@ -47,3 +47,8 @@ CREATE TABLE IF NOT EXISTS unit_plan_review_state (
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS unit_result_details (
+ unit_id TEXT PRIMARY KEY REFERENCES execution_units(id),
+ details TEXT NOT NULL
+);

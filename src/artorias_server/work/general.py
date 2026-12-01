@@ -1,13 +1,14 @@
 """Model controls and budgets for an already claimed work unit."""
+import json
 import os
 
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.tools import tool
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from artorias_server.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS
 
-from .models import UnitSpec, WorkProposal
+from .models import FinishWorkUnit, UnitSpec, WorkProposal
 from .plan_review import PlanReview
 from .prompts import WORK_PLAN_GUIDANCE, WORK_PLAN_REVIEW
 from .repository import begin_side_effect, owned, save_submission
@@ -26,10 +27,14 @@ class Execution(AgentMiddleware):
         self.store = store
         self.run = run
         self.unit = store.query('SELECT * FROM execution_units WHERE id=?', (run['unit_id'],))[0]
-        self.results = {row['name']: row['result'] for row in store.query("""
-            SELECT p.name,p.result FROM unit_dependencies d JOIN execution_units p ON p.id=d.prerequisite_id
+        rows = store.query("""
+            SELECT p.name,p.result,r.details
+            FROM unit_dependencies d JOIN execution_units p ON p.id=d.prerequisite_id
+            LEFT JOIN unit_result_details r ON r.unit_id=p.id
             WHERE d.unit_id=? AND p.status='done' ORDER BY p.rowid
-        """, (run['unit_id'],))}
+        """, (run['unit_id'],))
+        self.results = {row['name']: row['result'] for row in rows}
+        self.result_details = {row['name']: json.loads(row['details']) for row in rows if row['details']}
 
         self.plan_review = PlanReview(store, run, workspace) if hasattr(workspace, '_target') else None
 
@@ -53,6 +58,15 @@ class Execution(AgentMiddleware):
                 raise SliceEnded
             db.execute('UPDATE execution_runs SET calls=calls+1 WHERE id=?', (attempt,))
 
+    @hook_config(can_jump_to=['end'])
+    async def abefore_model(self, state, runtime):
+        messages = state['messages']
+        last = messages[-1] if messages else None
+        if (self.unit['name'] != 'root' and isinstance(last, ToolMessage)
+                and last.name == 'finish_work_unit' and last.status == 'success'):
+            return {'jump_to': 'end'}
+        return None
+
     async def awrap_model_call(self, request, handler):
         self.reserve()
         system = request.system_message
@@ -73,21 +87,37 @@ class Execution(AgentMiddleware):
                 raise ValueError(f'{name} 必须单独调用，请先核对其他工具的结果')
         if name in WRITE_TOOLS | EXECUTION_TOOLS:
             begin_side_effect(self.store, self.run)
-        return await handler(request)
+        result = await handler(request)
+        if name == 'finish_work_unit' and isinstance(result, ToolMessage) and result.status == 'error':
+            return result.model_copy(update={
+                'content': f'{result.text}\n必填 result 为 1 到 16000 字符的非空字符串。修正后请单独补交。',
+            })
+        return result
 
     def dependency_context(self):
-        return {key: {'preview': value[:1200], 'has_more': len(value) > 1200}
-                for key, value in self.results.items()}
+        return {
+            key: {
+                'preview': value[:1200],
+                'has_more': len(value) > 1200,
+                'outcome': self.result_details.get(key, {}).get('outcome', 'completed'),
+                'has_details': any(field != 'outcome' for field in self.result_details.get(key, {})),
+            }
+            for key, value in self.results.items()
+        }
 
     def control_tools(self):
         @tool
         def read_work_unit_result(key: str, offset: int = 0) -> dict:
-            """Read more of a direct dependency's saved conclusion by key."""
+            """Read a direct dependency result by key. Offset 0 also returns its outcome and any saved handoff details."""
             if key not in self.results or offset < 0:
                 raise ValueError('只能读取直接依赖的结果，请使用有效 key 和 offset')
             value = self.results[key]
             stop = offset + 4000
-            return {'key': key, 'text': value[offset:stop], 'next_offset': stop if stop < len(value) else None}
+            page = {'key': key, 'text': value[offset:stop], 'next_offset': stop if stop < len(value) else None}
+            if offset == 0:
+                page['outcome'] = 'completed'
+                page.update(self.result_details.get(key, {}))
+            return page
 
         @tool(return_direct=True, description=(
             '根据已经确认的输入和边界提交工作计划。边界不清时先探索，探索后仍适合直接执行时继续当前单元。'
@@ -98,12 +128,16 @@ class Execution(AgentMiddleware):
             save_submission(self.store, self.run, 'plan', proposal.model_dump())
             return '工作计划已保存'
 
-        @tool(return_direct=True)
-        def finish_work_unit(result: str):
-            """Save this subproblem's conclusion and source references for dependent units."""
-            if not result.strip() or len(result) > 16000:
-                raise ValueError('请提交 1 到 16000 字符的结果')
-            save_submission(self.store, self.run, 'complete', {'result': result})
+        @tool(args_schema=FinishWorkUnit, description=(
+            '结束当前子单元并保存交付，供依赖单元和 root 汇总使用。请单独调用。'
+            '必须提供非空字符串 result，写明针对本单元 goal 和 output 的实际产出。'
+            '建议显式填写 outcome。部分完成或受阻时，在 result 开头写清主要缺口和下游可用的信息。'
+            '可用 evidence、covered、not_covered、assumptions 和 blockers 补充交接。'
+            '最小有效参数为 {"result":"本单元的实际产出"}。'
+        ))
+        def finish_work_unit(**kwargs):
+            submission = FinishWorkUnit.model_validate(kwargs)
+            save_submission(self.store, self.run, 'complete', submission.model_dump(exclude_defaults=True))
             return '已记录单元结果'
 
         controls = [read_work_unit_result] if self.results else []

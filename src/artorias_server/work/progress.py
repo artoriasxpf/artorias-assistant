@@ -45,10 +45,14 @@ def general_steps(db, step, *, unit_id=None, outcome=None):
     proposal = json.loads(row['proposal'])
     specs = {unit['key']: unit for unit in proposal['units']}
     units, dependencies = {}, {}
-    for row in db.execute('SELECT id,name,status,dependencies FROM execution_units WHERE step_id=? ORDER BY rowid', (step,)):
+    for row in db.execute("""
+        SELECT u.id,u.name,u.status,u.dependencies,json_extract(r.details,'$.outcome') AS outcome
+        FROM execution_units u LEFT JOIN unit_result_details r ON r.unit_id=u.id
+        WHERE u.step_id=? ORDER BY u.rowid
+    """, (step,)):
         name = row['name']
         spec = specs.get(name, {})
-        status = {'done': 'completed', 'ready': 'pending'}.get(row['status'], row['status'])
+        status = {'done': row['outcome'] or 'completed', 'ready': 'pending'}.get(row['status'], row['status'])
         if outcome and row['id'] == unit_id:
             status = outcome
         units[name] = dict(

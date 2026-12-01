@@ -287,3 +287,68 @@ def test_root_plan_review_counts_distinct_read_rounds(tmp_path):
     ]
     assert store.query('SELECT last_round_id FROM unit_plan_review_state')[0]['last_round_id'] == 'read-5'
     assert store.query('SELECT calls FROM execution_runs')[0]['calls'] == 7
+
+
+def test_finish_work_unit_schema_and_handoff(tmp_path):
+    estimate = {
+        'result': '预计成本 120 元，税费尚未确认',
+        'outcome': 'partial',
+        'evidence': [{'kind': 'tool_result', 'ref': 'quote:341', 'note': '供应商报价'}],
+        'covered': ['商品成本'],
+        'not_covered': ['税费'],
+        'assumptions': ['按 1000 件计算'],
+        'blockers': ['未取得税率'],
+    }
+    blocked = {
+        'result': '无法确认交期，缺少访问交付记录的权限',
+        'outcome': 'blocked',
+        'blockers': ['无交付记录权限'],
+    }
+
+    class HandoffModel(Model):
+        def bind_tools(self, tools, **kwargs):
+            for tool in tools:
+                if tool.name == 'finish_work_unit':
+                    schema = tool.args_schema.model_json_schema()
+                    assert schema['required'] == ['result']
+                    assert schema['properties']['result']['maxLength'] == 16000
+                    assert schema['properties']['outcome']['default'] == 'completed'
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            for message in messages:
+                if message.type != 'tool':
+                    continue
+                if message.tool_call_id == 'missing':
+                    assert message.status == 'error'
+                    assert '必填 result' in message.content
+                elif message.tool_call_id == 'handoff':
+                    details = {key: value for key, value in estimate.items() if key != 'result'}
+                    assert json.loads(message.content) == {
+                        'key': 'estimate', 'text': estimate['result'], 'next_offset': None, **details,
+                    }
+                elif message.tool_call_id == 'blocked-handoff':
+                    assert json.loads(message.content) == {
+                        'key': 'review', 'text': blocked['result'], 'next_offset': None,
+                        'outcome': 'blocked', 'blockers': blocked['blockers'],
+                    }
+            return super()._generate(messages, *args, **kwargs)
+
+    units = [dict(key='estimate', goal='计算成本', output='报价'),
+             dict(key='review', goal='确认交期', output='交期结论')]
+    store = exercise(tmp_path, [
+        call('propose_work_plan', dict(units=units, combine='综合报价和交期'), 'plan'),
+        call('finish_work_unit', {}, 'missing'),
+        call('finish_work_unit', estimate, 'estimate'),
+        call('finish_work_unit', blocked, 'review'),
+        call('read_work_unit_result', {'key': 'estimate'}, 'handoff'),
+        call('read_work_unit_result', {'key': 'review'}, 'blocked-handoff'),
+        finish_message('汇总完成'),
+    ], model_type=HandoffModel)
+    assert len(store.query('SELECT * FROM unit_result_details')) == 2
+    completions = store.query("SELECT payload FROM events WHERE kind='work.unit.completed' ORDER BY seq")
+    last = json.loads(completions[-1]['payload'])
+    assert [step['status'] for step in last['steps']] == ['partial', 'blocked', 'completed']
+    assert all(unit['status'] == 'done' for unit in store.query('SELECT status FROM execution_units'))
+    errors = store.query("SELECT payload FROM events WHERE kind='tool.result'")
+    assert any(json.loads(event['payload']).get('status') == 'error' for event in errors)
