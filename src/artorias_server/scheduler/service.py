@@ -1,9 +1,11 @@
 """Local scheduler with a bounded coroutine pool for work-unit attempts."""
 import asyncio
 import json
+import logging
 import os
 from contextlib import aclosing
 
+from artorias_server.tasks.errors import CriterionReferenceError
 from artorias_server.work import repository as work
 
 
@@ -79,7 +81,14 @@ class Scheduler:
             raise
         except Exception as error:
             self.store.finish(run, 'failed')
-            self.store.emit(run['session'], run['id'], 'run.failed', {'error': str(error)[:1000]})
+            payload = {'error': str(error)[:1000]}
+            if isinstance(error, CriterionReferenceError):
+                payload['details'] = error.details
+                logging.getLogger(__name__).warning(
+                    'task.plan.install_failed run=%s session=%s details=%s',
+                    run['id'], run['session'], json.dumps(error.details, ensure_ascii=False),
+                )
+            self.store.emit(run['session'], run['id'], 'run.failed', payload)
 
     def cancel(self, rid):
         rows = self.store.query('SELECT * FROM runs WHERE id=?', (rid,))

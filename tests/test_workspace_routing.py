@@ -286,10 +286,10 @@ def test_project_list_directory_targets(tmp_path,monkeypatch):
     ws=WorkspaceService(db,sid,'listing-run')
     project=Path(local['root'])
     (project/'nested/empty').mkdir(parents=True)
-    (project/'nested/a.txt').write_text('hello')
+    (project/'nested/a.txt').write_text('你好', encoding='utf-8')
     (project/'linked').symlink_to(project/'nested',target_is_directory=True)
     tool=next(tool for tool in build_tools(ws,lambda *_:None) if tool.name=='project_list')
-    nested=[{'path':'a.txt','type':'file'},{'path':'empty','type':'directory'}]
+    nested=[{'path':'a.txt','type':'file','size_bytes':6},{'path':'empty','type':'directory'}]
     assert tool.invoke({})['entries']==[{'path':'nested','type':'directory'}]
     assert tool.invoke({'path':'nested'})['entries']==nested
     assert tool.invoke({'path':f"workspace://{local['id']}/nested"})['entries']==nested
@@ -367,6 +367,9 @@ def test_project_tree_and_unbounded_directory_list(tmp_path, monkeypatch):
     tools['project_write'].invoke({'path':'remote/hello.txt','content':'first'})
     tools['project_edit'].invoke({'path':'remote/hello.txt','old':'first','new':'cloud'})
     assert tools['project_read'].invoke({'path':'remote/hello.txt'})['content']=='cloud'
+    assert tools['project_list'].invoke({'path':'remote'})['entries']==[
+        {'path':'hello.txt','type':'file','size_bytes':5},
+    ]
     assert tools['project_tree'].invoke({})['entries']==[
         {'path':'remote','type':'directory'}, {'path':'remote/hello.txt','type':'file'},
     ]

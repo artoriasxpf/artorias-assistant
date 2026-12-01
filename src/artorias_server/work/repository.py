@@ -270,22 +270,29 @@ def recover(db):
 
 def record_plan_review(store, run, round_id, update):
     """Consume a completed round and reserve at most one hint per root."""
-    with store.tx() as db:
-        if owned(db, run) is None:
+    unit_id = run['unit_id']
+    select_state = 'SELECT * FROM unit_plan_review_state WHERE unit_id=?'
+    while True:
+        rows = store.query(select_state, (unit_id,))
+        previous = rows[0] if rows else None
+        if previous and (previous['hint_reserved_at'] or previous['last_round_id'] == round_id):
             return None
-        row = db.execute('SELECT * FROM unit_plan_review_state WHERE unit_id=?',
-                         (run['unit_id'],)).fetchone()
-        if row and (row['hint_reserved_at'] or row['last_round_id'] == round_id):
-            return None
-        facts = json.loads(row['facts']) if row else {}
+        facts = json.loads(previous['facts']) if previous else {}
+        # The update resolves workspace paths and can query the workspace catalog.
         reason, observation = update(facts)
         if not facts:
             return None
-        db.execute("""
-            INSERT INTO unit_plan_review_state(unit_id,last_round_id,facts,hint_reserved_at,trigger_reason)
-            VALUES (?,?,?,CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP END,?)
-            ON CONFLICT(unit_id) DO UPDATE SET last_round_id=excluded.last_round_id,
-                facts=excluded.facts, hint_reserved_at=excluded.hint_reserved_at,
-                trigger_reason=excluded.trigger_reason, updated_at=CURRENT_TIMESTAMP
-        """, (run['unit_id'], round_id, json.dumps(facts), reason, reason))
-        return observation
+        with store.tx() as db:
+            if owned(db, run) is None:
+                return None
+            current = db.execute(select_state, (unit_id,)).fetchone()
+            if (dict(current) if current else None) != previous:
+                continue
+            db.execute("""
+                INSERT INTO unit_plan_review_state(unit_id,last_round_id,facts,hint_reserved_at,trigger_reason)
+                VALUES (?,?,?,CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP END,?)
+                ON CONFLICT(unit_id) DO UPDATE SET last_round_id=excluded.last_round_id,
+                    facts=excluded.facts, hint_reserved_at=excluded.hint_reserved_at,
+                    trigger_reason=excluded.trigger_reason, updated_at=CURRENT_TIMESTAMP
+            """, (unit_id, round_id, json.dumps(facts), reason, reason))
+            return observation

@@ -74,9 +74,12 @@ class PlanReview:
                                       size=size, depth=filters['max_depth'],
                                       filters=filters, truncated=payload['truncated'])
         elif isinstance(payload.get('entries'), list):
+            files = [row for row in payload['entries'] if row.get('type') == 'file']
+            sizes = (row.get('size_bytes') for row in files)
             facts['list'] = dict(root=payload['path'], depth=1,
-                                 count=sum(row.get('type') == 'file' for row in payload['entries']),
-                                 size=0, truncated=False)
+                                 count=len(files),
+                                 size=sum(size for size in sizes if type(size) is int and size >= 0),
+                                 truncated=False)
 
     def _reads(self, facts, name, args, payload):
         rows = payload.get('items', []) if name == 'project_read_many' else [payload]
@@ -145,7 +148,10 @@ class PlanReview:
                 except (KeyError, TypeError, ValueError):
                     continue
                 if matched:
-                    size = f'，已知文本候选共至少 {scope["size"]} 字节' if kind == 'inventory' else ''
+                    size = ''
+                    if scope['size']:
+                        label = '文本候选' if kind == 'inventory' else '文件'
+                        size = f'，已知{label}共至少 {scope["size"]} 字节'
                     coverage = '，清单有截断或跳过项' if scope['truncated'] else ''
                     return 'observed_scope', (
                         f'在已探索范围（深度 {scope["depth"]}）已看到至少 {scope["count"]} 个文件'

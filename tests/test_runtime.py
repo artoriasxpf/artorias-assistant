@@ -167,7 +167,7 @@ def test_invalid_finish_step_repairs_without_reexecuting_tools(tmp_path):
     del initial.tool_calls[0]["args"]["final_text"]
     final = structured_reply({
         "final_text": "最终正文",
-        "step_outcome": "completed",
+        "step_outcome": "partial",
         "criterion_claims": [{"id": "C1", "claim": "met", "reason": "正文已交付"}],
     })
 
@@ -199,8 +199,9 @@ def test_invalid_finish_step_repairs_without_reexecuting_tools(tmp_path):
     engine = DeepAgentRuntime(tmp_path, store, model_factory=lambda: model)
     asyncio.run(drive_scheduler(Scheduler(store, TaskRuntime(tmp_path, store, engine, planner)), run))
     assert store.query("SELECT status FROM runs")[0]["status"] == "completed"
-    step = store.query("SELECT status,result FROM task_steps")[0]
-    assert step == {"status": "delivered", "result": "最终正文"}
+    step = store.query("SELECT status,result,result_json FROM task_steps")[0]
+    assert step["status"] == "delivered" and step["result"] == "最终正文"
+    assert json.loads(step["result_json"])["submitted"]["step_outcome"] == "completed"
     task = store.query("SELECT status,progress,execution_count FROM tasks")[0]
     assert task["execution_count"] == 1
     assert task["status"] == "needs_review"

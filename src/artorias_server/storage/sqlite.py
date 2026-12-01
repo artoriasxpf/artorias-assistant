@@ -1,5 +1,5 @@
 import json, sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from artorias_shared.ids import uid
@@ -42,8 +42,11 @@ class Store:
         except BaseException:
             c.rollback();raise
         finally:c.close()
-    def query(self,sql,args=()):
-        with self.tx() as c:return [dict(x) for x in c.execute(sql,args)]
+    def query(self, sql, args=()):
+        uri = Path(self.path).absolute().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as c:
+            c.row_factory = sqlite3.Row
+            return [dict(row) for row in c.execute(sql, args)]
     def session(self):
         s=uid()
         with self.tx() as c:c.execute('INSERT INTO sessions(id) VALUES(?)',(s,))

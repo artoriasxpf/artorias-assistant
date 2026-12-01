@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
@@ -215,12 +216,24 @@ def test_finish_step_repair_can_resume_in_its_own_attempt(tmp_path, monkeypatch)
     assert store.query('SELECT calls FROM execution_runs ORDER BY rowid') == [{'calls': 1}, {'calls': 1}]
 
 
-def test_root_plan_review_uses_text_size_once_across_attempts(tmp_path, monkeypatch):
+@pytest.mark.parametrize('external', [False, True])
+@pytest.mark.parametrize('scope_tool, path_arg', [('project_inventory', 'root'), ('project_list', 'path')])
+def test_root_plan_review_uses_file_size_once_across_attempts(tmp_path, monkeypatch, external, scope_tool, path_arg):
     monkeypatch.setenv('ARTORIAS_WORK_ATTEMPT_CALLS', '2')
     monkeypatch.setenv('ARTORIAS_REQUEST_MAX_BYTES', '32000')
-    root = tmp_path / 'workspaces' / 'default'
+    data = tmp_path / 'app'
+    data.mkdir()
+    root = tmp_path / 'external' if external else data / 'workspaces' / 'default'
     root.mkdir(parents=True)
     (root / 'a.txt').write_text('a' * 65000)
+    if external:
+        from artorias_server.workspace.catalog import WorkspaceCatalog
+
+        WorkspaceCatalog(Store(data / 'app.sqlite')).grant(str(root), 'read')
+    path = str(root / 'a.txt') if external else 'a.txt'
+    read = ('project_read_many', {'items': [{'path': path, 'limit': 2000}]}) if external else (
+        'project_read', {'path': path}
+    )
     received = []
     generate = Model._generate
 
@@ -230,10 +243,10 @@ def test_root_plan_review_uses_text_size_once_across_attempts(tmp_path, monkeypa
         return generate(self, messages, *args, **kwargs)
 
     monkeypatch.setattr(Model, '_generate', capture)
-    store = exercise(tmp_path, [
-        call('project_inventory', {'root': '.'}, 'inventory'),
-        call('project_read', {'path': 'a.txt'}, 'read-first'),
-        call('project_read', {'path': 'a.txt'}, 'repeat'),
+    store = exercise(data, [
+        call(scope_tool, {path_arg: str(root) if external else '.'}, 'scope'),
+        call(*read, 'read-first'),
+        call(*read, 'repeat'),
         finish_message('完成'),
     ])
     assert received == [False, False, True, False]

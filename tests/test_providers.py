@@ -141,13 +141,15 @@ def test_request_budget_preserves_pending_batch_with_newer_tool_result():
 ])
 def test_structured_provider_wire_payload(monkeypatch, provider, name, model_name, expected_mode):
     from langchain_core.messages import AIMessage, HumanMessage
-    from artorias_server.model_provider.structured import generate_structured
+    from artorias_server.model_provider.structured import prepare_structured
     from artorias_server.tasks.models import Plan
     from artorias_server.tools.schemas.step import FinishStep
     from task_fixtures import structured_reply
 
     monkeypatch.delenv('ARTORIAS_STRUCTURED_OUTPUT_MODE', raising=False)
-    model = create_model(ModelSettings(provider, model_name, 'offline-key'))
+    endpoints = {'openai': 'https://api.openai.com/v1', 'anthropic': 'https://api.anthropic.com',
+                 'deepseek': 'https://api.deepseek.com'}
+    model = create_model(ModelSettings(provider, model_name, 'offline-key', endpoints[provider]))
     schema = Plan if name == 'plan' else FinishStep
     args = {'kind': 'chat'} if name == 'plan' else {'step_outcome': 'partial', 'final_text': '已提交部分结果'}
     if expected_mode == 'openai_schema':
@@ -163,20 +165,43 @@ def test_structured_provider_wire_payload(monkeypatch, provider, name, model_nam
         })
 
     monkeypatch.setattr(type(model), 'ainvoke', invoke)
-    result = asyncio.run(generate_structured(model, messages=[HumanMessage(content='生成输出')], output_model=schema))
+    request = prepare_structured(model, messages=[HumanMessage(content='生成输出')],
+                                 schema=schema.model_json_schema(), schema_name=schema.__name__)
+    result = asyncio.run(request.invoke())
     payload, = captured
-    assert result.mode == expected_mode and isinstance(result.value, schema)
+    assert result.mode == expected_mode
+    value = schema.model_validate(result.data, strict=True)
     if expected_mode == 'json_object':
         assert payload['response_format'] == {'type': 'json_object'}
-        assert 'JSON Schema' in payload['messages'][-1]['content']
+        assert 'JSON Schema' in payload['messages'][0]['content']
+        assert payload['messages'][-1]['content'] == '生成输出'
     elif expected_mode == 'openai_schema':
         native = payload['response_format']['json_schema']
         assert native['strict'] is True
         assert native['schema']['required'] == list(schema.model_fields)
-        assert result.value.criterion_claims == [] and result.value.schema_version == 2
+        assert value.criterion_claims == [] and value.schema_version == 2
     elif expected_mode == 'anthropic_schema':
         assert payload['output_config']['format']['type'] == 'json_schema'
         assert 'final_text' in payload['output_config']['format']['schema']['properties']
     else:
         assert [tool['name'] for tool in payload['tools']] == ['submit_structured_output']
         assert payload['tool_choice']['name'] == 'submit_structured_output'
+
+
+def test_structured_provider_returns_decoded_data_for_caller_validation():
+    from langchain_core.messages import AIMessage
+    from artorias_server.model_provider.structured import prepare_structured
+    from artorias_server.tasks.models import Plan
+
+    class Model:
+        structured_output_mode = 'json_object'
+
+        async def ainvoke(self, messages, **kwargs):
+            return AIMessage(content='{"kind":"tasks","items":[{"key":"a","step_spec":{"goal":"分析目录"}}]}')
+
+    request = prepare_structured(Model(), messages=[{'role': 'user', 'content': '分析目录'}],
+                                 schema=Plan.model_json_schema(), schema_name='Plan')
+    result = asyncio.run(request.invoke())
+    assert result.data['items'][0]['step_spec']['goal'] == '分析目录'
+    with pytest.raises(ValueError, match='new/followup requires initial_requirements'):
+        Plan.model_validate(result.data, strict=True)

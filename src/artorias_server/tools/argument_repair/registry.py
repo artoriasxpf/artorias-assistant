@@ -9,6 +9,10 @@ from pydantic import BaseModel
 class InvalidToolArguments(ValueError):
     """A read-only preflight found a field the model can correct."""
 
+    def __init__(self, message, *, fields=()):
+        super().__init__(message)
+        self.fields = fields
+
 
 @dataclass(frozen=True)
 class RepairContract:

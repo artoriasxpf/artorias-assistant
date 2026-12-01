@@ -171,9 +171,10 @@ class LocalWorkspace:
             return {'status': 'created' if created else 'already_exists', 'created': created}
 
     def list_directory(self, directory):
-        return self.tree(directory, max_depth=1, max_entries=None, include_hidden=True)['entries']
+        return self.tree(directory, max_depth=1, max_entries=None, include_hidden=True,
+                         include_file_sizes=True)['entries']
 
-    def tree(self, directory, *, max_depth, max_entries, include_hidden):
+    def tree(self, directory, *, max_depth, max_entries, include_hidden, include_file_sizes=False):
         root = self._directory(directory)
         pending = deque([(root, 0)])
         found = []
@@ -202,7 +203,16 @@ class LocalWorkspace:
                         truncated = True
                         break
                     path = Path(child.path)
-                    found.append({'path': path.relative_to(root).as_posix(), 'type': kind})
+                    entry = {'path': path.relative_to(root).as_posix(), 'type': kind}
+                    if include_file_sizes and kind == 'file':
+                        try:
+                            info = child.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        entry['size_bytes'] = info.st_size
+                    found.append(entry)
                     if kind == 'directory':
                         pending.append((path, depth + 1))
         return {'entries': sorted(found, key=lambda item: item['path']), 'truncated': truncated,

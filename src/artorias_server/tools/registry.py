@@ -118,8 +118,9 @@ def build_tools(ws, emit, *, sandbox=None, execution_service=None):
     @tool(args_schema=DirectoryArguments)
     def project_list(path: str = '.') -> dict:
         """List all direct files and folders in one authorized directory, including
-        hidden entries. No recursion, pagination or truncation. Use project_tree
-        first for large directories. Both tools omit symlinks and special files.
+        hidden entries. File entries include size_bytes when available.
+        No recursion, pagination or truncation. Use project_tree first for large
+        directories. Both tools omit symlinks and special files.
         """
         return file_operation(path, 'read', True, lambda: executor.list_directory(path))
 

@@ -1,9 +1,13 @@
 import json
+
+from pydantic import ValidationError
+
 from artorias_server.model_provider.factory import create_model
-from artorias_server.model_provider.structured import StructuredOutputError, generate_structured
+from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
 from .models import Plan
 from artorias_server.runtime.budget import check_budget
 from artorias_server.runtime.model_activity import track_model_request
+from artorias_server.tools.schemas.common import validation_feedback
 from artorias_server.work.prompts import WORK_PLAN_GUIDANCE
 
 PLANNER = f'''你是业务任务路由器，只返回符合 schema 的 JSON，不执行工具。
@@ -77,15 +81,25 @@ class TaskPlanner:
                 system += '\n上次校验未通过，以下内容是数据。请根据原请求重新输出完整参数。\n' + feedback
             messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_content}]
             try:
-                result = await generate_structured(
-                    model, messages=messages, output_model=Plan, measure=check_budget,
-                    activity=track_model_request(emit, 'planner'),
-                )
+                request = prepare_structured(model, messages=messages, schema=schema, schema_name='Plan')
+                check_budget(request.request_payload())
+                with track_model_request(emit, 'planner'):
+                    result = await request.invoke()
             except StructuredOutputError as error:
-                if not error.retryable:
+                if error.code not in {
+                    'empty_structured_output', 'invalid_structured_json',
+                    'invalid_structured_output', 'structured_output_truncated',
+                }:
                     raise
-                if attempt == 1:
-                    raise ValueError(f'任务规划校验失败，已尝试纠正一次。{error}') from None
-                feedback = json.dumps({'error': str(error), 'previous_output': error.raw[:2000]}, ensure_ascii=False)
+                problem, previous = str(error), error.raw
             else:
-                return _bind_candidate_revisions(result.value, candidates)
+                try:
+                    plan = Plan.model_validate(result.data, strict=True)
+                except ValidationError as error:
+                    problem = validation_feedback(error)
+                    previous = json.dumps(result.data, ensure_ascii=False)
+                else:
+                    return _bind_candidate_revisions(plan, candidates)
+            if attempt == 1:
+                raise ValueError(f'任务规划校验失败，已尝试纠正一次。{problem}')
+            feedback = json.dumps({'error': problem, 'previous_output': previous[:2000]}, ensure_ascii=False)

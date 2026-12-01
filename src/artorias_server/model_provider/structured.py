@@ -1,35 +1,31 @@
-"""Generate one schema-bound response and validate it against the canonical model."""
+"""Prepare and invoke one provider-specific structured response request."""
 import json
 import os
 import re
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
-from typing import Generic, TypeVar
 from urllib.parse import urlsplit
 
-from langchain_core.messages import BaseMessage
-from pydantic import BaseModel, ValidationError
+from langchain_core.messages import BaseMessage, SystemMessage
 
-T = TypeVar("T", bound=BaseModel)
 _OUTPUT_TOOL = "submit_structured_output"
 _FENCE = re.compile(r"^\s*```(?:json)?[^\S\r\n]*\r?\n(.*?)^\s*```[^\S\r\n]*$", re.I | re.M | re.S)
 
 
 class StructuredOutputError(ValueError):
-    def __init__(self, code, detail, *, raw="", retryable=False):
+    def __init__(self, code, detail, *, raw=""):
         super().__init__(detail)
         self.code = code
         self.raw = raw
-        self.retryable = retryable
 
 
 @dataclass(frozen=True)
-class StructuredResult(Generic[T]):
-    value: T
+class StructuredResult:
+    data: dict
     mode: str
     request_id: str | None
     usage: dict | None
+    output_bytes: int
 
 
 def _schema_nodes(schema):
@@ -134,109 +130,115 @@ def _mode(model, schema):
     raise StructuredOutputError("structured_output_unsupported", "模型适配器未声明结构化输出能力")
 
 
-def validation_feedback(error):
-    issues = []
-    for issue in error.errors(include_input=False, include_url=False, include_context=False)[:12]:
-        path = ""
-        for part in issue["loc"]:
-            path += f"[{part}]" if isinstance(part, int) else ("." if path else "") + str(part)
-        issues.append(f"{path or '参数'}: {issue['msg']}")
-    return "；".join(issues)[:1800]
+@dataclass(frozen=True)
+class StructuredRequest:
+    target: object
+    messages: list[BaseMessage] | list[dict]
+    schema: dict
+    mode: str
+    options: dict
+    tools: dict
+
+    @property
+    def envelope(self):
+        return {**self.tools, **self.options}
+
+    def request_payload(self):
+        return {**self.envelope, "messages": [
+            item.model_dump() if isinstance(item, BaseMessage) else item for item in self.messages
+        ]}
+
+    async def invoke(self, *, config=None):
+        from anthropic import APIError as AnthropicAPIError
+        from openai import APIError as OpenAIAPIError
+
+        kwargs = self.options if config is None else {**self.options, "config": config}
+        try:
+            reply = await self.target.ainvoke(self.messages, **kwargs)
+        except (OpenAIAPIError, AnthropicAPIError) as exc:
+            raise StructuredOutputError(
+                "provider_request_failed", f"结构化模型请求失败（{type(exc).__name__}）"
+            ) from exc
+
+        data = _decode(reply, self.mode, self.schema)
+        return StructuredResult(
+            data, self.mode, reply.response_metadata.get("id") or reply.id, reply.usage_metadata,
+            len(json.dumps([reply.content, reply.tool_calls, reply.invalid_tool_calls],
+                           ensure_ascii=False, default=str).encode()),
+        )
 
 
-async def generate_structured(
-    model, *, messages: list[BaseMessage] | list[dict], output_model: type[T],
-    measure: Callable[[dict], object] | None = None,
-    activity: AbstractContextManager | None = None,
-    report_usage: Callable[[dict | None, int], object] | None = None, config=None,
-) -> StructuredResult[T]:
-    schema = output_model.model_json_schema()
+def _json_object_messages(messages, schema):
+    # JSON mode needs a textual schema because the endpoint only enforces JSON syntax.
+    instruction = "仅返回一个 JSON 对象，遵循以下 JSON Schema。\n" + json.dumps(schema, ensure_ascii=False)
+    first = messages[0] if messages else None
+    if isinstance(first, dict):
+        if first.get("role") == "system" and isinstance(first.get("content"), str):
+            system = {**first, "content": first["content"] + "\n\n" + instruction}
+            return [system, *messages[1:]]
+        return [{"role": "system", "content": instruction}, *messages]
+    if isinstance(first, SystemMessage):
+        content = first.content
+        joined = content + "\n\n" + instruction if isinstance(content, str) else [
+            *content, {"type": "text", "text": instruction},
+        ]
+        return [first.model_copy(update={"content": joined}), *messages[1:]]
+    return [SystemMessage(content=instruction), *messages]
+
+
+def prepare_structured(model, *, messages, schema, schema_name):
+    """Apply the provider protocol to caller-owned messages and a JSON Schema."""
     mode = _mode(model, schema)
-    envelope = {}
-    kwargs = {}
+    options, tools = {}, {}
     target = model
     if mode == "tool":
-        envelope = {"tools": [{"type": "function", "function": {
+        tools = {"tools": [{"type": "function", "function": {
             "name": _OUTPUT_TOOL, "description": "Return the requested structured data.", "parameters": schema,
         }}], "tool_choice": _OUTPUT_TOOL}
         try:
-            target = model.bind_tools(**envelope)
+            target = model.bind_tools(**tools)
         except NotImplementedError as exc:
             raise StructuredOutputError("structured_output_unsupported", "当前模型适配器不支持结构化工具输出") from exc
     elif mode == "openai_schema":
-        kwargs["response_format"] = {"type": "json_schema", "json_schema": {
-            "name": output_model.__name__, "strict": True, "schema": _openai_schema(output_model.model_json_schema()),
+        options["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": schema_name, "strict": True, "schema": _openai_schema(deepcopy(schema)),
         }}
     elif mode == "anthropic_schema":
         from anthropic import transform_schema
 
-        kwargs["output_config"] = {"format": {"type": "json_schema", "schema": transform_schema(schema)}}
+        options["output_config"] = {"format": {"type": "json_schema", "schema": transform_schema(schema)}}
     elif mode == "json_object":
-        kwargs["response_format"] = {"type": "json_object"}
+        options["response_format"] = {"type": "json_object"}
+        messages = _json_object_messages(messages, schema)
+    return StructuredRequest(target, messages, schema, mode, options, tools)
 
-    if mode == "json_object":
-        instruction = "仅返回一个 JSON 对象，遵循以下 JSON Schema。\n" + json.dumps(schema, ensure_ascii=False)
-        if messages and isinstance(messages[-1], dict):
-            messages = [*messages, {"role": "user", "content": instruction}]
-        else:
-            from langchain_core.messages import HumanMessage
 
-            messages = [*messages, HumanMessage(content=instruction)]
-    if measure:
-        measure({**envelope, **kwargs, "messages": [
-            item.model_dump() if isinstance(item, BaseMessage) else item for item in messages
-        ]})
-    if config is not None:
-        kwargs["config"] = config
-    from anthropic import APIError as AnthropicAPIError
-    from openai import APIError as OpenAIAPIError
-
-    try:
-        with activity if activity is not None else nullcontext():
-            reply = await target.ainvoke(messages, **kwargs)
-    except (OpenAIAPIError, AnthropicAPIError) as exc:
-        raise StructuredOutputError("provider_request_failed", f"结构化模型请求失败（{type(exc).__name__}）") from exc
-    if report_usage is not None:
-        output_bytes = len(json.dumps(
-            [reply.content, reply.tool_calls, reply.invalid_tool_calls],
-            ensure_ascii=False, default=str,
-        ).encode("utf-8"))
-        report_usage(reply.usage_metadata, output_bytes)
+def _decode(reply, mode, schema):
     raw = reply.text.strip()
     metadata = reply.response_metadata
     stop = metadata.get("stop_reason") or metadata.get("finish_reason")
-    incomplete_reason = (metadata.get("incomplete_details") or {}).get("reason")
-    if stop in {"length", "max_tokens"} or incomplete_reason == "max_output_tokens":
-        raise StructuredOutputError(
-            "structured_output_truncated", "模型输出达到长度上限，请保留关键信息并提交完整参数。", raw=raw, retryable=True,
-        )
+    incomplete = (metadata.get("incomplete_details") or {}).get("reason")
+    if stop in {"length", "max_tokens"} or incomplete == "max_output_tokens":
+        raise StructuredOutputError("structured_output_truncated", "模型输出达到长度上限。", raw=raw)
     refused = isinstance(reply.content, list) and any(
         isinstance(block, dict) and block.get("type") == "refusal" for block in reply.content
     )
-    if (refused or stop in {"refusal", "content_filter"} or incomplete_reason == "content_filter"
+    if (refused or stop in {"refusal", "content_filter"} or incomplete == "content_filter"
             or reply.additional_kwargs.get("refusal")):
         raise StructuredOutputError("structured_output_refused", "模型拒绝了结构化请求")
-    try:
-        if mode == "tool":
-            calls = reply.tool_calls
-            if reply.invalid_tool_calls or len(calls) != 1 or calls[0]["name"] != _OUTPUT_TOOL:
-                raise StructuredOutputError(
-                    "invalid_structured_output", "需要一次合法的结构化参数提交。", raw=raw, retryable=True,
-                )
-            payload = calls[0]["args"]
-        else:
-            if not raw:
-                raise StructuredOutputError("empty_structured_output", "模型返回的正文为空。", retryable=True)
-            blocks = _FENCE.findall(raw) if not raw.startswith("{") else []
+    if mode == "tool":
+        calls = reply.tool_calls
+        if reply.invalid_tool_calls or len(calls) != 1 or calls[0]["name"] != _OUTPUT_TOOL:
+            raise StructuredOutputError("invalid_structured_output", "需要一次合法的结构化参数提交。", raw=raw)
+        payload = calls[0]["args"]
+    else:
+        if not raw:
+            raise StructuredOutputError("empty_structured_output", "模型返回的正文为空。")
+        blocks = _FENCE.findall(raw) if not raw.startswith("{") else []
+        try:
             payload = json.loads(blocks[0] if len(blocks) == 1 else raw)
-        if mode == "openai_schema":
-            payload = _restore_defaults(payload, schema, schema)
-        value = output_model.model_validate(payload, strict=True)
-    except json.JSONDecodeError as exc:
-        raise StructuredOutputError(
-            "invalid_structured_json", "必须返回有效的 JSON 对象。", raw=raw, retryable=True,
-        ) from exc
-    except ValidationError as exc:
-        invalid = raw or json.dumps(payload, ensure_ascii=False)
-        raise StructuredOutputError("invalid_structured_output", validation_feedback(exc), raw=invalid, retryable=True) from exc
-    return StructuredResult(value, mode, metadata.get("id") or reply.id, reply.usage_metadata)
+        except json.JSONDecodeError as exc:
+            raise StructuredOutputError("invalid_structured_json", "必须返回有效的 JSON 对象。", raw=raw) from exc
+    if not isinstance(payload, dict):
+        raise StructuredOutputError("invalid_structured_output", "必须返回有效的 JSON 对象。", raw=raw)
+    return _restore_defaults(payload, schema, schema) if mode == "openai_schema" else payload

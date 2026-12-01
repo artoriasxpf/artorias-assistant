@@ -3,6 +3,7 @@ import logging
 from artorias_server.integrations.search.models import IndexUnavailable
 from artorias_shared.ids import uid
 from artorias_server.integrations.search.tasks.indexing import TaskSearch
+from .errors import CriterionReferenceError
 from .requirements import requirements_for, initial_requirements, apply_patch
 from .models import Plan
 from pathlib import Path
@@ -88,8 +89,16 @@ class TaskRepository:
                 for wait in spec.wait_for:
                     wait.criterion_ref = plan_aliases[wait.step_key].get(wait.criterion_ref, wait.criterion_ref)
                 spec.criterion_refs = [aliases.get(k,k) for k in spec.criterion_refs]
-                if set(spec.criterion_refs) - effective['criteria'].keys() or spec.local_reviews.keys() & effective['criteria'].keys():
-                    raise ValueError('Unknown or ambiguous criterion reference')
+                criterion_ids = effective['criteria'].keys()
+                unknown = set(spec.criterion_refs) - criterion_ids
+                collisions = spec.local_reviews.keys() & criterion_ids
+                issues = []
+                if unknown:
+                    issues.append(dict(field='step_spec.criterion_refs', reason='unknown_id', ids=sorted(unknown)))
+                if collisions:
+                    issues.append(dict(field='step_spec.local_reviews', reason='conflicting_criterion_id', ids=sorted(collisions)))
+                if issues:
+                    raise CriterionReferenceError(item.key, criterion_ids, issues)
                 goal, constraints, criteria = (
                     permanent['goal'], json.dumps(permanent['constraints'],ensure_ascii=False),
                     json.dumps(permanent['criteria'],ensure_ascii=False),

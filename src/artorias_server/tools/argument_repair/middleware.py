@@ -9,9 +9,10 @@ from langgraph.config import get_stream_writer
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from artorias_server.model_provider.structured import StructuredOutputError, validation_feedback, generate_structured
+from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
 from artorias_server.runtime.budget import RequestTooLarge, check_budget
 from artorias_server.runtime.model_activity import track_model_request
+from artorias_server.tools.schemas.common import validation_feedback
 
 from .context import repair_messages
 from .registry import InvalidToolArguments
@@ -32,6 +33,25 @@ class RepairState(AgentState):
 
 def submission_error(exc):
     return validation_feedback(exc) if isinstance(exc, ValidationError) else str(exc)[:1800]
+
+
+def _invalid_fields(error):
+    if isinstance(error, ValidationError):
+        locations = [item["loc"] for item in error.errors(include_input=False)]
+        if all(locations):
+            return {location[0] for location in locations}
+    if isinstance(error, InvalidToolArguments) and error.fields:
+        return set(error.fields)
+    return None
+
+
+def _repair_fields(original, repaired, invalid):
+    if invalid is None:
+        return repaired
+    return {
+        **repaired,
+        **{key: value for key, value in original.items() if key not in invalid},
+    }
 
 
 class ToolArgumentRepair(AgentMiddleware):
@@ -88,12 +108,14 @@ class ToolArgumentRepair(AgentMiddleware):
         snapshot = request.state.get("tool_repair_context") or {}
         malformed = snapshot.get("malformed", {})
         original = malformed.get(call["id"], call["args"])
+        invalid = None
         if call["id"] in malformed:
             problem = "工具参数无法解析为合法 JSON 对象。"
         else:
             try:
                 contract.validate(call["args"])
             except (ValidationError, InvalidToolArguments) as exc:
+                invalid = _invalid_fields(exc)
                 problem = submission_error(exc)
             else:
                 return await handler(request)
@@ -117,29 +139,33 @@ class ToolArgumentRepair(AgentMiddleware):
         def emit(kind, payload):
             writer({"kind": kind, "payload": {**payload, **details}})
 
-        def measure(payload):
-            size = check_budget(payload)
+        try:
+            structured = prepare_structured(
+                self.model, messages=messages, schema=contract.schema.model_json_schema(),
+                schema_name=contract.schema.__name__,
+            )
+            size = check_budget(structured.request_payload())
             if self.reserve is not None:
                 self.reserve()
             emit("runtime.request_metrics", {"request_bytes": size})
-            return size
-
-        def report_usage(usage, output_bytes):
-            usage = usage or {}
+            with track_model_request(emit, "tool_argument_repair"):
+                result = await structured.invoke(config={"tags": ["nostream"]})
+            usage = result.usage or {}
             emit("runtime.usage_metrics", {
                 "input_tokens": usage.get("input_tokens"),
                 "output_tokens": usage.get("output_tokens"),
-                "output_bytes": output_bytes,
+                "output_bytes": result.output_bytes,
             })
-
-        try:
-            result = await generate_structured(
-                self.model, messages=messages, output_model=contract.schema,
-                measure=measure, activity=track_model_request(emit, "tool_argument_repair"),
-                report_usage=report_usage, config={"tags": ["nostream"]},
-            )
-            if contract.preflight is not None:
-                contract.preflight(result.value)
+            args = _repair_fields(original, result.data, invalid)
+            try:
+                validated = contract.validate(args)
+            except InvalidToolArguments as exc:
+                # Fixing the schema can uncover a semantic error. Reuse the
+                # same repair response for those fields and validate again.
+                additional = set(exc.fields)
+                if invalid is None or not additional - invalid:
+                    raise
+                validated = contract.validate(_repair_fields(original, result.data, invalid | additional))
         except RequestTooLarge:
             code, detail = "repair_context_too_large", "原模型上下文与修复指令超过请求预算"
         except StructuredOutputError as exc:
@@ -149,7 +175,7 @@ class ToolArgumentRepair(AgentMiddleware):
         else:
             emit("tool.argument_repair", {"status": "repaired", "mode": result.mode})
             return await handler(request.override(tool_call={
-                **call, "args": result.value.model_dump(mode="python", exclude_unset=True),
+                **call, "args": validated.model_dump(mode="python", exclude_unset=True),
             }))
 
         emit("tool.argument_repair", {"status": "failed", "error_code": code})
