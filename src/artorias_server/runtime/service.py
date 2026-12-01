@@ -110,11 +110,11 @@ class DeepAgentRuntime:
             messages[0]['content'] += ' 当前任务结束时必须单独调用 finish_step，所有 step_outcome（含 partial、blocked、failed）都必须提交非空 final_text。final_text 写本步实际成果、结论及仍未解决的限制，使用面向用户的自然语言。内部标准编号、约束编号和步骤 key 留在结构化字段中。根据本步目标、相关历史交互和实际工具结果，对 criterion_refs 指定的标准和必选 local_reviews 填写 id、claim 和自然语言 reason。未指定 criterion_refs 时填写快照中全部必选标准。没有足够依据时填 partial 或 unmet。普通文字无需证据编号或 deliveries。milestones 和 blocker_changes 的 evidence_refs 默认使用 response，也可引用本步工具返回的 execution_id。显式要求用户审阅文件时，使用发布工具返回的 artifact_id 并声明 deliveries。'
 
         thread_id = run.get('thread_id', run['id'])
-        middleware = [RequestBudget(), ModelActivity(), ToolErrorBoundary()]
+        middleware = [ModelActivity(), ToolErrorBoundary()]
         from artorias_server.work.general import Execution, SliceEnded, StepBudgetEnded
         general = None
         if run.get('unit_id'):
-            general = Execution(self.store, run)
+            general = Execution(self.store, run, ws)
             child = general.unit['name'] != 'root'
             thread_id = 'unit:' + run['unit_id'] + (':combine' if general.results and not child else '')
             if child:
@@ -133,6 +133,7 @@ class DeepAgentRuntime:
                 messages[1]['content'] = messages[1]['content'].split(' 当前任务结束时必须单独调用 finish_step')[0]
             if not run.get('planned'):
                 emit('work.execution.started', {'step_id': run['step_id']})
+        middleware.append(RequestBudget())
         async with self.checkpoint_provider.open() as saver:
             if os.getenv('ARTORIAS_ENABLE_SUBAGENTS', '0') != '1':
                 middleware.append(DisabledSubagents())

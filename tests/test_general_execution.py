@@ -21,10 +21,10 @@ def call(name, args, key):
     return AIMessage(content='', tool_calls=[dict(name=name,args=args,id=key,type='tool_call')])
 
 
-def exercise(path, replies, *, initial=None, expected="completed"):
+def exercise(path, replies, *, initial=None, expected="completed", model_type=Model):
     store = Store(path/'app.sqlite')
     store.submit(store.session(), '完成工作', 'request')
-    model = Model(disable_streaming=True, messages=iter(replies))
+    model = model_type(disable_streaming=True, messages=iter(replies))
     async def planner(payload):
         item = plan_item(key='a',goal='完成工作')
         if initial:
@@ -213,3 +213,77 @@ def test_finish_step_repair_can_resume_in_its_own_attempt(tmp_path, monkeypatch)
     monkeypatch.setenv('ARTORIAS_WORK_ATTEMPT_CALLS', '1')
     store = exercise(tmp_path, [AIMessage(content='已整理'), finish_message('已补交')])
     assert store.query('SELECT calls FROM execution_runs ORDER BY rowid') == [{'calls': 1}, {'calls': 1}]
+
+
+def test_root_plan_review_uses_text_size_once_across_attempts(tmp_path, monkeypatch):
+    monkeypatch.setenv('ARTORIAS_WORK_ATTEMPT_CALLS', '2')
+    monkeypatch.setenv('ARTORIAS_REQUEST_MAX_BYTES', '32000')
+    root = tmp_path / 'workspaces' / 'default'
+    root.mkdir(parents=True)
+    (root / 'a.txt').write_text('a' * 65000)
+    received = []
+    generate = Model._generate
+
+    def capture(self, messages, *args, **kwargs):
+        received.append(any('适合拆分时，单独调用 propose_work_plan' in message.text
+                            for message in messages if message.type == 'system'))
+        return generate(self, messages, *args, **kwargs)
+
+    monkeypatch.setattr(Model, '_generate', capture)
+    store = exercise(tmp_path, [
+        call('project_inventory', {'root': '.'}, 'inventory'),
+        call('project_read', {'path': 'a.txt'}, 'read-first'),
+        call('project_read', {'path': 'a.txt'}, 'repeat'),
+        finish_message('完成'),
+    ])
+    assert received == [False, False, True, False]
+    assert store.query('SELECT trigger_reason FROM unit_plan_review_state') == [
+        {'trigger_reason': 'observed_scope'}
+    ]
+    assert not store.query('SELECT * FROM execution_plans')
+
+
+def test_root_plan_review_accumulates_inventory_pages(tmp_path):
+    root = tmp_path / 'workspaces' / 'default'
+    root.mkdir(parents=True)
+    for index in range(30):
+        (root / f'{index:02}.txt').write_text('source')
+
+    class PagedModel(Model):
+        def _generate(self, messages, *args, **kwargs):
+            results = {m.tool_call_id: m for m in messages if m.type == 'tool'}
+            if 'inventory-first' in results and 'inventory-next' not in results:
+                cursor = json.loads(results['inventory-first'].content)['next_cursor']
+                return self._next_page(cursor)
+            return super()._generate(messages, *args, **kwargs)
+
+        @staticmethod
+        def _next_page(cursor):
+            from langchain_core.outputs import ChatGeneration, ChatResult
+            return ChatResult(generations=[ChatGeneration(message=call(
+                'project_inventory', {'root': '.', 'max_entries': 15, 'cursor': cursor}, 'inventory-next'
+            ))])
+
+    store = exercise(tmp_path, [
+        call('project_inventory', {'root': '.', 'max_entries': 15}, 'inventory-first'),
+        call('project_read', {'path': '00.txt'}, 'read'),
+        finish_message('完成'),
+    ], model_type=PagedModel)
+    assert store.query('SELECT trigger_reason FROM unit_plan_review_state') == [
+        {'trigger_reason': 'observed_scope'}
+    ]
+
+
+def test_root_plan_review_counts_distinct_read_rounds(tmp_path):
+    root = tmp_path / 'workspaces' / 'default'
+    root.mkdir(parents=True)
+    (root / 'a.txt').write_text('0123456789')
+    store = exercise(tmp_path, [
+        call('project_read_many', {'items': [{'path': 'a.txt', 'offset': offset, 'limit': 2}]}, f'read-{index}')
+        for index, offset in enumerate([0, 0, 0, 2, 4, 6])
+    ] + [finish_message('完成')])
+    assert store.query('SELECT trigger_reason FROM unit_plan_review_state') == [
+        {'trigger_reason': 'continued_reads'}
+    ]
+    assert store.query('SELECT last_round_id FROM unit_plan_review_state')[0]['last_round_id'] == 'read-5'
+    assert store.query('SELECT calls FROM execution_runs')[0]['calls'] == 7

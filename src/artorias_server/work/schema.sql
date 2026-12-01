@@ -37,3 +37,13 @@ CREATE TABLE IF NOT EXISTS unit_jobs (
  side_effect_started INTEGER NOT NULL DEFAULT 0,
  repair_pending INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS unit_plan_review_state (
+ unit_id TEXT PRIMARY KEY REFERENCES execution_units(id),
+ last_round_id TEXT NOT NULL,
+ facts TEXT NOT NULL,
+ hint_reserved_at TEXT,
+ trigger_reason TEXT,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

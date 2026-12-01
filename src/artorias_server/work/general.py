@@ -8,7 +8,8 @@ from langchain_core.messages import AIMessage
 from artorias_server.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS
 
 from .models import UnitSpec, WorkProposal
-from .prompts import WORK_PLAN_GUIDANCE
+from .plan_review import PlanReview
+from .prompts import WORK_PLAN_GUIDANCE, WORK_PLAN_REVIEW
 from .repository import begin_side_effect, owned, save_submission
 
 
@@ -21,7 +22,7 @@ class StepBudgetEnded(Exception):
 
 
 class Execution(AgentMiddleware):
-    def __init__(self, store, run):
+    def __init__(self, store, run, workspace=None):
         self.store = store
         self.run = run
         self.unit = store.query('SELECT * FROM execution_units WHERE id=?', (run['unit_id'],))[0]
@@ -29,6 +30,11 @@ class Execution(AgentMiddleware):
             SELECT p.name,p.result FROM unit_dependencies d JOIN execution_units p ON p.id=d.prerequisite_id
             WHERE d.unit_id=? AND p.status='done' ORDER BY p.rowid
         """, (run['unit_id'],))}
+
+        self.plan_review = PlanReview(store, run, workspace) if hasattr(workspace, '_target') else None
+
+    def can_propose(self):
+        return self.unit['name'] == 'root' and not self.results
 
     def reserve(self):
         with self.store.tx() as db:
@@ -49,6 +55,14 @@ class Execution(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         self.reserve()
+        system = request.system_message
+        if self.can_propose() and self.plan_review and system:
+            observation = self.plan_review.hint(request.state['messages'])
+            if observation:
+                text = f'\n\n{observation}{WORK_PLAN_REVIEW}'
+                content = system.content
+                updated = content + text if isinstance(content, str) else [*content, {'type': 'text', 'text': text}]
+                request = request.override(system_message=system.model_copy(update={'content': updated}))
         return await handler(request)
 
     async def awrap_tool_call(self, request, handler):
@@ -95,4 +109,4 @@ class Execution(AgentMiddleware):
         controls = [read_work_unit_result] if self.results else []
         if self.unit['name'] != 'root':
             return [*controls, finish_work_unit]
-        return controls if self.results else [propose_work_plan]
+        return [propose_work_plan] if self.can_propose() else controls
