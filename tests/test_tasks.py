@@ -102,7 +102,9 @@ def test_planner_retries_null_patch_with_field_feedback(tmp_path, monkeypatch):
     ])
 
     class Model:
-        async def ainvoke(self, messages):
+        structured_output_mode = "json_object"
+
+        async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return AIMessage(content=next(replies))
 
@@ -131,7 +133,9 @@ def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
     ])
 
     class Model:
-        async def ainvoke(self,messages):
+        structured_output_mode = "json_object"
+
+        async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return AIMessage(content=next(replies))
 
@@ -185,7 +189,9 @@ def test_planner_accepts_single_fenced_json_and_reports_truncation(tmp_path, mon
     ])
 
     class Model:
-        async def ainvoke(self, messages):
+        structured_output_mode = "json_object"
+
+        async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return next(replies)
 

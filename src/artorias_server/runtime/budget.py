@@ -16,6 +16,10 @@ def _size(value):
     return len(json.dumps(value, ensure_ascii=False, default=str).encode('utf-8'))
 
 
+class ModelBudgetBoundary(Exception):
+    """Yield execution before sending an over-budget model request."""
+
+
 class RequestTooLarge(ValueError):
     pass
 

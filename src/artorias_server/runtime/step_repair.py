@@ -1,70 +1,47 @@
-"""Retry a malformed Step submission using the existing execution transcript."""
+"""Recover a step that reached the end of the graph without a submission."""
+from langchain_core.messages import HumanMessage
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.messages.base import merge_content
-from langchain_core.utils.function_calling import convert_to_openai_tool
-from pydantic import ValidationError
+from artorias_server.model_provider.structured import StructuredOutputError, generate_structured
+from artorias_server.tools.argument_repair.context import repair_messages
+from artorias_server.tools.argument_repair.middleware import submission_error
 
-from .budget import _fit_messages, _request_limit, check_budget
+from .budget import RequestTooLarge, _fit_messages, _request_limit, check_budget
 from .model_activity import track_model_request
 
 MAX_REPAIRS = 2
 
 
-def submission_error(exc):
-    if isinstance(exc, ValidationError):
-        return "；".join(
-            f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}"
-            for issue in exc.errors(include_input=False, include_url=False)[:12]
-        )
-    return str(exc)[:1200]
-
-
-async def repair_submission(
-    model,
-    tool,
-    validate,
-    history,
-    emit,
-    problem,
-    *,
-    reserve=None,
-    instructions=None,
-    attempts=MAX_REPAIRS,
-    stage="step_repair",
-):
-    # Checkpoints can contain runtime guidance interleaved with conversation.
-    # Providers must see a single system prefix and intact tool-call/result pairs.
-    systems = [message for message in history if isinstance(message, SystemMessage)]
-    history = [message for message in history if not isinstance(message, SystemMessage)]
-    if systems:
-        content = systems[0].content
-        for message in systems[1:]:
-            content = merge_content(content, "\n\n", message.content)
-        history.insert(0, systems[0].model_copy(update={"content": content}))
-    if instructions is None:
-        instructions = (
-            "修正本步交付。只调用一次 finish_step，所有 step_outcome 均须提交非空 final_text。partial 也要向用户说明已有成果和剩余工作。"
-            "沿用已有输出和工具结果，切勿重新执行工作。"
-            "没有足够证据的标准用 partial 或 unmet 并解释。"
-        )
-    envelope = {"tools": [convert_to_openai_tool(tool)]}
-    repair_model = model.bind_tools([tool])
+async def repair_submission(model, contract, history, emit, problem, *, reserve=None):
+    # A missing call has no provider request snapshot. Use the checkpoint and
+    # the normal history budget for this distinct recovery path.
     limit = _request_limit()
-    for _ in range(attempts):
-        instruction = HumanMessage(content=(instructions + f"上次提交的问题：{problem}"))
-        messages = _fit_messages([*history, instruction], envelope, limit)
-        check_budget({**envelope, "messages": [msg.model_dump() for msg in messages]}, limit)
-        if reserve is not None:
-            reserve()
-        with track_model_request(emit, stage):
-            reply = await repair_model.ainvoke(messages)
-        calls = reply.tool_calls
-        if reply.invalid_tool_calls or len(calls) != 1 or calls[0]["name"] != tool.name:
-            problem = f"需要一次参数为有效 JSON 的 {tool.name} 调用"
-            continue
+    for _ in range(MAX_REPAIRS):
+        messages = repair_messages(history, contract.tool, problem)
+        messages[-1] = HumanMessage(content=(
+            "根据历史完成缺失的本步交付。所有 step_outcome 都必须提交非空 final_text。"
+            "没有足够证据的标准用 partial 或 unmet 并解释。\n" + str(messages[-1].content)
+        ))
+        envelope = {"schema": contract.schema.model_json_schema()}
+        messages = _fit_messages(messages, envelope, limit)
+
+        def measure(payload):
+            check_budget(payload, limit)
+            if reserve is not None:
+                reserve()
+
         try:
-            return validate(calls[0]["args"])
+            reply = await generate_structured(
+                model, messages=messages, output_model=contract.schema,
+                measure=measure, activity=track_model_request(emit, "step_repair"),
+                config={"tags": ["nostream"]},
+            )
+            return contract.validate(reply.value.model_dump(mode="python"))
+        except StructuredOutputError as exc:
+            if not exc.retryable:
+                raise
+            problem = submission_error(exc)
+        except RequestTooLarge:
+            raise
         except ValueError as exc:
             problem = submission_error(exc)
-    raise ValueError(f"{tool.name} 修正 {attempts} 次后仍无法交付：{problem}")
+    raise ValueError(f"finish_step 修正 {MAX_REPAIRS} 次后仍无法交付：{problem}")

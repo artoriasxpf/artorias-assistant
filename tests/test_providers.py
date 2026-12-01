@@ -129,3 +129,54 @@ def test_request_budget_preserves_pending_batch_with_newer_tool_result():
     assert _size({'messages': [message.model_dump() for message in fitted]}) <= 5000
     assert all(message in fitted for message in pending)
     assert all(message in _fit_messages([*pending, *latest], {}, 100) for message in pending)
+
+
+@pytest.mark.parametrize(('provider', 'name', 'model_name', 'expected_mode'), [
+    ('openai', 'step', 'gpt-4o-mini', 'openai_schema'),
+    ('openai', 'plan', 'gpt-4o-mini', 'json_object'),
+    ('anthropic', 'step', 'claude-sonnet-4-6', 'anthropic_schema'),
+    ('anthropic', 'plan', 'claude-sonnet-4-6', 'tool'),
+    ('deepseek', 'step', 'deepseek-v4-pro', 'json_object'),
+    ('deepseek', 'plan', 'deepseek-v4-pro', 'json_object'),
+])
+def test_structured_provider_wire_payload(monkeypatch, provider, name, model_name, expected_mode):
+    from langchain_core.messages import AIMessage, HumanMessage
+    from artorias_server.model_provider.structured import generate_structured
+    from artorias_server.tasks.models import Plan
+    from artorias_server.tools.schemas.step import FinishStep
+    from task_fixtures import structured_reply
+
+    monkeypatch.delenv('ARTORIAS_STRUCTURED_OUTPUT_MODE', raising=False)
+    model = create_model(ModelSettings(provider, model_name, 'offline-key'))
+    schema = Plan if name == 'plan' else FinishStep
+    args = {'kind': 'chat'} if name == 'plan' else {'step_outcome': 'partial', 'final_text': '已提交部分结果'}
+    if expected_mode == 'openai_schema':
+        args.update({field: None for field in schema.model_fields if field not in args})
+    captured = []
+
+    async def invoke(self, messages, config=None, **kwargs):
+        captured.append(self._get_request_payload(messages, **kwargs))
+        if expected_mode == 'tool':
+            return structured_reply(args)
+        return AIMessage(content=json.dumps(args), usage_metadata={
+            'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15,
+        })
+
+    monkeypatch.setattr(type(model), 'ainvoke', invoke)
+    result = asyncio.run(generate_structured(model, messages=[HumanMessage(content='生成输出')], output_model=schema))
+    payload, = captured
+    assert result.mode == expected_mode and isinstance(result.value, schema)
+    if expected_mode == 'json_object':
+        assert payload['response_format'] == {'type': 'json_object'}
+        assert 'JSON Schema' in payload['messages'][-1]['content']
+    elif expected_mode == 'openai_schema':
+        native = payload['response_format']['json_schema']
+        assert native['strict'] is True
+        assert native['schema']['required'] == list(schema.model_fields)
+        assert result.value.criterion_claims == [] and result.value.schema_version == 2
+    elif expected_mode == 'anthropic_schema':
+        assert payload['output_config']['format']['type'] == 'json_schema'
+        assert 'final_text' in payload['output_config']['format']['schema']['properties']
+    else:
+        assert [tool['name'] for tool in payload['tools']] == ['submit_structured_output']
+        assert payload['tool_choice']['name'] == 'submit_structured_output'

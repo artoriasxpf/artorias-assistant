@@ -1,5 +1,5 @@
 from task_fixtures import drive_scheduler
-from task_fixtures import plan_item, finish_message, deliver
+from task_fixtures import plan_item, finish_message, deliver, structured_reply
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import asyncio
 import json
@@ -165,27 +165,27 @@ def test_invalid_finish_step_repairs_without_reexecuting_tools(tmp_path):
 
     initial = finish_message("草稿")
     del initial.tool_calls[0]["args"]["final_text"]
-    missing_claim = finish_message("有正文，缺自评")
-    final = finish_message("最终正文")
-    final.tool_calls[0]["args"]["criterion_claims"] = [
-        {"id": "C1", "claim": "met", "reason": "正文已交付"}
-    ]
+    final = structured_reply({
+        "final_text": "最终正文",
+        "step_outcome": "completed",
+        "criterion_claims": [{"id": "C1", "claim": "met", "reason": "正文已交付"}],
+    })
 
     class RepairModel(FakeModel):
         def _generate(self, messages, *args, **kwargs):
             response = super()._generate(messages, *args, **kwargs)
-            reply = response.generations[0].message
-            if reply is missing_claim:
+            if response.generations[0].message is final:
                 assert "final_text" in messages[-1].content
-            if reply is final:
-                assert "criterion_claims" in messages[-1].content
-                assert "C1" in messages[-1].content
+                assert any("生成报告" in message.text for message in messages)
+                assert any(message.type == "tool" and message.tool_call_id == "write-report" for message in messages)
+                assert [message.type for message in messages].count("system") == 1
+                assert messages[0].type == "system"
             return response
 
     write = AIMessage(content="", tool_calls=[{
         "name": "project_write", "args": {"path": "report.md", "content": "草稿"}, "id": "write-report",
     }])
-    model = RepairModel(disable_streaming=True, messages=iter([write, initial, missing_claim, final]))
+    model = RepairModel(disable_streaming=True, messages=iter([write, initial, final]))
 
     async def planner(_):
         item = plan_item("a", "生成报告")
@@ -207,6 +207,10 @@ def test_invalid_finish_step_repairs_without_reexecuting_tools(tmp_path):
     assert json.loads(task["progress"])["assessment_heads"]["C1"]["claim"] == "met"
     calls = [json.loads(event["payload"]) for event in store.events(session, 0) if event["kind"] == "tool.call"]
     assert sum(call["name"] == "project_write" for call in calls) == 1
+    repairs = store.query("SELECT payload FROM events WHERE kind='tool.argument_repair'")
+    repaired, = [json.loads(event["payload"]) for event in repairs]
+    assert repaired["status"] == "repaired"
+    assert repaired["call_id"] == initial.tool_calls[0]["id"]
 
 
 def test_exhausted_finish_repairs_preserve_pending_and_summary(tmp_path):
@@ -216,8 +220,8 @@ def test_exhausted_finish_repairs_preserve_pending_and_summary(tmp_path):
 
     model = FakeModel(disable_streaming=True, messages=iter([
         AIMessage(content="仅回复了正文，没有调用工具"),
-        finish_message("有正文，缺自评"),
-        finish_message("依然缺自评"),
+        structured_reply({"final_text": "有正文，缺自评", "step_outcome": "completed"}),
+        structured_reply({"final_text": "依然缺自评", "step_outcome": "completed"}),
     ]))
     store = Store(tmp_path / "app.sqlite")
     session = store.session()
@@ -245,3 +249,40 @@ def test_exhausted_finish_repairs_preserve_pending_and_summary(tmp_path):
         if event["kind"] == "model.started"
     ]
     assert sum(request["stage"] == "step_repair" for request in repairs) == 2
+
+
+def test_invalid_finish_step_gets_one_repair_and_no_missing_submission_fallback(tmp_path):
+    from artorias_server.scheduler.service import Scheduler
+    from artorias_server.tasks.executor import TaskRuntime
+    from artorias_server.tasks.models import Criterion, Plan
+
+    model = FakeModel(disable_streaming=True, messages=iter([
+        AIMessage(content="", tool_calls=[{
+            "name": "finish_step", "args": {"step_outcome": "partial"}, "id": "incomplete",
+        }]),
+        structured_reply({"step_outcome": "partial", "final_text": "有正文，缺自评"}),
+    ]))
+    store = Store(tmp_path / "app.sqlite")
+    session = store.session()
+    store.submit(session, "生成报告", "run")
+    run = store.claim()
+    engine = DeepAgentRuntime(tmp_path, store, model_factory=lambda: model)
+
+    async def planner(_):
+        item = plan_item("a", "生成报告")
+        item.initial_requirements.criteria = [Criterion(text="提供正文")]
+        return Plan(kind="tasks", items=[item])
+
+    runtime = TaskRuntime(tmp_path, store, engine, planner)
+    runtime.repo.install(run, asyncio.run(planner({})), [])
+    summary = store.query("SELECT summary FROM tasks")[0]["summary"]
+    asyncio.run(drive_scheduler(Scheduler(store, runtime), run))
+    assert store.query("SELECT status FROM runs") == [{"status": "failed"}]
+    assert not store.query("SELECT * FROM task_criterion_assessments")
+    task, = store.query("SELECT progress,summary,execution_count FROM tasks")
+    assert task["summary"] == summary
+    assert task["execution_count"] == 0
+    assert json.loads(task["progress"])["assessment_heads"]["C1"]["verdict"] == "pending"
+    stages = [json.loads(event["payload"])["stage"] for event in store.events(session, 0)
+              if event["kind"] == "model.started"]
+    assert stages == ["agent", "tool_argument_repair"]

@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from artorias_server.tools.argument_repair.registry import InvalidToolArguments
+
 from .memory import digest
 
 
@@ -87,7 +89,7 @@ def resolve(store, run, step, result):
         or "response" in roles
         or len(evidence) != 1 + len(roles)
     ):
-        raise ValueError("Invalid, duplicate or unpublished delivery")
+        raise InvalidToolArguments("Invalid, duplicate or unpublished delivery")
     delivery_refs = set(evidence)
     spec = json.loads(step["scope"])["step_spec"]
     rules = json.loads(step["effective_requirements"])["criteria"]
@@ -122,26 +124,26 @@ def resolve(store, run, step, result):
                 }
     unknown = references - evidence.keys()
     if unknown:
-        raise ValueError(
+        raise InvalidToolArguments(
             "无法验证本步骤的 evidence_refs：" + ", ".join(sorted(unknown)[:5])
             + "。可使用 response、本次已声明的交付 ID 或本步骤已结束的执行 ID。"
         )
     claim_ids = {claim.id for claim in result.criterion_claims}
     if len(claim_ids) != len(result.criterion_claims):
-        raise ValueError("Duplicate claim")
+        raise InvalidToolArguments("Duplicate claim")
     required_claims = set(spec["criterion_refs"]) or {
         key for key, rule in rules.items() if rule["required"]
     }
     required_claims.update(key for key, rule in local.items() if rule["required"])
     missing = required_claims - claim_ids
     if missing:
-        raise ValueError("criterion_claims 缺少标准：" + ", ".join(sorted(missing)))
+        raise InvalidToolArguments("criterion_claims 缺少标准：" + ", ".join(sorted(missing)))
     for claim in result.criterion_claims:
         rule = local.get(claim.id) or rules.get(claim.id)
         if not rule or (claim.id not in local and spec["criterion_refs"] and claim.id not in spec["criterion_refs"]):
-            raise ValueError("Criterion outside this step")
+            raise InvalidToolArguments("Criterion outside this step")
         if rule["verification"]["method"] == "user" and claim.artifact_id and claim.artifact_id not in delivery_refs:
-            raise ValueError("Criterion refers to an undeclared delivery")
+            raise InvalidToolArguments("Criterion refers to an undeclared delivery")
     return evidence, rules, local
 
 

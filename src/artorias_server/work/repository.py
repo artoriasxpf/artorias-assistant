@@ -201,14 +201,23 @@ def finish(db, run, action, payload=None):
 
 
 def save_submission(store, run, action, payload):
-    """Persist return_direct output before the graph exits, for process recovery."""
+    """Persist a submission and its tool call ID before the graph exits."""
+    from artorias_server.permissions import tool_call
+
+    call_id = tool_call.get()
     with store.tx() as db:
         if owned(db, run) is None:
             raise ValueError('工作单元已结束')
-        changed = db.execute('UPDATE unit_jobs SET submission=? WHERE unit_id=? AND submission IS NULL',
-                             (json.dumps({'action': action, 'payload': payload}, ensure_ascii=False), run['unit_id']))
-        if not changed.rowcount:
+        existing = db.execute('SELECT submission FROM unit_jobs WHERE unit_id=?', (run['unit_id'],)).fetchone()[0]
+        if existing is not None:
+            prior = json.loads(existing)
+            if call_id and prior.get('tool_call_id') == call_id and prior['action'] == action:
+                return prior['payload']
             raise ValueError('本次单元已提交结果')
+        receipt = {'action': action, 'payload': payload, 'tool_call_id': call_id}
+        db.execute('UPDATE unit_jobs SET submission=? WHERE unit_id=?',
+                   (json.dumps(receipt, ensure_ascii=False), run['unit_id']))
+        return payload
 
 
 def cancel(db, run, *, status='cancelled'):

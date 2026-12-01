@@ -8,17 +8,18 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from artorias_server.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS
 
-from .models import FinishWorkUnit, UnitSpec, WorkProposal
+from artorias_server.tools.schemas.work import FinishWorkUnit, WorkProposal
+from artorias_server.runtime.budget import ModelBudgetBoundary
 from .plan_review import PlanReview
 from .prompts import WORK_PLAN_GUIDANCE, WORK_PLAN_REVIEW
 from .repository import begin_side_effect, owned, save_submission
 
 
-class SliceEnded(Exception):
+class SliceEnded(ModelBudgetBoundary):
     pass
 
 
-class StepBudgetEnded(Exception):
+class StepBudgetEnded(ModelBudgetBoundary):
     pass
 
 
@@ -62,8 +63,8 @@ class Execution(AgentMiddleware):
     async def abefore_model(self, state, runtime):
         messages = state['messages']
         last = messages[-1] if messages else None
-        if (self.unit['name'] != 'root' and isinstance(last, ToolMessage)
-                and last.name == 'finish_work_unit' and last.status == 'success'):
+        if (isinstance(last, ToolMessage) and last.status == 'success'
+                and last.name in {'propose_work_plan', 'finish_work_unit'}):
             return {'jump_to': 'end'}
         return None
 
@@ -83,16 +84,11 @@ class Execution(AgentMiddleware):
         name = request.tool_call['name']
         if name in {'propose_work_plan', 'finish_work_unit', 'finish_step'}:
             message = next((item for item in reversed(request.state['messages']) if isinstance(item, AIMessage)), None)
-            if message and len(message.tool_calls) > 1:
+            if message and len(message.tool_calls) + len(message.invalid_tool_calls) > 1:
                 raise ValueError(f'{name} 必须单独调用，请先核对其他工具的结果')
         if name in WRITE_TOOLS | EXECUTION_TOOLS:
             begin_side_effect(self.store, self.run)
-        result = await handler(request)
-        if name == 'finish_work_unit' and isinstance(result, ToolMessage) and result.status == 'error':
-            return result.model_copy(update={
-                'content': f'{result.text}\n必填 result 为 1 到 16000 字符的非空字符串。修正后请单独补交。',
-            })
-        return result
+        return await handler(request)
 
     def dependency_context(self):
         return {
@@ -119,12 +115,12 @@ class Execution(AgentMiddleware):
                 page.update(self.result_details.get(key, {}))
             return page
 
-        @tool(return_direct=True, description=(
+        @tool(args_schema=WorkProposal, description=(
             '根据已经确认的输入和边界提交工作计划。边界不清时先探索，探索后仍适合直接执行时继续当前单元。'
             '需要拆分时单独调用本工具。\n' + WORK_PLAN_GUIDANCE
         ))
-        def propose_work_plan(units: list[UnitSpec], combine: str):
-            proposal = WorkProposal(units=units, combine=combine)
+        def propose_work_plan(**kwargs):
+            proposal = WorkProposal.model_validate(kwargs, strict=True)
             save_submission(self.store, self.run, 'plan', proposal.model_dump())
             return '工作计划已保存'
 

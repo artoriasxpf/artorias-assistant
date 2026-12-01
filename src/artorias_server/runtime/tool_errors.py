@@ -21,6 +21,8 @@ from langchain_core.messages import ToolMessage
 from artorias_server.permissions import tool_call
 from langgraph.errors import GraphBubbleUp, is_invalid_resume
 
+from .budget import ModelBudgetBoundary
+
 _MAX_ERROR_CHARS = 4000
 # After this many consecutive failures on the same resource, warn the model.
 _REMIND_AFTER = 2
@@ -57,14 +59,11 @@ class ToolErrorBoundary(AgentMiddleware):
         count = self.failures.get(key, 0) + 1
         self.failures[key] = count
         call = request.tool_call if isinstance(request.tool_call, dict) else {}
-        if call.get("name") == "finish_step":
-            from .step_repair import submission_error
+        from artorias_server.tools.argument_repair.middleware import submission_error
 
-            detail = submission_error(exc)
-        else:
-            detail = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
-        if call.get("name") == "finish_work_unit":
-            detail += '\n请按工具 schema 修正参数，再单独调用 finish_work_unit。必填 result 为 1 到 16000 字符的非空字符串。'
+        detail = submission_error(exc) if call.get("name") == "finish_step" else (
+            f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
+        )
         if count >= _REMIND_AFTER:
             content = (
                 f"工具调用失败：{detail}\n\n"
@@ -86,7 +85,7 @@ class ToolErrorBoundary(AgentMiddleware):
             result = handler(request)
             self._reset(request)
             return result
-        except (asyncio.CancelledError, GraphBubbleUp):
+        except (asyncio.CancelledError, GraphBubbleUp, ModelBudgetBoundary):
             raise
         except Exception as exc:
             if is_invalid_resume(exc):
@@ -101,7 +100,7 @@ class ToolErrorBoundary(AgentMiddleware):
             result = await handler(request)
             self._reset(request)
             return result
-        except (asyncio.CancelledError, GraphBubbleUp):
+        except (asyncio.CancelledError, GraphBubbleUp, ModelBudgetBoundary):
             raise
         except Exception as exc:
             if is_invalid_resume(exc):

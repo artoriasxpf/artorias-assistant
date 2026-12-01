@@ -8,7 +8,7 @@ from artorias_local_app.bootstrap import create_engine
 from artorias_server.scheduler.service import Scheduler
 from artorias_server.tasks.executor import TaskRuntime
 from artorias_server.tasks.models import Plan
-from task_fixtures import plan_item, finish_message
+from task_fixtures import plan_item, finish_message, structured_reply
 from artorias_server.storage.sqlite import Store
 
 
@@ -211,7 +211,7 @@ def test_parallel_approvals_target_one_unit_and_survive_restart(tmp_path):
 
 def test_finish_step_repair_can_resume_in_its_own_attempt(tmp_path, monkeypatch):
     monkeypatch.setenv('ARTORIAS_WORK_ATTEMPT_CALLS', '1')
-    store = exercise(tmp_path, [AIMessage(content='已整理'), finish_message('已补交')])
+    store = exercise(tmp_path, [AIMessage(content='已整理'), structured_reply({'final_text': '已补交', 'step_outcome': 'completed'})])
     assert store.query('SELECT calls FROM execution_runs ORDER BY rowid') == [{'calls': 1}, {'calls': 1}]
 
 
@@ -308,7 +308,7 @@ def test_finish_work_unit_schema_and_handoff(tmp_path):
     class HandoffModel(Model):
         def bind_tools(self, tools, **kwargs):
             for tool in tools:
-                if tool.name == 'finish_work_unit':
+                if getattr(tool, 'name', None) == 'finish_work_unit':
                     schema = tool.args_schema.model_json_schema()
                     assert schema['required'] == ['result']
                     assert schema['properties']['result']['maxLength'] == 16000
@@ -319,10 +319,7 @@ def test_finish_work_unit_schema_and_handoff(tmp_path):
             for message in messages:
                 if message.type != 'tool':
                     continue
-                if message.tool_call_id == 'missing':
-                    assert message.status == 'error'
-                    assert '必填 result' in message.content
-                elif message.tool_call_id == 'handoff':
+                if message.tool_call_id == 'handoff':
                     details = {key: value for key, value in estimate.items() if key != 'result'}
                     assert json.loads(message.content) == {
                         'key': 'estimate', 'text': estimate['result'], 'next_offset': None, **details,
@@ -339,7 +336,7 @@ def test_finish_work_unit_schema_and_handoff(tmp_path):
     store = exercise(tmp_path, [
         call('propose_work_plan', dict(units=units, combine='综合报价和交期'), 'plan'),
         call('finish_work_unit', {}, 'missing'),
-        call('finish_work_unit', estimate, 'estimate'),
+        structured_reply(estimate),
         call('finish_work_unit', blocked, 'review'),
         call('read_work_unit_result', {'key': 'estimate'}, 'handoff'),
         call('read_work_unit_result', {'key': 'review'}, 'blocked-handoff'),
@@ -350,5 +347,58 @@ def test_finish_work_unit_schema_and_handoff(tmp_path):
     last = json.loads(completions[-1]['payload'])
     assert [step['status'] for step in last['steps']] == ['partial', 'blocked', 'completed']
     assert all(unit['status'] == 'done' for unit in store.query('SELECT status FROM execution_units'))
-    errors = store.query("SELECT payload FROM events WHERE kind='tool.result'")
-    assert any(json.loads(event['payload']).get('status') == 'error' for event in errors)
+    repairs = store.query("SELECT payload FROM events WHERE kind='tool.argument_repair'")
+    repair, = [json.loads(row['payload']) for row in repairs]
+    assert (repair['tool'], repair['call_id'], repair['status']) == ('finish_work_unit', 'missing', 'repaired')
+
+
+def test_cyclic_work_plan_is_repaired_before_scheduling(tmp_path):
+    units = [
+        {'key': 'first', 'goal': '检查输入', 'output': '输入清单', 'depends_on': ['second']},
+        {'key': 'second', 'goal': '核对输出', 'output': '核对结果', 'depends_on': ['first']},
+    ]
+    fixed = [dict(units[0], depends_on=[]), units[1]]
+
+    class PlanModel(Model):
+        def _generate(self, messages, *args, **kwargs):
+            if '工作单元依赖有环' in messages[-1].text:
+                assert 'original_arguments' in messages[-1].text
+                assert all(message.type != 'tool' for message in messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    store = exercise(tmp_path, [
+        call('propose_work_plan', {'units': units, 'combine': '综合核对'}, 'cyclic'),
+        structured_reply({'units': fixed, 'combine': '综合核对'}),
+        call('finish_work_unit', {'result': '输入已检查'}, 'first'),
+        call('finish_work_unit', {'result': '输出已核对'}, 'second'),
+        finish_message('完成'),
+    ], model_type=PlanModel)
+    assert len(store.query('SELECT * FROM execution_plans')) == 1
+    repairs = store.query("SELECT payload FROM events WHERE kind='tool.argument_repair'")
+    assert [json.loads(row['payload'])['call_id'] for row in repairs] == ['cyclic']
+
+
+def test_malformed_finish_step_is_repaired_after_attempt_boundary(tmp_path, monkeypatch):
+    monkeypatch.setenv('ARTORIAS_WORK_ATTEMPT_CALLS', '1')
+
+    class RepairModel(Model):
+        def _generate(self, messages, *args, **kwargs):
+            response = super()._generate(messages, *args, **kwargs)
+            if response.generations[0].message.tool_calls:
+                assert '无法解析' in messages[-1].text
+                assert 'original_arguments' in messages[-1].text
+                assert sum(message.type == 'system' for message in messages) == 1
+            return response
+
+    broken = AIMessage(content='', invalid_tool_calls=[{
+        'name': 'finish_step', 'args': '{"step_outcome":', 'id': 'malformed',
+        'type': 'invalid_tool_call', 'error': 'Invalid JSON',
+    }])
+    store = exercise(tmp_path, [
+        broken,
+        structured_reply({'step_outcome': 'partial', 'final_text': '已整理索引，原文仍待核对。'}),
+    ], model_type=RepairModel)
+    assert store.query('SELECT calls FROM execution_runs ORDER BY rowid') == [{'calls': 1}, {'calls': 1}]
+    assert store.query('SELECT result FROM task_steps') == [{'result': '已整理索引，原文仍待核对。'}]
+    repairs = store.query("SELECT payload FROM events WHERE kind='tool.argument_repair'")
+    assert [json.loads(row['payload'])['call_id'] for row in repairs] == ['malformed']

@@ -12,6 +12,8 @@ from .tool_errors import ToolErrorBoundary
 from .step_repair import repair_submission
 from artorias_server.workspace.factory import WorkspaceFactory
 from artorias_server.tools.registry import build_tools
+from artorias_server.tools.argument_repair.middleware import ToolArgumentRepair
+from artorias_server.tools.argument_repair.registry import RepairRegistry
 
 
 class DisabledSubagents(AgentMiddleware):
@@ -66,7 +68,7 @@ class DeepAgentRuntime:
         tools=list(self.tool_factory(ws,emit))
         from artorias_server.tools.policy import step_tools
         tools = step_tools(tools, run.get('allowed_tool_groups'))
-        finished = []
+        repair_registry = RepairRegistry()
         tool_names = {getattr(tool, 'name', None) for tool in tools}
         file_guidance = (
             '已知路径直接读，多个独立范围用一次 project_read_many。'
@@ -86,27 +88,27 @@ class DeepAgentRuntime:
             from artorias_server.tasks.results import result_tool
             tools.append(result_tool(self.store,run['session'],run['task_id'],run['id'],run['task_step_id']))
             from langchain_core.tools import tool
-            from artorias_server.tasks.models import FinishStep
+            from artorias_server.tools.schemas.step import FinishStep
             from artorias_server.tasks.verification import resolve
 
-            def validate_submission(args):
-                submission=FinishStep.model_validate(args)
+            def check_submission(submission):
                 step=self.store.query('SELECT * FROM task_steps WHERE run=? AND key=?',
                                       (run['id'],run['task_step_id']))[0]
                 resolve(self.store,run,step,submission)
-                return submission
 
-            @tool(args_schema=FinishStep, return_direct=True)
+            @tool(args_schema=FinishStep, return_direct=True, response_format="content_and_artifact")
             def finish_step(**kwargs):
                 """Always provide nonblank final_text for completed, partial, blocked and failed. Explain delivered work and outstanding limitations. For applicable criteria give id, claim and a plain-language reason. File deliveries are optional. Milestones and blocker changes may cite response, a declared delivery, or a saved execution ID from this step."""
-                submission = validate_submission(kwargs)
+                submission = FinishStep.model_validate(kwargs, strict=True)
+                check_submission(submission)
                 if run.get('unit_id'):
                     from artorias_server.work.repository import save_submission
-                    save_submission(self.store, run, 'deliver', submission.model_dump())
-                finished.append(submission)
-                return submission.final_text
+                    payload = save_submission(self.store, run, 'deliver', submission.model_dump())
+                    submission = FinishStep.model_validate(payload)
+                return submission.final_text, submission.model_dump()
 
             tools.append(finish_step)
+            repair_registry.register(finish_step, preflight=check_submission)
             messages[0]['content'] += ' 当前任务结束时必须单独调用 finish_step，所有 step_outcome（含 partial、blocked、failed）都必须提交非空 final_text。final_text 写本步实际成果、结论及仍未解决的限制，使用面向用户的自然语言。内部标准编号、约束编号和步骤 key 留在结构化字段中。根据本步目标、相关历史交互和实际工具结果，对 criterion_refs 指定的标准和必选 local_reviews 填写 id、claim 和自然语言 reason。未指定 criterion_refs 时填写快照中全部必选标准。没有足够依据时填 partial 或 unmet。普通文字无需证据编号或 deliveries。milestones 和 blocker_changes 的 evidence_refs 默认使用 response，也可引用本步工具返回的 execution_id。显式要求用户审阅文件时，使用发布工具返回的 artifact_id 并声明 deliveries。'
 
         thread_id = run.get('thread_id', run['id'])
@@ -119,7 +121,11 @@ class DeepAgentRuntime:
             thread_id = 'unit:' + run['unit_id'] + (':combine' if general.results and not child else '')
             if child:
                 tools = [item for item in tools if item.name != 'finish_step']
-            tools.extend(general.control_tools())
+            controls = general.control_tools()
+            for control in controls:
+                if control.name in {'propose_work_plan', 'finish_work_unit'}:
+                    repair_registry.register(control)
+            tools.extend(controls)
             middleware.append(general)
             messages.insert(0, {'role': 'system', 'content': (
                 '以下是当前工作单元及其直接依赖的结果。只执行本单元目标，保留任务约束。'
@@ -133,7 +139,10 @@ class DeepAgentRuntime:
                 messages[1]['content'] = messages[1]['content'].split(' 当前任务结束时必须单独调用 finish_step')[0]
             if not run.get('planned'):
                 emit('work.execution.started', {'step_id': run['step_id']})
-        middleware.append(RequestBudget())
+        middleware.extend([
+            RequestBudget(),
+            ToolArgumentRepair(repair_registry, model, reserve=general.reserve if general else None),
+        ])
         async with self.checkpoint_provider.open() as saver:
             if os.getenv('ARTORIAS_ENABLE_SUBAGENTS', '0') != '1':
                 middleware.append(DisabledSubagents())
@@ -165,14 +174,14 @@ class DeepAgentRuntime:
             config={'configurable':{'thread_id':thread_id},'recursion_limit':200}
             payload=Command(resume=run['decision']) if run.get('decision') else {'messages':messages}
             async def submit_repair(history):
-                problem = next(
-                    (str(msg.content)[:1500] for msg in reversed(history)
-                     if msg.type == 'tool' and msg.name == 'finish_step' and msg.status == 'error'),
-                    '模型未调用 finish_step',
-                )
+                prior = next((msg for msg in reversed(history)
+                              if msg.type == 'tool' and msg.name == 'finish_step'), None)
+                if prior is not None and prior.status == 'error':
+                    raise ValueError(str(prior.content))
+                problem = '模型未调用 finish_step'
                 try:
                     submission = await repair_submission(
-                        model, finish_step, validate_submission, history, emit, problem,
+                        model, repair_registry.get("finish_step"), history, emit, problem,
                         reserve=general.reserve if general else None,
                     )
                 except (SliceEnded, StepBudgetEnded) as boundary:
@@ -220,7 +229,7 @@ class DeepAgentRuntime:
                         if not isinstance(chunk, dict):
                             continue
                         kind = chunk.get('kind')
-                        if kind in ('model.started', 'model.finished'):
+                        if kind in ('model.started', 'model.finished', 'tool.argument_repair'):
                             metrics['model_requests'] += int(kind == 'model.started')
                             yield kind, chunk['payload']
                         elif kind == 'runtime.request_metrics':
@@ -282,11 +291,14 @@ class DeepAgentRuntime:
                     if getattr(m,'type',None)=='ai' and not getattr(m,'tool_calls',[]):
                         text=text_content(m.content);break
             if run.get('task_id'):
-                if not finished:
-                    async for event in submit_repair(state.values.get('messages', [])):
+                history = state.values.get('messages', [])
+                submitted = next((msg for msg in reversed(history) if msg.type == 'tool'
+                                  and msg.name == 'finish_step'), None)
+                if submitted is None or submitted.status != 'success' or not isinstance(submitted.artifact, dict):
+                    async for event in submit_repair(history):
                         yield event
                     return
-                submission = finished[-1]
+                submission = FinishStep.model_validate(submitted.artifact)
                 text = submission.final_text
                 yield 'step.submitted', submission.model_dump()
             yield 'assistant.final', {'text': text}
