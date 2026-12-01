@@ -23,6 +23,8 @@ class WorkspaceJob(BaseModel):
     @model_validator(mode='after')
     def validate_scope(self):
         req = self.request
+        if self.kind != 'device_fs' and (req.read_roots or req.write_roots):
+            raise ValueError('额外绝对目录需要任务绑定的本机设备；云工作空间请使用工作空间路径')
         if isinstance(req, PythonRequest):
             if req.mode in ('workspace_ro','workspace_rw') and (
                     req.inputs or req.code_directory or req.allow_delete or req.output.model_fields_set):

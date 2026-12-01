@@ -35,6 +35,7 @@ class BlobStore(Protocol):
 class DirectoryEntry(TypedDict):
     path: str
     type: Literal['file', 'directory']
+    size_bytes: NotRequired[int]
 
 
 class DirectoryTree(TypedDict):

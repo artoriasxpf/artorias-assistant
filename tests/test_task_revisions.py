@@ -93,7 +93,9 @@ def test_model_plan_binds_revision_from_candidates(tmp_path, monkeypatch, patch)
     candidates = repo.candidates(sid, '报告')
 
     class Model:
-        async def ainvoke(self, messages):
+        structured_output_mode = "json_object"
+
+        async def ainvoke(self, messages, **kwargs):
             return AIMessage(content=json.dumps({'kind': 'tasks', 'items': [{
                 'key': 'next', 'relation': 'refine', 'task_id': first['task'],
                 'task_patch': patch, 'step_spec': {'goal': '更新报告'},

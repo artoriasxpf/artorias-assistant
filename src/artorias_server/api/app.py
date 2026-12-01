@@ -88,21 +88,29 @@ def create_http_app(data,store,scheduler=None, *, workspace_registry=None, web_r
         result=service.submit_message(sid,body.text,body.request_key)
         catalog.snapshot_run(result['id'],sid)
         return result
-    @app.get('/api/sessions/{sid}/work-plans')
-    def waiting_work(sid:str):
+    @app.get('/api/sessions/{sid}/execution-steps/paused')
+    def paused_execution_steps(sid: str):
         store.require(sid)
-        return store.query('''SELECT p.id,p.run,p.step_key,p.task_id,p.reason,p.generation,p.calls,p.call_limit,
-            b.calls AS task_calls,b.call_limit AS task_limit FROM work_plans p
-            JOIN work_task_budgets b ON p.task_id=b.task_id WHERE p.session=? AND p.status='waiting'
-            ORDER BY p.rowid''',(sid,))
+        return store.query("""SELECT s.id,s.origin_run,s.step_key,l.generation,l.call_limit
+            FROM execution_steps s JOIN execution_limits l ON l.step_id=s.id
+            JOIN runs r ON r.id=s.origin_run WHERE r.session=? AND r.status IN ('work_waiting','work_active','waiting')
+            AND l.paused=1""",(sid,))
 
-    @app.post('/api/sessions/{sid}/work-plans/{pid}/resume')
-    def resume_work(sid:str,pid:str,body:WorkResume):
-        from artorias_server.work.repository import resume
-        workspace = catalog.current(sid)
-        text = f'追加 {body.additional_calls} 次模型调用并继续' if body.additional_calls else '继续'
+    @app.post('/api/sessions/{sid}/execution-steps/{step_id}/resume')
+    def resume_execution(sid: str, step_id: str, body: WorkResume):
         with store.tx() as db:
-            return resume(db,sid,text,body.request_key,workspace['id'],pid,body.generation,body.additional_calls)
+            row = db.execute("""SELECT s.origin_run,s.step_key FROM execution_steps s
+                JOIN runs r ON r.id=s.origin_run JOIN execution_limits l ON l.step_id=s.id
+                WHERE s.id=? AND r.session=? AND r.status IN ('work_waiting','work_active','waiting') AND l.paused=1
+                AND l.generation=?""",(step_id,sid,body.generation)).fetchone()
+            if not row or body.additional_calls <= 0:
+                raise ValueError('需要当前暂停版本与正数追加额度')
+            db.execute('UPDATE execution_limits SET paused=0,call_limit=call_limit+? WHERE step_id=?',(body.additional_calls,step_id))
+            from artorias_server.work import repository as work
+            run = {'id': row['origin_run'], 'session': sid, 'step_id': step_id, 'step_key': row['step_key']}
+            work.refresh(db, run)
+            work.event(db, run, 'execution.resumed', {'step_id': step_id, 'generation': body.generation})
+            return {'id':row['origin_run'],'step_id':step_id}
 
     @app.get('/api/sessions/{sid}/timeline')
     def timeline(sid: str, before: int | None = Query(default=None, ge=1),

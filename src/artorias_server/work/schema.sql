@@ -1,24 +1,54 @@
-CREATE TABLE IF NOT EXISTS work_plans (
- id TEXT PRIMARY KEY, run TEXT NOT NULL, step_key TEXT NOT NULL, task_id TEXT NOT NULL,
- session TEXT NOT NULL, workspace_id TEXT NOT NULL, revision INTEGER NOT NULL,
- status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', calls INTEGER NOT NULL DEFAULT 0,
- call_limit INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, UNIQUE(run,step_key)
+CREATE TABLE IF NOT EXISTS execution_steps (
+ id TEXT PRIMARY KEY, origin_run TEXT NOT NULL, step_key TEXT NOT NULL,
+ UNIQUE(origin_run,step_key)
 );
-CREATE INDEX IF NOT EXISTS work_session ON work_plans(session,status);
-CREATE TABLE IF NOT EXISTS work_units (
- id TEXT PRIMARY KEY, plan TEXT NOT NULL, ordinal INTEGER NOT NULL, kind TEXT NOT NULL,
- inputs TEXT NOT NULL, dependencies TEXT NOT NULL, status TEXT NOT NULL,
- summary TEXT NOT NULL DEFAULT '', evidence TEXT, UNIQUE(plan,ordinal)
+CREATE TABLE IF NOT EXISTS execution_units (
+ id TEXT PRIMARY KEY, step_id TEXT NOT NULL REFERENCES execution_steps(id),
+ name TEXT NOT NULL, goal TEXT NOT NULL, dependencies TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'ready', result TEXT NOT NULL DEFAULT '',
+ resume_graph INTEGER NOT NULL DEFAULT 0, UNIQUE(step_id,name)
 );
-CREATE TABLE IF NOT EXISTS work_attempts (
- id TEXT PRIMARY KEY, unit TEXT NOT NULL, status TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0,
- started_at INTEGER NOT NULL DEFAULT (unixepoch())
+CREATE TABLE IF NOT EXISTS execution_runs (
+ id TEXT PRIMARY KEY, unit_id TEXT NOT NULL REFERENCES execution_units(id),
+ status TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0
 );
-CREATE UNIQUE INDEX IF NOT EXISTS work_active_attempt ON work_attempts(unit) WHERE status='running';
-CREATE TABLE IF NOT EXISTS work_commands (
- session TEXT NOT NULL, request_key TEXT NOT NULL, plan TEXT NOT NULL, input TEXT NOT NULL,
- PRIMARY KEY(session,request_key)
+CREATE INDEX IF NOT EXISTS execution_runs_unit ON execution_runs(unit_id);
+
+CREATE TABLE IF NOT EXISTS execution_plans(step_id TEXT PRIMARY KEY REFERENCES execution_steps(id), proposal TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS execution_limits (
+ step_id TEXT PRIMARY KEY, call_limit INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
+ generation INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS work_task_budgets (
- task_id TEXT PRIMARY KEY, calls INTEGER NOT NULL DEFAULT 0, call_limit INTEGER NOT NULL
+
+CREATE TABLE IF NOT EXISTS unit_dependencies (
+ unit_id TEXT NOT NULL REFERENCES execution_units(id),
+ prerequisite_id TEXT NOT NULL REFERENCES execution_units(id),
+ PRIMARY KEY(unit_id, prerequisite_id)
+);
+CREATE TABLE IF NOT EXISTS unit_jobs (
+ unit_id TEXT PRIMARY KEY REFERENCES execution_units(id),
+ attempt_id TEXT REFERENCES execution_runs(id),
+ decision TEXT,
+ approval_seq INTEGER UNIQUE,
+ submission TEXT,
+ tool_groups TEXT,
+ exclusive INTEGER NOT NULL DEFAULT 0,
+ side_effect_started INTEGER NOT NULL DEFAULT 0,
+ repair_pending INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS unit_plan_review_state (
+ unit_id TEXT PRIMARY KEY REFERENCES execution_units(id),
+ last_round_id TEXT NOT NULL,
+ facts TEXT NOT NULL,
+ hint_reserved_at TEXT,
+ trigger_reason TEXT,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS unit_result_details (
+ unit_id TEXT PRIMARY KEY REFERENCES execution_units(id),
+ details TEXT NOT NULL
 );

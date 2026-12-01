@@ -3,7 +3,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from threading import Lock
@@ -149,11 +149,20 @@ def resource_path(root, child):
     return str(PurePosixPath(root) / child)
 
 
+TEXT_SUFFIXES = frozenset(
+    '.txt .md .rst .log .csv .tsv .json .jsonl .xml .yaml .yml .toml .ini '
+    '.py .js .ts .jsx .tsx .java .go .rs .sql .html .css .sh .c .cpp .h .rb .php'.split()
+)
+TEXT_FILENAMES = frozenset({'readme', 'license', 'makefile', 'dockerfile'})
+
+
 @dataclass
 class Scan:
     key: tuple
     entries: Iterator[dict]
     pending: tuple | None = None
+    inventory_scan_id: str = field(default_factory=uid)
+    inventory_page: int = 0
 
 
 class ProjectAnalysis:
@@ -243,6 +252,7 @@ class ProjectAnalysis:
         inventory_id = CACHED_SCANS.put(self.scope, 'inventory_id', opts)
         extensions, directories, sizes, types = Counter(), Counter(), Counter(), Counter()
         samples, largest = [], []
+        file_bytes = text_bytes = unknown_types = 0
         page = self._page(scan, stats, args.max_entries, monotonic() + 2)
         while True:
             try:
@@ -263,9 +273,15 @@ class ProjectAnalysis:
                 extension = PurePosixPath(path).suffix.lower() or '(none)'
                 extensions[extension[:100]] += 1
                 size = item['size_bytes']
+                file_bytes += size
+                if extension in TEXT_SUFFIXES or PurePosixPath(path).name.lower() in TEXT_FILENAMES:
+                    text_bytes += size
+                else:
+                    unknown_types += 1
                 sizes['under_1MiB' if size < 2**20 else '1_to_100MiB' if size < 100 * 2**20 else '100MiB_plus'] += 1
                 if len(path.encode()) <= 512:
                     largest = sorted([*largest, item], key=lambda row: (-row['size_bytes'], row['path']))[:8]
+        scan.inventory_page += 1
         result = self._result(
             'inventory', scan, stats, reason, inventory_id=inventory_id, root=args.root,
             filters={'include_hidden': args.include_hidden, 'include': args.include,
@@ -273,6 +289,8 @@ class ProjectAnalysis:
             counts=dict(types), extensions=dict(extensions.most_common(20)),
             top_directories=dict((key[:100], count) for key, count in directories.most_common(12)),
             size_buckets=dict(sizes), samples=samples, largest=largest, counts_scope='page',
+            file_bytes=file_bytes, text_candidate_bytes=text_bytes, unknown_text_type_files=unknown_types,
+            scan_id=scan.inventory_scan_id, page_number=scan.inventory_page,
         )
         while len(json_bytes(result)) > OUTPUT_BYTES and (samples or largest):
             (samples if samples else largest).pop()

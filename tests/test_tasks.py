@@ -15,6 +15,39 @@ def test_validation_atomic(tmp_path):
         with pytest.raises(ValueError):repo.install(r,Plan(kind='tasks',items=items),[])
     assert not db.query('SELECT * FROM task_plans')
 
+def test_invalid_criterion_references_are_logged_after_rollback(tmp_path, caplog):
+    from artorias_server.scheduler.service import Scheduler
+    from artorias_server.tasks.models import Criterion
+
+    db, run = setup(tmp_path)
+    item = plan_item(key='read-docs', goal='读取文档', criteria=['完成目录摘要'])
+    item.step_spec.criterion_refs = ['C1', 'C99']
+    item.step_spec.local_reviews = {'C1': Criterion(text='另一个标准')}
+
+    async def planner(_):
+        return Plan(kind='tasks', items=[item])
+
+    runtime = TaskRuntime(tmp_path, db, engine=object(), planner=planner)
+    asyncio.run(Scheduler(db, runtime).execute(run))
+    assert not db.query('SELECT * FROM task_plans')
+    assert not db.query('SELECT * FROM task_steps')
+    assert not db.query('SELECT * FROM tasks')
+    event = db.events(run['session'], 0)[-1]
+    assert event['kind'] == 'run.failed'
+    payload = json.loads(event['payload'])
+    assert payload['details'] == {
+        'stage': 'plan_install',
+        'code': 'invalid_criterion_reference',
+        'step_key': 'read-docs',
+        'effective_criterion_ids': ['C1'],
+        'issues': [
+            {'field': 'step_spec.criterion_refs', 'reason': 'unknown_id', 'ids': ['C99']},
+            {'field': 'step_spec.local_reviews', 'reason': 'conflicting_criterion_id', 'ids': ['C1']},
+        ],
+    }
+    assert 'read-docs' in payload['error'] and 'C99' in payload['error']
+    assert 'task.plan.install_failed' in caplog.text and run['id'] in caplog.text
+
 def test_resume_dependencies_and_original_input(tmp_path):
     db,r=setup(tmp_path);calls=[]
     async def planner(payload):return Plan(kind='tasks',items=[plan_item(key='b',goal='说明',depends_on=['a']),plan_item(key='a',goal='框架')])
@@ -102,7 +135,9 @@ def test_planner_retries_null_patch_with_field_feedback(tmp_path, monkeypatch):
     ])
 
     class Model:
-        async def ainvoke(self, messages):
+        structured_output_mode = "json_object"
+
+        async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return AIMessage(content=next(replies))
 
@@ -131,7 +166,9 @@ def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
     ])
 
     class Model:
-        async def ainvoke(self,messages):
+        structured_output_mode = "json_object"
+
+        async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return AIMessage(content=next(replies))
 
@@ -185,7 +222,9 @@ def test_planner_accepts_single_fenced_json_and_reports_truncation(tmp_path, mon
     ])
 
     class Model:
-        async def ainvoke(self, messages):
+        structured_output_mode = "json_object"
+
+        async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return next(replies)
 

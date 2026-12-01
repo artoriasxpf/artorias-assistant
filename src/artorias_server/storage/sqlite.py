@@ -1,5 +1,5 @@
 import json, sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from artorias_shared.ids import uid
@@ -42,8 +42,11 @@ class Store:
         except BaseException:
             c.rollback();raise
         finally:c.close()
-    def query(self,sql,args=()):
-        with self.tx() as c:return [dict(x) for x in c.execute(sql,args)]
+    def query(self, sql, args=()):
+        uri = Path(self.path).absolute().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as c:
+            c.row_factory = sqlite3.Row
+            return [dict(row) for row in c.execute(sql, args)]
     def session(self):
         s=uid()
         with self.tx() as c:c.execute('INSERT INTO sessions(id) VALUES(?)',(s,))
@@ -59,10 +62,6 @@ class Store:
             if old:
                 if old['input']!=text:raise ValueError('幂等键对应不同输入')
                 return dict(old)
-            from artorias_server.work.repository import resume
-            resumed = resume(c,s,text,key,workspace['id'])
-            if resumed:
-                return resumed
             run,turn=uid(),uid()
             c.execute('INSERT INTO runs(id,session,turn,status,input,request_key) VALUES(?,?,?,?,?,?)',(run,s,turn,'queued',text,key))
             c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',(uid(),s,run,'user',text))
@@ -73,63 +72,20 @@ class Store:
     def emit(self,s,run,kind,payload):
         with self.tx() as c:c.execute('INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',(s,run,kind,json.dumps(payload,ensure_ascii=False)))
     def events(self,s,after):return self.query('SELECT * FROM events WHERE session=? AND seq>? ORDER BY seq LIMIT 100',(s,after))
-    def begin_analysis(self, run_id, step_key):
-        with self.tx() as c:
-            c.execute("""INSERT INTO analysis_executions(run_id,step_key,segment,state)
-                VALUES(?,?,0,'active') ON CONFLICT(run_id) DO NOTHING""", (run_id, step_key))
-            row = c.execute('SELECT step_key,segment FROM analysis_executions WHERE run_id=?',
-                            (run_id,)).fetchone()
-            if row['step_key'] != step_key:
-                raise ValueError('Analysis execution belongs to a different step')
-            c.execute("UPDATE analysis_executions SET state='active' WHERE run_id=? AND state!='side_effect'", (run_id,))
-            return row['segment']
-
-    def _suspend_analysis(self, c, run_id, dependency_id):
-        changed = c.execute("""UPDATE analysis_executions
-            SET state='waiting',segment=segment+1,dependency_id=?,ready_at=unixepoch()+CASE WHEN ? IS NULL THEN 0 ELSE min(60, 2 << min(segment,5)) END
-            WHERE run_id=? AND state='active' AND segment<32
-                AND started_at>=unixepoch()-3600""",
-            (dependency_id, dependency_id, run_id))
-        if not changed.rowcount:
-            return False
-        c.execute("UPDATE runs SET status='analysis_waiting' WHERE id=? AND status='running'", (run_id,))
-        c.execute("UPDATE jobs SET status='done' WHERE run=?", (run_id,))
-        c.execute('DELETE FROM decisions WHERE run=?', (run_id,))
-        c.execute("""UPDATE task_steps SET status='interrupted' WHERE run=? AND key=(
-            SELECT step_key FROM analysis_executions WHERE run_id=?) AND status!='delivered'""",
-            (run_id, run_id))
-        return True
-
-    @staticmethod
-    def requeue_step(db, run_id, step_key):
-        # Release the transient graph segment. Durable unit attempts and receipts
-        # remain available for recovery; a new queue position allows other runs in.
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='analysis_executions'").fetchone():
-            db.execute('DELETE FROM analysis_executions WHERE run_id=? AND step_key=?',(run_id,step_key))
-        db.execute('DELETE FROM decisions WHERE run=?',(run_id,))
-        db.execute("UPDATE runs SET status='queued' WHERE id=?",(run_id,))
-        db.execute('DELETE FROM jobs WHERE run=?',(run_id,))
-        db.execute("INSERT INTO jobs(id,run,status) VALUES(?,?,'queued')",(uid(),run_id))
-        db.execute("UPDATE task_steps SET status='interrupted' WHERE run=? AND key=?",(run_id,step_key))
-
-    def suspend_analysis(self, run, dependency_id):
-        with self.tx() as c:
-            return self._suspend_analysis(c, run['id'], dependency_id)
-
-    def _queue_due_analysis(self, c):
-        if not c.execute("SELECT 1 FROM sqlite_master WHERE name='analysis_executions'").fetchone():
-            return
-        ready = c.execute("""UPDATE analysis_executions SET state='queued' WHERE state='waiting'
-            AND ready_at<=unixepoch() AND run_id IN (
-                SELECT id FROM runs WHERE status='analysis_waiting') RETURNING run_id""").fetchall()
-        for row in ready:
-            c.execute("UPDATE runs SET status='queued' WHERE id=?", (row[0],))
-            c.execute("UPDATE jobs SET status='queued' WHERE run=?", (row[0],))
-
     def claim(self):
         with self.tx() as c:
-            self._queue_due_analysis(c)
-            row=c.execute("SELECT r.* FROM runs r JOIN jobs j ON j.run=r.id WHERE j.status='queued' AND r.status='queued' AND NOT EXISTS (SELECT 1 FROM runs blocked WHERE blocked.session=r.session AND blocked.id!=r.id AND blocked.status='waiting') ORDER BY j.rowid LIMIT 1").fetchone()
+            from artorias_server.work.repository import claim
+            unit = claim(c)
+            if unit:
+                return unit
+            row = c.execute("""
+                SELECT r.* FROM runs r JOIN jobs j ON j.run=r.id
+                WHERE j.status='queued' AND r.status='queued' AND NOT EXISTS (
+                    SELECT 1 FROM runs active WHERE active.session=r.session AND active.id!=r.id
+                    AND active.status='waiting')
+                ORDER BY CASE WHEN EXISTS (SELECT 1 FROM execution_steps s WHERE s.origin_run=r.id)
+                              THEN 0 ELSE 1 END, j.rowid LIMIT 1
+            """).fetchone()
             if row:
                 c.execute("UPDATE jobs SET status='running' WHERE run=?",(row['id'],));c.execute("UPDATE runs SET status='running' WHERE id=?",(row['id'],))
                 result=dict(row)
@@ -143,22 +99,20 @@ class Store:
             c.execute('UPDATE runs SET status=? WHERE id=?',(status,run['id']))
             c.execute("UPDATE jobs SET status='done' WHERE run=?",(run['id'],))
             if status in ('cancelled','failed','interrupted'):
-                c.execute("""UPDATE work_attempts SET status=? WHERE status='running' AND unit IN
-                    (SELECT u.id FROM work_units u JOIN work_plans p ON u.plan=p.id WHERE p.run=?)""",(status,run['id']))
-                c.execute("""UPDATE work_units SET status=? WHERE status!='completed' AND plan IN
-                    (SELECT id FROM work_plans WHERE run=?)""",(status,run['id']))
-                c.execute("UPDATE work_plans SET status=? WHERE run=? AND status!='completed'",(status,run['id']))
+                from artorias_server.work.repository import cancel
+                cancel(c, run, status=status)
             if status=='cancelled' and c.execute("SELECT 1 FROM sqlite_master WHERE name='task_review_requests'").fetchone():
                 for row in c.execute("SELECT id FROM task_review_requests WHERE run=? AND state='pending'",(run['id'],)).fetchall():
                     c.execute("UPDATE task_review_requests SET state='cancelled' WHERE id=?",(row[0],))
                     c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'review.closed',?)",
                               (run['session'],run['id'],json.dumps({'id':row[0],'state':'cancelled'})))
                 c.execute("UPDATE task_step_waits SET state='cancelled' WHERE run=? AND state='pending'",(run['id'],))
-            if status != 'waiting' and c.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='analysis_executions'"
-            ).fetchone():
-                c.execute('DELETE FROM analysis_executions WHERE run_id=?', (run['id'],))
-            if text is not None:c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',(uid(),run['session'],run['id'],'assistant',text))
+            if text is not None:
+                from artorias_server.work.repository import event
+                c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',
+                          (uid(), run['session'], run['id'], 'assistant', text))
+                event(c, run, 'assistant.final', {'text': text})
+                event(c, run, 'run.completed', {})
             if status in ('failed', 'cancelled', 'completed', 'interrupted') and c.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_requests'"
             ).fetchone():
@@ -171,27 +125,32 @@ class Store:
                 c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'approval.requested',?)",
                           (run['session'],run['id'],json.dumps(approval,ensure_ascii=False)))
     def recover(self):
-        for run in self.query("SELECT * FROM runs WHERE status='running'"):
-            with self.tx() as c:
-                analysis_exists = c.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='analysis_executions'"
-                ).fetchone()
-                if analysis_exists and self._suspend_analysis(c, run['id'], None):
-                    # The fresh read-only segment can ask again for interrupted approvals.
-                    if c.execute("SELECT 1 FROM sqlite_master WHERE name='permission_requests'").fetchone():
-                        c.execute("DELETE FROM permission_requests WHERE run_id=? AND state='pending'", (run['id'],))
-                    continue
-                has_work = c.execute("SELECT 1 FROM work_plans WHERE run=?", (run['id'],)).fetchone()
-                owned = has_work and c.execute("""SELECT 1 FROM work_plans p WHERE p.run=? AND (
-                    (p.status='running' AND EXISTS (SELECT 1 FROM work_units u WHERE u.plan=p.id AND u.status='running')) OR NOT EXISTS (
-                      SELECT 1 FROM task_steps s WHERE s.run=p.run AND s.status NOT IN ('delivered','needs_replan')))""",
-                                  (run['id'],)).fetchone()
-                if owned and not c.execute("""SELECT 1 FROM task_steps WHERE run=? AND status='failed'""",(run['id'],)).fetchone():
-                    c.execute("UPDATE runs SET status='queued' WHERE id=?", (run['id'],))
-                    c.execute("UPDATE jobs SET status='queued' WHERE run=?", (run['id'],))
-                    continue
-            self.finish(run,'interrupted')
-            self.emit(run['session'],run['id'],'run.interrupted',{'reason':'进程中断；请核对已产生的文件，再发送新消息继续。'})
+        from artorias_server.work.repository import event, recover
+        with self.tx() as c:
+            recover(c)
+            has_plans = c.execute("SELECT 1 FROM sqlite_master WHERE name='task_plans'").fetchone()
+            if c.execute("SELECT 1 FROM sqlite_master WHERE name='work_plans'").fetchone():
+                for run in c.execute("""
+                    SELECT r.* FROM runs r WHERE r.status IN ('queued','running','waiting','analysis_waiting','work_waiting')
+                      AND EXISTS (SELECT 1 FROM work_plans p WHERE p.run=r.id AND p.status IN ('running','waiting'))
+                """).fetchall():
+                    c.execute("UPDATE runs SET status='interrupted' WHERE id=?", (run['id'],))
+                    c.execute("UPDATE jobs SET status='done' WHERE run=?", (run['id'],))
+                    event(c, run, 'run.interrupted', {'reason': '旧分析计划已停止，已提交的笔记可以在后续任务中查询。'})
+            for run in c.execute("SELECT * FROM runs WHERE status IN ('running','analysis_waiting','work_waiting','waiting')").fetchall():
+                rid, status = run['id'], run['status']
+                has_units = c.execute("""SELECT 1 FROM execution_steps s JOIN execution_units u ON u.step_id=s.id
+                    JOIN unit_jobs j ON j.unit_id=u.id WHERE s.origin_run=?""", (rid,)).fetchone()
+                if has_units or status == 'waiting':
+                    if status != 'running':
+                        continue
+                plan = has_plans and c.execute("""SELECT 1 FROM task_plans WHERE run=?
+                    AND json_extract(plan,'$.kind') IN ('tasks','clarify')""", (rid,)).fetchone()
+                resume = status == 'running' and plan
+                c.execute('UPDATE runs SET status=? WHERE id=?', ('queued' if resume else 'interrupted', rid))
+                c.execute('UPDATE jobs SET status=? WHERE run=?', ('queued' if resume else 'done', rid))
+                if not resume:
+                    event(c, run, 'run.interrupted', {'reason': '执行中断，请核对已有产物后继续。'})
 
     def decide(self,rid,value,request_seq=None):
         allowed = ('approve', 'remember', 'reject')
@@ -213,13 +172,25 @@ class Store:
                     if payload.get('decisions' if individual else 'decision') == value:
                         return
                     raise ValueError('此审批已提交不同决定')
-            if row['status'] != 'waiting':
+            unit_requests = c.execute("""
+                SELECT j.unit_id,j.approval_seq,s.id AS step_id,s.step_key
+                FROM unit_jobs j JOIN execution_units u ON u.id=j.unit_id
+                JOIN execution_steps s ON s.id=u.step_id
+                WHERE s.origin_run=? AND u.status='waiting' AND (? IS NULL OR j.approval_seq=?)
+            """, (rid, request_seq, request_seq)).fetchall()
+            if len(unit_requests) > 1:
+                raise ValueError('请选择具体的审批批次')
+            unit = unit_requests[0] if unit_requests else None
+            if unit is None and (row['status'] != 'waiting' or c.execute(
+                'SELECT 1 FROM execution_steps WHERE origin_run=?', (rid,)
+            ).fetchone()):
                 raise ValueError('审批已处理或不存在')
-            request=c.execute(
-                "SELECT seq,payload FROM events WHERE session=? AND run=? AND kind='approval.requested' ORDER BY seq DESC LIMIT 1",
-                (row['session'],rid),
+            request = c.execute(
+                """SELECT seq,payload FROM events WHERE session=? AND run=? AND kind='approval.requested'
+                   AND (? IS NULL OR seq=?) ORDER BY seq DESC LIMIT 1""",
+                (row['session'], rid, unit['approval_seq'] if unit else None, unit['approval_seq'] if unit else None),
             ).fetchone()
-            if request_seq is not None and (not request or request['seq']!=request_seq):
+            if request_seq is not None and (not request or request['seq'] != request_seq):
                 raise ValueError('审批请求已更新，请处理最新请求')
             pending=json.loads(request['payload']) if request else {}
             items = pending.get('requests', [])
@@ -251,8 +222,19 @@ class Store:
                     for item in pending.get('requests',[]) if isinstance(item,dict)
                 ],
             }
-            c.execute('INSERT INTO decisions(run,value) VALUES(?,?) ON CONFLICT(run) DO UPDATE SET value=excluded.value',(rid,resume_value))
-            c.execute("UPDATE runs SET status='queued' WHERE id=?",(rid,))
-            c.execute("UPDATE jobs SET status='queued' WHERE run=?",(rid,))
+            if unit:
+                if not individual:
+                    resume_value = json.dumps(resume_value)
+                c.execute('UPDATE unit_jobs SET decision=?,approval_seq=NULL WHERE unit_id=?',
+                          (resume_value, unit['unit_id']))
+                c.execute("UPDATE execution_units SET status='ready' WHERE id=?", (unit['unit_id'],))
+                from artorias_server.work.repository import refresh
+                refresh(c, {'id': rid, 'step_id': unit['step_id'], 'step_key': unit['step_key']})
+                decision['unit_id'] = unit['unit_id']
+            else:
+                c.execute('INSERT INTO decisions(run,value) VALUES(?,?) ON CONFLICT(run) DO UPDATE SET value=excluded.value',
+                          (rid, resume_value))
+                c.execute("UPDATE runs SET status='queued' WHERE id=?", (rid,))
+                c.execute("UPDATE jobs SET status='queued' WHERE run=?", (rid,))
             c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'approval.decided',?)",
                       (row['session'],rid,json.dumps(decision,ensure_ascii=False)))

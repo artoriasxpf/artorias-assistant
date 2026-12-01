@@ -1,13 +1,15 @@
-from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing import Literal
+from pydantic import Field, model_validator
 
-Text = Annotated[str, Field(min_length=1, max_length=2000)]
-
-from artorias_server.tools.analysis.models import AnalysisPlan
-
-
-class PlanObject(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+from artorias_server.tools.schemas.common import SchemaObject as PlanObject, Text
+from artorias_server.tools.schemas.step import (
+    Blocker as Blocker,
+    Claim as Claim,
+    Delivery as Delivery,
+    FinishStep as FinishStep,
+    Milestone as Milestone,
+)
+from artorias_server.tools.schemas.work import WorkProposal
 
 
 class SelfAssessment(PlanObject):
@@ -62,23 +64,32 @@ class StepSpec(PlanObject):
     goal: Text
     constraints: list[Text] = Field(default_factory=list)
     criteria: list[Text] = Field(default_factory=list)
-    local_reviews: dict[str, Criterion] = Field(default_factory=dict, max_length=30)
-    criterion_refs: list[str] = Field(default_factory=list)
+    local_reviews: dict[str, Criterion] = Field(
+        default_factory=dict, max_length=30,
+        description="本次 step 独有的验收规则，键为本步内稳定标识。",
+    )
+    criterion_refs: list[str] = Field(
+        default_factory=list, description="适用于本步的已有标准 ID。空列表使用任务的必选标准。",
+    )
     wait_for: list[Wait] = Field(default_factory=list)
 
 
 class Item(PlanObject):
+    work_proposal: WorkProposal | None = None
     key: Text
     relation: Literal["new", "continue", "refine", "followup"] = "new"
-    task_id: str | None = None
+    task_id: str | None = Field(
+        default=None, description="关联或衍生已有任务时，从本轮候选中选取 ID。",
+    )
     initial_requirements: Initial | None = None
     step_spec: StepSpec
-    depends_on: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(
+        default_factory=list, description="仅引用本计划内必须先交付的其他 item key。",
+    )
     task_patch: RequirementPatch = Field(default_factory=RequirementPatch)
     input_locations: list[LocationIntent] = Field(default_factory=list)
     output_target: LocationIntent | None = None
     allowed_tool_groups: list[Literal["project_read", "project_write", "execution"]] | None = None
-    analysis: AnalysisPlan | None = None
 
     @model_validator(mode="after")
     def check_initial(self):
@@ -96,48 +107,8 @@ class Item(PlanObject):
 
 class Plan(PlanObject):
     schema_version: Literal[2] = 2
-    kind: Literal["chat", "tasks", "clarify"]
+    kind: Literal["chat", "tasks", "clarify"] = Field(
+        description="chat 直接回答，tasks 按 items 调度，clarify 先向用户澄清。",
+    )
     question: str = ""
     items: list[Item] = Field(default_factory=list, max_length=6)
-
-
-class Delivery(PlanObject):
-    artifact_id: Text
-    role: Text
-
-
-class Milestone(PlanObject):
-    key: Text
-    text: Text
-    evidence_refs: list[Text] = Field(default_factory=lambda: ["response"], min_length=1)
-
-
-class Blocker(PlanObject):
-    op: Literal["open", "resolve"]
-    id: Text
-    text: Text
-    evidence_refs: list[Text] = Field(default_factory=lambda: ["response"], min_length=1)
-
-
-class Claim(PlanObject):
-    id: Text
-    claim: Literal["met", "partial", "unmet"]
-    reason: Text
-    artifact_id: Text | None = Field(default=None, description="Published delivery for an explicit file review only")
-
-
-class FinishStep(PlanObject):
-    schema_version: Literal[2] = 2
-    step_outcome: Literal["completed", "partial", "blocked", "failed"]
-    final_text: str = Field(min_length=1, max_length=100000)
-    delivery_summary: Text | None = None
-    deliveries: list[Delivery] = Field(default_factory=list, max_length=30)
-    milestones: list[Milestone] = Field(default_factory=list, max_length=30)
-    blocker_changes: list[Blocker] = Field(default_factory=list, max_length=30)
-    criterion_claims: list[Claim] = Field(default_factory=list, max_length=60)
-
-    @model_validator(mode="after")
-    def check_text(self):
-        if not self.final_text.strip():
-            raise ValueError("final_text 不能为空白")
-        return self

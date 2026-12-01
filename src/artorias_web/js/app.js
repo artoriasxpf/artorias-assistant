@@ -33,7 +33,7 @@ const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|worksp
 const EVENT_CARD_TERMINAL = new Set(['run.failed', 'run.cancelled', 'run.interrupted']);
 const TURN_STATES = {
   'message.accepted': '已排队',
-  'work.idle': '等待继续', 'work.plan.waiting': '等待继续', 'work.plan.resumed': '已排队',
+  'execution.pause': '等待继续', 'execution.resumed': '已排队',
   'run.started': '处理中',
   'tool.call': '执行工具',
   'execution.started': '执行工具',
@@ -52,9 +52,12 @@ const EVENT_LABELS = {
   'run.cancelled': '运行取消', 'run.interrupted': '运行中断',
   'task.plan': '任务计划', 'task.started': '任务开始', 'task.resumed': '任务恢复',
   'task.delivered': '任务交付', 'task.failed': '任务失败', 'task.interrupted': '任务中断',
-  'work.plan.created': '工作计划已创建', 'work.unit.started': '分组开始',
-  'work.unit.completed': '分组完成', 'work.unit.suspended': '分组暂停', 'work.source.changed': '来源已变更', 'work.plan.waiting': '工作计划已暂停',
+  'work.plan.created': '工作计划', 'work.plan.updated': '工作计划已更新', 'work.unit.started': '步骤开始',
+  'work.unit.completed': '步骤完成', 'work.unit.suspended': '步骤暂停', 'work.source.changed': '来源已变更', 'work.plan.waiting': '工作计划已暂停',
   'work.plan.resumed': '继续工作计划', 'work.idle': '等待继续',
+  'work.execution.started': '工作单元开始', 'work.unit.failed': '工作单元失败',
+  'execution.pause': '执行预算已耗尽', 'execution.resumed': '继续执行',
+  'work.plan.snapshot': '工作计划进度', 'work.plan.stopped': '工作计划已停止',
   'task.revised': '任务修订',
   'workspace.selected': '切换工作空间',
   'execution.started': '执行开始', 'execution.finished': '执行完成',
@@ -152,7 +155,6 @@ function appendEntry(article, run, stage) {
       }
       segment.append(article);
     } else {
-      workProgress.delete(run);
       turn.steps.append(article);
     }
   }
@@ -288,12 +290,12 @@ const STEP_STATUSES = {
   failed: '失败', error: '失败', timed_out: '超时', cancelled: '已取消',
   interrupted: '已中断', rejected: '已拒绝', partial: '部分完成',
   waiting: '等待继续', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
-  blocked: '受阻', running: '进行中', unknown: '结果未知',
+  blocked: '受阻', running: '进行中', pending: '待执行', suspended: '已暂停', unknown: '结果未知',
 };
 const EVENT_STATUSES = {
   'task.started': '进行中', 'task.resumed': '已恢复', 'task.delivered': '已交付',
   'task.failed': '失败', 'task.interrupted': '已中断', 'task.needs_replan': '待重规划',
-  'task.awaiting_review': '等待验收', 'work.plan.waiting': '等待继续',
+  'task.awaiting_review': '等待验收', 'execution.pause': '等待继续',
   'work.unit.started': '进行中', 'work.unit.completed': '已完成', 'work.unit.suspended': '已暂停',
   'run.failed': '失败', 'run.cancelled': '已取消', 'run.interrupted': '已中断',
 };
@@ -303,7 +305,7 @@ function setStepStatus(node, status, tone = '') {
   node.dataset.tone = tone || (
     ['failed', 'error', 'timed_out', '失败', '超时'].includes(status) ? 'error' :
     ['succeeded', 'success', 'completed', 'delivered', '已完成', '已交付'].includes(status) ? 'success' :
-    ['partial', 'blocked', 'waiting', 'awaiting_review', 'unknown'].includes(status) ? 'warning' : ''
+    ['partial', 'blocked', 'waiting', 'suspended', 'awaiting_review', 'unknown'].includes(status) ? 'warning' : ''
   );
 }
 
@@ -378,8 +380,11 @@ function addArtifactActions(container, event) {
 }
 
 function closeApproval(run) {
-  for (const control of approvals.get(run) || []) control.remove();
-  approvals.delete(run);
+  for (const [key, controls] of approvals) {
+    if (JSON.parse(key)[0] !== run) continue;
+    for (const control of controls) control.remove();
+    approvals.delete(key);
+  }
 }
 
 function approvalEvent(event) {
@@ -395,7 +400,8 @@ function approvalEvent(event) {
   const batchKey = JSON.stringify([run, batchSeq]);
   if (!ids.size) for (const id of approvalBatches.get(batchKey) || [null]) ids.add(id);
   if (requested) approvalBatches.set(batchKey, ids);
-  closeApproval(run);
+  for (const control of approvals.get(batchKey) || []) control.remove();
+  approvals.delete(batchKey);
   const actions = [];
   const buttons = [];
   const choices = new Map();
@@ -424,7 +430,7 @@ function approvalEvent(event) {
   }
 
   for (const id of ids) {
-    const key = JSON.stringify([run, id ?? batchSeq]);
+    const key = JSON.stringify([run, batchSeq, id]);
     const request = (payload.requests || []).find(item => item.request_id === id);
     let row = approvalRows.get(key);
     if (!row) {
@@ -453,7 +459,17 @@ function approvalEvent(event) {
     if (request.tool && request.kind === 'code_execution') {
       action.append(element('p', [request.execution_location, request.working_directory,
         request.mode, request.notice].filter(Boolean).join(' · ')));
+      if (request.read_roots?.length || request.write_roots?.length) {
+        const scopes = [
+          ...(request.read_roots || []).map(path => '只读 · ' + path),
+          ...(request.write_roots || []).map(path => '读写 · ' + path),
+        ];
+        action.append(element('pre', scopes.join('\n')));
+      }
       action.append(element('pre', request.argv ? JSON.stringify(request.argv) : request.code || request.path));
+    }
+    if (request.kind === 'file_access' && request.directory_access?.length) {
+      action.append(element('pre', request.path));
     }
     if (ids.size > 1 && !actions.length) {
       action.append(element('p', '逐项选择，选完自动提交', 'approval-batch-hint'));
@@ -478,12 +494,12 @@ function approvalEvent(event) {
     actions.push(action);
     row.article.append(action);
   }
-  if (actions.length) approvals.set(run, actions);
+  if (actions.length) approvals.set(batchKey, actions);
 }
 
 function toolEventCard(event) {
   const { kind, run, payload, seq } = event;
-  const key = payload.call_id ? JSON.stringify([run, payload.call_id]) : null;
+  const key = payload.call_id ? JSON.stringify([run, payload.unit_id ?? null, payload.call_id]) : null;
   let card = key ? toolCards.get(key) : null;
   if (!card) {
     const entry = bubble('event', '工具执行', '执行中', run);
@@ -519,26 +535,69 @@ function toolEventCard(event) {
   addArtifactActions(card.article, event);
 }
 
+const WORK_STEP_NAMES = {
+  locate_file: '定位文件', inventory: '清点文件', read_group: '阅读文件',
+  reduce: '汇总分组', synthesis: '综合交付', direct: '执行任务',
+};
+
+function workStepName(step) {
+  return step.goal || WORK_STEP_NAMES[step.kind] || '执行工作';
+}
+
 function workProgressCard(event) {
-  const { run, kind } = event;
-  let progress = workProgress.get(run);
-  if (!progress) {
-    const details = element('details', undefined, 'timeline-step work-progress');
-    const summary = element('summary', undefined, 'step-summary');
-    const status = element('span', undefined, 'entry-sub');
-    const note = element('span', undefined, 'step-note');
-    summary.append(element('span', '工作计划进度', 'entry-label'), status, note,
-      element('span', '详情', 'step-link'));
-    const items = element('div', undefined, 'work-progress-events');
-    details.append(summary, items);
-    appendEntry(details, run);
-    progress = { status, note, items, count: 0 };
-    workProgress.set(run, progress);
+  const { run, kind, payload, seq } = event;
+  const steps = payload.steps;
+  const current = steps.find(step => step.id === payload.unit_id);
+  const label = kind === 'work.unit.completed' && current ?
+    workStepName(current) : EVENT_LABELS[kind] || '工作计划进度';
+  const completed = steps.filter(step => step.status === 'completed').length;
+  const entry = bubble('event', label, '', run);
+  const { details, note } = stepDisclosure(entry, '查看步骤');
+  const state = payload.outcome || EVENT_STATUSES[kind] || payload.status ||
+    (kind === 'work.plan.created' ? '已规划' : kind === 'work.plan.snapshot' ? '' : '已更新');
+  setStepStatus(entry.sub, state);
+  setStepNote(note, `${completed}/${steps.length} 步已完成`);
+
+  const list = element('ol', undefined, 'work-progress-steps');
+  for (const step of steps) {
+    const row = element('li');
+    const content = element('div', undefined, 'work-progress-step');
+    const text = element('div');
+    text.append(element('div', workStepName(step), 'work-progress-goal'));
+    const scope = step.target_count > 2 ? `${step.target} 等 ${step.target_count} 个文件` : step.target;
+    const extra = [scope, step.start ? `从字节 ${step.start} 续读` : '', step.output].filter(Boolean);
+    if (extra.length) text.append(element('div', extra.join(' · '), 'work-progress-target'));
+    const status = element('span', undefined, 'work-progress-state');
+    setStepStatus(status, step.status);
+    content.append(text, status);
+    row.append(content);
+    list.append(row);
   }
-  progress.count++;
-  setStepStatus(progress.status, EVENT_STATUSES[kind] || EVENT_LABELS[kind]);
-  setStepNote(progress.note, progress.count + ' 条记录');
-  eventCard(event, progress.items);
+  details.append(list);
+  if (seq) addJson(details, event, '完整事件 JSON · seq ' + seq);
+  if (kind === 'execution.pause') addExecutionResume(entry.article, event);
+
+  if (!workProgress.has(run)) workProgress.set(run, new Map());
+  const cards = workProgress.get(run);
+  const previous = cards.get(payload.plan_id);
+  if (previous?.autoOpen) previous.details.open = false;
+  details.open = true;
+  const card = {details, autoOpen: true};
+  details.querySelector('summary').addEventListener('click', () => { card.autoOpen = false; });
+  cards.set(payload.plan_id, card);
+}
+
+function workEvent(event) {
+  const { kind, payload } = event;
+  if (kind === 'work.unit.started') {
+    const step = payload.steps?.find(item => item.id === payload.unit_id);
+    const name = step ? workStepName(step) : WORK_STEP_NAMES[payload.kind_name];
+    eventCard(event, undefined, name);
+  } else if (payload.steps?.length) {
+    workProgressCard(event);
+  } else {
+    eventCard(event);
+  }
 }
 
 function taskPlanBubble(event) {
@@ -555,9 +614,23 @@ function taskPlanBubble(event) {
   addJson(article, event, '查看计划详情 · seq ' + event.seq);
 }
 
-function eventCard(event, container) {
+function addExecutionResume(article, event) {
+  const { payload } = event;
+  const button = element('button', '追加 80 次模型调用并继续');
+  button.dataset.workStep = payload.step_id;
+  const key = crypto.randomUUID();
+  button.onclick = handle(async () => {
+    await api('sessions/' + event.session + '/execution-steps/' + payload.step_id + '/resume', {
+      generation: payload.generation, request_key: key, additional_calls: 80,
+    });
+    button.disabled = true;
+  });
+  article.append(button);
+}
+
+function eventCard(event, container, labelOverride) {
   const { kind, run, payload } = event;
-  const label = EVENT_LABELS[kind] || kind;
+  const label = labelOverride || EVENT_LABELS[kind] || kind;
   const entry = bubble('event', label, kind, run, undefined, container);
   entry.article.classList.add('entry-event-' + eventCategory(kind));
   if (run) entry.article.dataset.run = run;
@@ -575,22 +648,7 @@ function eventCard(event, container) {
   setStepNote(note, typeof reason === 'string' ? reason : '', Boolean(problem));
   if (fields.length) addFields(details, fields);
 
-  if (kind === 'work.plan.waiting') {
-    const extra = payload.calls >= payload.call_limit || payload.task_calls >= payload.task_limit ? 80 : 0;
-    addTextBlock(entry.article, '暂停原因', payload.reason);
-    addTextBlock(entry.article, '执行进度', [payload.units_completed + '/' + payload.units_total + ' 个单元已完成',
-      '本步模型调用 ' + payload.calls + '/' + payload.call_limit].join('，'));
-    const button = element('button', extra ? '追加 80 次模型调用并继续' : '继续');
-    button.dataset.workPlan = payload.plan_id;
-    const key = crypto.randomUUID();
-    button.onclick = handle(async () => {
-      await api('sessions/' + event.session + '/work-plans/' + payload.plan_id + '/resume', {
-        generation: payload.generation, request_key: key, additional_calls: extra,
-      });
-      button.disabled = true;
-    });
-    entry.article.append(button);
-  }
+  if (kind === 'execution.pause') addExecutionResume(entry.article, event);
   if (kind.startsWith('review.')) {
     reviews.get(payload.id)?.remove();
     reviews.delete(payload.id);
@@ -691,22 +749,16 @@ function renderEvent(event, replay = false) {
   } else if (kind === 'assistant.final') {
     promoteStream(run, payload.text);
   } else {
-    if (kind === 'run.started') {
-      runs.set(run, 'running');
-      closeApproval(run);
-    }
-    if (kind === 'work.plan.waiting' || kind === 'work.idle') runs.set(run, 'waiting');
-    if (kind === 'work.plan.resumed' || TERMINAL.has(kind)) {
-      turnFor(run).section.querySelectorAll('button[data-work-plan]').forEach(button => {
-        if (TERMINAL.has(kind) || button.dataset.workPlan === payload.plan_id) button.disabled = true;
+    if (kind === 'run.started' || kind === 'work.execution.started' || kind === 'work.unit.started') runs.set(run, 'running');
+    if (kind === 'execution.pause') runs.set(run, 'waiting');
+    if (kind === 'execution.resumed' || TERMINAL.has(kind)) {
+      turnFor(run).section.querySelectorAll('button[data-work-step]').forEach(button => {
+        if (TERMINAL.has(kind) || button.dataset.workStep === payload.step_id) button.disabled = true;
       });
-      if (kind === 'work.plan.resumed') {
-        userBubble(run, payload.text);
-        runs.set(run, 'queued');
-      }
+      if (kind === 'execution.resumed') runs.set(run, 'queued');
     }
     if (kind === 'task.awaiting_review') runs.delete(run);
-    if (kind === 'approval.requested' || kind === 'analysis.suspended') runs.set(run, 'waiting');
+    if (kind === 'approval.requested') runs.set(run, 'waiting');
     if (kind === 'approval.decided') runs.set(run, 'queued');
     if (kind === 'run.completed') promoteStream(run, null);
     // A tool call or a new task step finalizes the current model output bubble.
@@ -722,8 +774,7 @@ function renderEvent(event, replay = false) {
     if (kind === 'tool.call' || kind === 'tool.result') toolEventCard(event);
     else if (kind.startsWith('approval.')) approvalEvent(event);
     else if (kind === 'task.plan' && payload.kind === 'tasks') taskPlanBubble(event);
-    else if (kind.startsWith('work.unit.') || kind === 'work.plan.created' ||
-      kind === 'work.source.changed' || kind === 'work.idle') workProgressCard(event);
+    else if (kind.startsWith('work.') || (kind === 'execution.pause' && payload.steps)) workEvent(event);
     else if (EVENT_CARD_KINDS.test(kind) || EVENT_CARD_TERMINAL.has(kind)) eventCard(event);
   }
   if (run && (turns.has(run) || kind === 'model.started')) {
@@ -732,9 +783,7 @@ function renderEvent(event, replay = false) {
   if (replay) return;
   if (kind === 'run.failed') $('status').textContent = payload.error || '运行失败';
   else if (kind === 'approval.requested') $('status').textContent = '等待审批';
-  else if (kind === 'work.plan.waiting') $('status').textContent = payload.reason;
-  else if (kind === 'work.idle') $('status').textContent = '工作计划已暂停';
-  else if (kind === 'analysis.suspended') $('status').textContent = '分析已保存，等待继续…';
+  else if (kind === 'execution.pause') $('status').textContent = '执行预算已耗尽，等待继续';
   else if (kind === 'run.started') $('status').textContent = '处理中…';
   else if (TERMINAL.has(kind) && !activeRun()) $('status').textContent = '';
   updateComposer();
@@ -745,7 +794,7 @@ function renderEvent(event, replay = false) {
 const SNAPSHOT_STATES = {
   queued: ['已排队', 'queued'], running: ['处理中', 'running'], waiting: ['等待审批', 'waiting'],
   work_waiting: ['等待继续', 'waiting'], awaiting_review: ['等待验收'],
-  analysis_waiting: ['等待继续', 'waiting'], completed: ['已完成'],
+  work_active: ['执行中', 'running'], completed: ['已完成'],
   failed: ['失败'], cancelled: ['已取消'], interrupted: ['已中断'],
 };
 
@@ -754,6 +803,7 @@ function fillSnapshot(snapshot, cursor) {
   const turn = turnFor(snapshot.id, snapshot);
   userBubble(snapshot.id, snapshot.input);
   for (const event of snapshot.events) renderEvent(event, true);
+  for (const event of snapshot.historical_work || []) workProgressCard(event);
   if (snapshot.reply && !turn.reply.childElementCount) assistantBubble(snapshot.id, snapshot.reply);
   const [label, active] = SNAPSHOT_STATES[snapshot.status] || [snapshot.status];
   turn.state.textContent = label;
@@ -823,6 +873,9 @@ async function loadProcess(item, followLatest) {
     next.replaceWith(rebuilt.section);
     if (!events.some(event => event.kind === 'message.accepted')) userBubble(run, snapshot.input);
     for (const event of events) renderEvent(event, true);
+    for (const event of snapshot.historical_work || []) {
+      if (!workProgress.get(run)?.has(event.payload.plan_id)) workProgressCard(event);
+    }
     if (!rebuilt.reply.childElementCount && snapshot.reply) assistantBubble(run, snapshot.reply);
     for (const event of live) renderEvent(event, true);
     rebuilt.state.textContent = label;
@@ -853,7 +906,7 @@ function updateLatestButton() {
 }
 
 function pendingAction() {
-  return $('log').querySelector('.approval-buttons, .review-actions, button[data-work-plan]:not(:disabled)');
+  return $('log').querySelector('.approval-buttons, .review-actions, button[data-work-step]:not(:disabled)');
 }
 
 async function loadOlder() {

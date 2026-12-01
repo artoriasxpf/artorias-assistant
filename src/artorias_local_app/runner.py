@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from artorias_device.tools.workspace_runner import WorkspaceRunner
+from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob
 
 
@@ -30,6 +31,8 @@ def create_runner_app(runner, token):
             return JSONResponse({'detail':'unauthorized'},401)
         try:
             return await call_next(request)
+        except DirectoryAccessError as exc:
+            return JSONResponse({'detail': exc.details}, 409)
         except (KeyError, ValueError, OSError) as exc:
             return JSONResponse({'detail':str(exc)},409)
 
@@ -93,5 +96,19 @@ def create_app():
         return root
     from .runner_staging import RunnerStaging
     data = Path(config['data']).resolve()
-    return create_runner_app(WorkspaceRunner(data,resolve,staging=RunnerStaging(data/'staging')),
+    external_roots = {}
+    for path, access in config.get('external_roots', {}).items():
+        root = Path(path)
+        if (not root.is_absolute() or root == Path('/') or root.resolve() != root
+                or access not in ('read', 'write')):
+            raise ValueError('Runner external_roots 需要规范的绝对目录及 read 或 write 权限')
+        external_roots[root] = access
+
+    def authorize_external(path, access):
+        if not any(path.is_relative_to(root) and (access == 'read' or permission == 'write')
+                   for root, permission in external_roots.items()):
+            raise PermissionError('设备未授权该额外目录')
+
+    return create_runner_app(WorkspaceRunner(data,resolve,staging=RunnerStaging(data/'staging'),
+                                            external_access=authorize_external),
                              os.environ[config['token_env']])

@@ -60,6 +60,9 @@ class Permissions:
                    default=None)
 
     def request(self, ws, call_id, resource, operation):
+        unit_id = getattr(ws, 'unit', None)
+        if unit_id:
+            call_id = f'{unit_id}:{call_id}'
         operation_hash = fingerprint([resource, operation])
         with self.store.tx() as db:
             if db.execute(

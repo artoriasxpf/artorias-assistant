@@ -258,3 +258,94 @@ def test_file_mutations_respect_live_workspace_lease(tmp_path,monkeypatch):
     assert ws.read('data.txt')=='before'
     ws.write('data.txt','after')
     assert ws.read('data.txt')=='after'
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='real macOS Seatbelt')
+def test_declared_external_workspace_directories(tmp_path):
+    import json
+
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+    from langgraph.types import Command
+
+    from artorias_local_app.bootstrap import create_workspace
+    from artorias_server.storage.sqlite import Store
+    from artorias_server.tools.execution_service import ExecutionService
+    from artorias_server.tools.registry import build_tools
+    from artorias_server.workspace.catalog import WorkspaceCatalog
+
+    project, external, data = (tmp_path / name for name in ('project', 'external', 'data'))
+    for path in (project, external, data):
+        path.mkdir()
+    (external / 'input.txt').write_text('outside')
+    store = Store(data / 'app.sqlite')
+    catalog = WorkspaceCatalog(store)
+    session = store.session()
+    record = catalog.register('project', str(project))
+    catalog.select(session, record['id'])
+    ws = create_workspace(store, session)
+    runner = WorkspaceRunner(data / 'runner', lambda _: project,
+                             external_access=lambda root, access: catalog._safe_root(str(root)))
+    service = ExecutionService(data, store, runners={('device_fs', catalog.device_id): runner})
+    tools = build_tools(ws, lambda *_: None, execution_service=service)
+    builder = StateGraph(MessagesState)
+    builder.add_node('tools', ToolNode(tools))
+    builder.add_edge(START, 'tools')
+    agent = builder.compile(checkpointer=InMemorySaver())
+
+    async def call(name, args, key, decisions=()):
+        config = {'configurable': {'thread_id': key}}
+        result = await agent.ainvoke({'messages': [AIMessage(content='', tool_calls=[
+            {'name': name, 'id': key, 'args': args},
+        ])]}, config)
+        prompts = []
+        for decision in decisions:
+            (pending,) = result['__interrupt__']
+            prompts.append(pending.value)
+            result = await agent.ainvoke(Command(resume=decision), config)
+        assert not result.get('__interrupt__')
+        return json.loads(result['messages'][-1].content), prompts
+
+    async def scenario():
+        path = repr(str(external / 'input.txt'))
+        read = {'mode': 'workspace_ro', 'read_roots': [str(external)],
+                'code': f'import glob\nfrom pathlib import Path\nprint(len(glob.glob({str(external / "*.txt")!r})))\nprint(Path({path}).read_text())'}
+        result, prompts = await call('run_python', read, 'read', ('approve', 'approve'))
+        assert [item['kind'] for item in prompts] == ['file_access', 'code_execution']
+        assert prompts[0]['directory_access'] == [{'path': str(external), 'access': 'read'}]
+        assert prompts[1]['read_roots'] == [str(external)]
+        assert result['execution_status'] == 'succeeded', result
+        assert result['stdout_tail'].splitlines() == ['1', 'outside']
+        denied, _ = await call('run_python', read, 'denied', ('reject',))
+        assert denied['error_code'] == 'directory_access_rejected'
+        catalog.grant(str(external), 'read')
+        maybe_write = {**read, 'mode': 'workspace_rw',
+                       'code': f'from pathlib import Path\nPath({path}).write_text("denied")'}
+        result, prompts = await call('run_python', maybe_write, 'still-read-only', ('approve',))
+        assert [item['kind'] for item in prompts] == ['code_execution']
+        assert result['execution_status'] == 'failed', result
+        assert 'PermissionError' in result['stderr_tail']
+        assert (external / 'input.txt').read_text() == 'outside'
+        write = {'mode': 'workspace_rw', 'write_roots': [str(external)],
+                 'code': f'from pathlib import Path\nPath({path}).write_text("changed")'}
+        result, prompts = await call('run_python', write, 'write', ('approve', 'approve'))
+        assert prompts[0]['directory_access'] == [{'path': str(external), 'access': 'write'}]
+        assert prompts[1]['write_roots'] == [str(external)]
+        assert result['execution_status'] == 'succeeded', result
+        assert (external / 'input.txt').read_text() == 'changed'
+        result, prompts = await call('run_python', {**read, 'read_roots': [str(external / 'missing')]},
+                                     'missing')
+        assert not prompts
+        assert result['error_code'] == 'directory_not_found'
+        assert result['script_attempted'] is False
+        if 'rg' in runner.capabilities()['commands']:
+            result, prompts = await call('run_command', {
+                'argv': ['rg', '-n', 'changed', str(external)],
+                'read_roots': [str(external)],
+            }, 'search', ('approve',))
+            assert prompts[0]['kind'] == 'code_execution'
+            assert 'changed' in result['stdout_tail']
+
+    asyncio.run(scenario())

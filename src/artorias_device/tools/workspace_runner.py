@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-from artorias_shared.execution.models import CommandRequest, safe_relative
+from artorias_shared.execution.models import CommandRequest, DirectoryAccessError, safe_relative
 from artorias_shared.execution.workspace import WorkspaceJob, digest
 from .workspace_docker import WorkspaceDocker, collect
 from .macos_python import MacOSVenvPythonBackend, sandbox_profile, PACKAGE, ProcessTimeout, StageFailure, redact_diagnostics
@@ -100,11 +100,12 @@ def command_arguments(argv):
 
 
 class WorkspaceRunner:
-    def __init__(self, data, resolve_workspace, *, staging=None):
+    def __init__(self, data, resolve_workspace, *, staging=None, external_access=None):
         self.data = Path(data).resolve()
         self.data.mkdir(parents=True, exist_ok=True)
         self.resolve_workspace = resolve_workspace
         self.staging = staging
+        self.external_access = external_access
         choice = os.getenv('ARTORIAS_WORKSPACE_SANDBOX','auto')
         if choice not in ('auto','docker','seatbelt','bubblewrap'):
             raise ValueError('未知的 workspace 沙箱')
@@ -133,6 +134,55 @@ class WorkspaceRunner:
                     live_modes=['workspace_ro','workspace_rw'] if live else [],
                     staged_python=bool(self.staging))
 
+    def directory_scope(self, req, cwd):
+        if not (req.read_roots or req.write_roots):
+            return []
+        scope = []
+        writable = [cwd, *map(Path, req.write_roots)] if req.mode == 'workspace_rw' else []
+        for access, roots in (('read', req.read_roots), ('write', req.write_roots)):
+            for root in map(Path, roots):
+                if self.sandbox != 'seatbelt' or sys.platform != 'darwin':
+                    raise DirectoryAccessError(str(root), access, 'external_directory_unsupported',
+                                               '此执行后端不支持额外就地目录')
+                if (protected(root) or '.git' in root.parts or root.is_relative_to(self.data)
+                        or self.data.is_relative_to(root)):
+                    raise DirectoryAccessError(str(root), access, 'protected_directory', '该目录包含受保护的路径')
+                if access == 'read' and any(root.is_relative_to(path) or path.is_relative_to(root)
+                                            for path in writable):
+                    raise DirectoryAccessError(str(root), access, 'directory_access_overlap',
+                                               '只读目录与沙箱中的写入范围重叠')
+                try:
+                    if self.external_access is None:
+                        raise PermissionError('执行端未授权额外目录')
+                    self.external_access(root, access)
+                    if root.resolve(strict=True) != root:
+                        raise DirectoryAccessError(str(root), access, 'directory_path_changed',
+                                                   '目录必须使用规范路径，不能经过符号链接')
+                    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    fd = os.open(root, flags)
+                    try:
+                        info = os.fstat(fd)
+                        with os.scandir(fd) as entries:
+                            next(entries, None)
+                        if access == 'write' and not os.access(root, os.W_OK | os.X_OK):
+                            raise PermissionError('执行账户无目录写权限')
+                    finally:
+                        os.close(fd)
+                except FileNotFoundError as error:
+                    raise DirectoryAccessError(str(root), access, 'directory_not_found', '声明的目录不存在') from error
+                except NotADirectoryError as error:
+                    raise DirectoryAccessError(str(root), access, 'not_a_directory', '声明的路径不是目录') from error
+                except PermissionError as error:
+                    raise DirectoryAccessError(str(root), access, 'directory_permission_denied',
+                                               '执行端无法访问或枚举声明的目录') from error
+                except DirectoryAccessError:
+                    raise
+                except (OSError, ValueError) as error:
+                    raise DirectoryAccessError(str(root), access, 'directory_unavailable',
+                                               f'声明的目录不可用：{error}') from error
+                scope.append(dict(path=str(root), access=access, identity=[info.st_dev, info.st_ino]))
+        return scope
+
     def describe(self, job):
         req = job.request
         root = Path(self.resolve_workspace(job)).resolve(strict=True)
@@ -143,6 +193,9 @@ class WorkspaceRunner:
             raise ValueError('执行目录不可用或与执行器数据重叠')
         st = cwd.stat()
         binding = dict(policy_version=1, directory=str(cwd), identity=[st.st_dev, st.st_ino], mode=req.mode)
+        scope = self.directory_scope(req, cwd)
+        if scope:
+            binding['directories'] = scope
         if not isinstance(req,CommandRequest) and req.mode in ('workspace_copy','isolated'):
             if self.staging is None:
                 raise ValueError('未配置暂存执行器')
@@ -237,6 +290,16 @@ class WorkspaceRunner:
                     effects='workspace_may_have_changed' if state=='unknown' and mode=='workspace_rw' else 'none',
                     publish_status='not_requested')
 
+    def verify_binding(self, job, plan):
+        current = self.describe(job)
+        if current == {key: value for key, value in plan.items() if key not in ('expires', 'plan_hash')}:
+            return
+        for previous, actual in zip(plan.get('directories', []), current.get('directories', [])):
+            if previous != actual:
+                raise DirectoryAccessError(previous['path'], previous['access'], 'directory_path_changed',
+                                           '额外目录在审批后发生变化，请重新提交执行请求')
+        raise ValueError('执行计划已过期或 workspace 已变化')
+
     async def start(self, eid, approval_hash):
         spec, raw, state, _ = self.row(eid)
         plan = json.loads(raw)
@@ -244,9 +307,9 @@ class WorkspaceRunner:
             raise ValueError('批准的执行计划不匹配')
         if state == 'prepared':
             job = WorkspaceJob.model_validate_json(spec)
-            if plan['expires'] < time.time() or self.describe(job) != {
-                    k:v for k,v in plan.items() if k not in ('expires','plan_hash')}:
+            if plan['expires'] < time.time():
                 raise ValueError('执行计划已过期或 workspace 已变化')
+            self.verify_binding(job, plan)
             with self.db() as db:
                 claimed = db.execute("UPDATE jobs SET status='running' WHERE id=? AND status='prepared'", (eid,)).rowcount
             if claimed:
@@ -275,19 +338,24 @@ class WorkspaceRunner:
         eid = job.execution_id
         effects = 'none'
         try:
-            lock_path = self.data / ('lock-' + digest(str(Path(self.resolve_workspace(job)).resolve())))
-            with lock_path.open('a') as lock, tempfile.TemporaryDirectory(dir=self.data) as tmp:
-                flag = fcntl.LOCK_EX if req.mode == 'workspace_rw' else fcntl.LOCK_SH
+            root = str(Path(self.resolve_workspace(job)).resolve())
+            leases = {root: 'write' if req.mode == 'workspace_rw' else 'read'}
+            for item in plan.get('directories', []):
+                if leases.get(item['path']) != 'write':
+                    leases[item['path']] = item['access']
+            with contextlib.ExitStack() as stack:
+                tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=self.data))
                 async with asyncio.timeout(req.timeout_seconds):
-                    while True:
-                        try:
-                            fcntl.flock(lock, flag | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            await asyncio.sleep(.1)
-                    binding = self.describe(job)
-                    if any(plan.get(k) != v for k,v in binding.items()):
-                        raise ValueError('等待执行期间 workspace 或入口发生变化')
+                    for path, access in sorted(leases.items()):
+                        lock = stack.enter_context((self.data / ('lock-' + digest(path))).open('a'))
+                        flag = fcntl.LOCK_EX if access == 'write' else fcntl.LOCK_SH
+                        while True:
+                            try:
+                                fcntl.flock(lock, flag | fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                await asyncio.sleep(.1)
+                    self.verify_binding(job, plan)
                     effects = 'workspace_may_have_changed' if req.mode == 'workspace_rw' else 'none'
                     result = await self.launch(job, plan, Path(tmp))
         except asyncio.CancelledError:
@@ -299,6 +367,8 @@ class WorkspaceRunner:
                           logs_truncated=exc.truncated)
         except TimeoutError:
             result = dict(execution_status='timed_out')
+        except DirectoryAccessError as exc:
+            result = dict(exc.details, execution_status='failed', phase='prepare_execution', script_attempted=False)
         except Exception as exc:
             result = dict(execution_status='failed', error=str(exc)[:2000])
         for key in ('stdout_tail','stderr_tail'):
@@ -321,6 +391,9 @@ class WorkspaceRunner:
                    GIT_TERMINAL_PROMPT='0')
         readable = [work, scratch]
         writable = [scratch] + ([work] if req.mode == 'workspace_rw' else [])
+        extra = [Path(item['path']) for item in plan.get('directories', [])]
+        readable.extend(extra)
+        writable.extend(Path(item['path']) for item in plan.get('directories', []) if item['access'] == 'write')
         if isinstance(req, CommandRequest):
             args = command_arguments(req.argv)
             exe = Path(plan['executable'])
@@ -355,7 +428,7 @@ class WorkspaceRunner:
                                                            work,readable,writable)
         elif plan['backend']=='seatbelt':
             readable.append(exe)
-            policy = sandbox_profile(readable, writable, [exe], bound_paths=(work,))
+            policy = sandbox_profile(readable, writable, [exe], bound_paths=(work, *extra))
             policy += '\n(deny file-write* (regex #"/[.]git(/|$)" ) (regex #"/[.]artorias(/|$)"))'
             policy += '\n(deny file-read* file-write* (regex #"/([.]env([.][^/]*)?|[.]ssh|[.]aws)(/|$)"))'
             code, out, err, truncated = await self.native._run_process(job.execution_id, args, policy=policy,

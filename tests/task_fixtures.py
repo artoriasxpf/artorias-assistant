@@ -60,3 +60,19 @@ def finish_message(text):
             }
         ],
     )
+
+
+def structured_reply(args):
+    return AIMessage(content="", tool_calls=[{
+        "id": "structured-response", "name": "submit_structured_output", "args": args,
+    }])
+
+
+async def drive_scheduler(scheduler, first):
+    run = first
+    for _ in range(100):
+        if run is None:
+            return
+        await scheduler.execute(run)
+        run = scheduler.store.claim()
+    raise AssertionError('Scheduler did not quiesce')

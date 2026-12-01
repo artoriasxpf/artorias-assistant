@@ -50,6 +50,8 @@ uv run --locked --env-file .env artorias-assistant
 
 首次运行时，uv 会分别为两个项目安装依赖。保持两个终端运行，打开 [Assistant 网页](http://127.0.0.1:8765)。Assistant 会自动启动索引同步 worker。遇到连接错误时，确认 Search Service 已启动且 URL 端口匹配。遇到 HTTP 401 时，检查两个服务读取的 `ARTORIAS_SEARCH_TOKEN` 是否一致。
 
+DeepAgents 的默认子代理由 `ARTORIAS_ENABLE_SUBAGENTS` 控制，默认关闭。设置为 `1` 并重启 Assistant 后，模型可通过内置的 `task` 工具委派子任务。通用 WorkPlan 的并发调度独立运行。
+
 Search 默认将索引保存在 `services/search/search-data/search.sqlite`，Assistant 默认将业务数据保存在 `data/app.sqlite`。容器部署、数据迁移和嵌入式兼容模式见 [Search 独立部署方案](docs/design/search_service_deployment.md)。独立配置和 Admin 调试示例见 [Search Service README](services/search/README.md)。
 
 在左侧选择会话，右侧查看消息和运行事件。输入时按 Enter 发送，按 Shift + Enter 换行，拼音组词期间的 Enter 由输入法处理。输入框下方可以切换本机或云端工作空间。在 macOS 上，点击「浏览…」可通过系统窗口选择或新建本机文件夹。云端工作空间使用逻辑路径，例如 `personal/reports`。

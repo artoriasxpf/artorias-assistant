@@ -8,6 +8,9 @@ import asyncio
 import json
 from contextlib import aclosing
 
+from artorias_server.work import repository as work
+from artorias_server.work.models import WorkProposal
+
 class TaskRuntime:
     def __init__(self, data, store, engine=None, planner=None, *, text_index=None):
         from artorias_server.runtime.service import DeepAgentRuntime
@@ -20,7 +23,10 @@ class TaskRuntime:
     async def execute(self, run):
         stored=self.store.query('SELECT plan FROM task_plans WHERE run=?',(run['id'],))
         if stored:
-            plan=Plan.model_validate_json(stored[0]['plan'])
+            saved_plan = json.loads(stored[0]['plan'])
+            for item in saved_plan.get('items', []):
+                item.pop('analysis', None)
+            plan = Plan.model_validate(saved_plan)
         else:
             candidates=await asyncio.to_thread(self.repo.candidates, run['session'], run['input'])
             plan=self.repo.install(run,await self.plan(run,candidates),candidates)
@@ -48,11 +54,9 @@ class TaskRuntime:
 
         delivered=set()
         pending=False
-        waiting_keys = {row['step_key'] for row in self.store.query(
-            "SELECT step_key FROM work_plans WHERE run=? AND status='waiting'", (run['id'],))}
         for step in steps:
-            if step['key'] in waiting_keys:
-                continue
+            if step['status'] == 'failed' and run.get('dispatch_work'):
+                raise ValueError(f"工作步骤 {step['key']} 未能交付，请查看单元执行结果")
             if step['status']=='needs_replan':
                 continue
             if step['status']=='delivered':
@@ -74,7 +78,11 @@ class TaskRuntime:
             task_revision=self.store.query('SELECT revision FROM tasks WHERE id=?',(step['task'],))[0]['revision']
             if task_revision != step['applied_revision']:
                 raise ValueError('任务要求已修改，当前步骤需要重新规划')
-            scoped=dict(run,allowed_tool_groups=json.loads(step['scope']).get('allowed_tool_groups'),step_key=step['key'],analysis_plan=json.loads(step['scope']).get('analysis'),task_step_id=step.get('id',step['key']),task_id=step['task'],thread_id=run['id']+':'+step['key'],task_context=self.context.build(run,step))
+            if run.get('dispatch_work'):
+                proposal = json.loads(step['scope']).get('work_proposal')
+                work.start_step(self.store, run, step, WorkProposal.model_validate(proposal) if proposal else None)
+                return
+            scoped = self._scope(run, step)
             if step['status']!='waiting':scoped.pop('decision',None)
             if step['status']=='waiting':
                 if not scoped.get('decision'):
@@ -86,7 +94,6 @@ class TaskRuntime:
                 yield 'task.started',{'task_id':step['task'],'key':step['key']}
             submission=None
             approval=None
-            analysis_result = None
             try:
                 async with aclosing(self.engine.execute(scoped)) as events:
                     async for kind,payload in events:
@@ -94,11 +101,6 @@ class TaskRuntime:
                             submission=FinishStep.model_validate(payload)
                             continue
                         if kind=='assistant.final':continue
-                        if kind == 'analysis.result':
-                            analysis_result = payload
-                        if kind in ('analysis.suspended','work.pause','work.requeue'):
-                            yield kind, payload
-                            return
                         if kind=='approval.requested':
                             approval=dict(payload,task_id=step['task'])
                             break
@@ -107,7 +109,7 @@ class TaskRuntime:
                     if submission is None:
                         raise ValueError('Missing structured step result')
                     evidence,verdicts=assess(self.store,run,step,submission)
-                    status=self.repo.deliver(run,step,submission,evidence,verdicts,analysis_result=analysis_result)
+                    status=self.repo.deliver(run,step,submission,evidence,verdicts)
             except asyncio.CancelledError:
                 with self.store.tx() as c:c.execute("UPDATE task_steps SET status='interrupted' WHERE run=? AND key=?",(run['id'],step['key']))
                 yield 'task.interrupted',{'task_id':step['task'],'key':step['key'],'reason':'cancelled'}
@@ -127,9 +129,6 @@ class TaskRuntime:
                 delivered.add(step['key'])
             yield 'task.delivered',{'task_id':step['task'],'key':step['key'],'text':submission.final_text,
                                     'step_outcome':submission.step_outcome,'status':status}
-        if waiting_keys:
-            yield 'work.idle', {}
-            return
         if pending:
             yield 'task.awaiting_review',{}
             return
@@ -141,3 +140,58 @@ class TaskRuntime:
         else:
             text = fallback_reply(results)
         yield 'assistant.final', {'text': text}
+
+    def _scope(self, run, step):
+        groups = json.loads(step['scope']).get('allowed_tool_groups')
+        return dict(run, allowed_tool_groups=groups, step_key=step['key'],
+                    task_step_id=step['key'], task_id=step['task'],
+                    thread_id=run['id']+':'+step['key'], task_context=self.context.build(run, step))
+
+    async def execute_unit(self, run):
+        step = self.store.query('SELECT * FROM task_steps WHERE run=? AND key=?',
+                                (run['id'], run['step_key']))[0]
+        revision = self.store.query('SELECT revision FROM tasks WHERE id=?', (step['task'],))[0]['revision']
+        if revision != step['applied_revision']:
+            raise ValueError('任务要求已修改，当前步骤需要重新规划')
+        if run['submission']:
+            return self._settle_unit(run, step, json.loads(run['submission']))
+        scoped = self._scope(run, step)
+        if run.get('decision'):
+            self.store.emit(run['session'], run['id'], 'task.resumed',
+                            {'task_id': step['task'], 'key': step['key'], 'reason': 'approval',
+                             'unit_id': run['unit_id']})
+        unit = self.store.query('SELECT name,dependencies FROM execution_units WHERE id=?', (run['unit_id'],))[0]
+        if unit['name'] != 'root':
+            groups = scoped['allowed_tool_groups']
+            requested = run['unit_tool_groups']
+            if requested is None:
+                requested = ['project_read']
+            scoped['allowed_tool_groups'] = [name for name in requested if groups is None or name in groups]
+        final = None
+        async with aclosing(self.engine.execute(scoped)) as events:
+            async for kind, payload in events:
+                if kind == 'step.submitted':
+                    final = {'action': 'deliver', 'payload': payload}
+                elif kind == 'execution.boundary':
+                    final = {'action': payload['action'], 'payload': payload}
+                elif kind == 'approval.requested':
+                    final = {'action': 'approval', 'payload': dict(payload, task_id=step['task'])}
+                elif kind != 'assistant.final':
+                    self.store.emit(run['session'], run['id'], kind,
+                                    dict(payload, task_id=step['task'], unit_id=run['unit_id'],
+                                         attempt_id=run['attempt_id']))
+        saved = self.store.query('SELECT submission FROM unit_jobs WHERE unit_id=?', (run['unit_id'],))[0]['submission']
+        if saved:
+            final = json.loads(saved)
+        if final is None:
+            raise ValueError('工作单元未提交产出')
+        self._settle_unit(run, step, final)
+
+    def _settle_unit(self, run, step, final):
+        if final['action'] == 'deliver':
+            submission = FinishStep.model_validate(final['payload'])
+            evidence, verdicts = assess(self.store, run, step, submission)
+            self.repo.deliver(run, step, submission, evidence, verdicts)
+        else:
+            with self.store.tx() as db:
+                work.finish(db, run, final['action'], final['payload'])

@@ -1,3 +1,4 @@
+from task_fixtures import drive_scheduler
 from task_fixtures import plan_item, finish_message
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import asyncio
@@ -250,15 +251,15 @@ def test_real_agent_authorization_resume(tmp_path,monkeypatch,decision):
     async def planner(_):return Plan(kind='tasks',items=[plan_item(key='write',goal='create external file')])
     runtime=TaskRuntime(tmp_path/'data',db,engine=create_engine(tmp_path/'data',db),planner=planner)
     scheduler=Scheduler(db,runtime)
-    asyncio.run(scheduler.execute(run))
+    asyncio.run(drive_scheduler(scheduler, run))
     request=db.events(sid,0)[-1]
     assert request['kind']=='approval.requested'
-    assert db.query('SELECT status FROM task_steps WHERE run=?',(run['id'],))[0]['status']=='waiting'
+    assert db.query("SELECT status FROM execution_units WHERE name='root'")[0]['status']=='waiting'
     assert not db.query('SELECT id FROM workspace_grants WHERE scope_run=?',(run['id'],))
     cat.select(sid,cloud['id'])
     request_item = json.loads(request['payload'])['requests'][0]
     db.decide(run['id'],{request_item['request_id']: decision},request['seq'])
-    asyncio.run(scheduler.execute(db.claim()))
+    asyncio.run(drive_scheduler(scheduler, db.claim()))
     events=[(row['kind'],json.loads(row['payload'])) for row in db.events(sid,0)]
     assert sum(kind=='task.resumed' for kind,_ in events)==1
     assert events[-1][0]=='run.completed'
@@ -285,10 +286,10 @@ def test_project_list_directory_targets(tmp_path,monkeypatch):
     ws=WorkspaceService(db,sid,'listing-run')
     project=Path(local['root'])
     (project/'nested/empty').mkdir(parents=True)
-    (project/'nested/a.txt').write_text('hello')
+    (project/'nested/a.txt').write_text('你好', encoding='utf-8')
     (project/'linked').symlink_to(project/'nested',target_is_directory=True)
     tool=next(tool for tool in build_tools(ws,lambda *_:None) if tool.name=='project_list')
-    nested=[{'path':'a.txt','type':'file'},{'path':'empty','type':'directory'}]
+    nested=[{'path':'a.txt','type':'file','size_bytes':6},{'path':'empty','type':'directory'}]
     assert tool.invoke({})['entries']==[{'path':'nested','type':'directory'}]
     assert tool.invoke({'path':'nested'})['entries']==nested
     assert tool.invoke({'path':f"workspace://{local['id']}/nested"})['entries']==nested
@@ -366,6 +367,9 @@ def test_project_tree_and_unbounded_directory_list(tmp_path, monkeypatch):
     tools['project_write'].invoke({'path':'remote/hello.txt','content':'first'})
     tools['project_edit'].invoke({'path':'remote/hello.txt','old':'first','new':'cloud'})
     assert tools['project_read'].invoke({'path':'remote/hello.txt'})['content']=='cloud'
+    assert tools['project_list'].invoke({'path':'remote'})['entries']==[
+        {'path':'hello.txt','type':'file','size_bytes':5},
+    ]
     assert tools['project_tree'].invoke({})['entries']==[
         {'path':'remote','type':'directory'}, {'path':'remote/hello.txt','type':'file'},
     ]

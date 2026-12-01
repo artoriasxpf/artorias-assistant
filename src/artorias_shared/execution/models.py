@@ -10,6 +10,23 @@ def safe_relative(value: str) -> str:
     return str(p)
 
 
+def absolute_directories(values: list[str]) -> list[str]:
+    paths = []
+    for value in values:
+        path = PurePosixPath(value)
+        if (path.anchor != '/' or len(path.parts) < 2 or '..' in path.parts
+                or '\\' in value or '\x00' in value or len(value) > 1024):
+            raise ValueError('请提供规范的本机绝对目录，不能使用根目录或上级跳转')
+        paths.append(str(path))
+    return list(dict.fromkeys(paths))
+
+
+class DirectoryAccessError(ValueError):
+    def __init__(self, path, access, code, message):
+        super().__init__(message)
+        self.details = dict(path=path, access=access, error_code=code, error=message)
+
+
 class InputResource(BaseModel):
     model_config = ConfigDict(extra='forbid')
     resource: str
@@ -37,7 +54,25 @@ class OutputPolicy(BaseModel):
 MAX_INLINE_CODE_BYTES = 64 * 1024
 
 
-class PythonRequest(BaseModel):
+class ExecutionDirectories(BaseModel):
+    read_roots: list[str] = Field(default_factory=list, max_length=16,
+                                  description='Additional absolute local directories to read in workspace_ro or workspace_rw. Listed in the execution approval.')
+    write_roots: list[str] = Field(default_factory=list, max_length=16,
+                                   description='Additional absolute local directories to modify in workspace_rw. Explicit approval required.')
+
+    @field_validator('read_roots', 'write_roots')
+    @classmethod
+    def validate_roots(cls, values):
+        return absolute_directories(values)
+
+    def validate_execution_roots(self):
+        if self.read_roots and self.mode not in ('workspace_ro', 'workspace_rw'):
+            raise ValueError('read_roots 仅用于就地执行；隔离执行请声明 inputs')
+        if self.write_roots and self.mode != 'workspace_rw':
+            raise ValueError('write_roots 仅用于 workspace_rw')
+
+
+class PythonRequest(ExecutionDirectories):
     model_config = ConfigDict(extra='forbid')
     path: str | None = Field(default=None, min_length=1, description='Workspace path to a Python script. Provide exactly one of path or code.')
     code: str | None = Field(default=None, min_length=1, max_length=MAX_INLINE_CODE_BYTES,
@@ -56,6 +91,7 @@ class PythonRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_entrypoint(self):
+        self.validate_execution_roots()
         if (self.path is None) == (self.code is None):
             raise ValueError('请选择 path 或 code，且只能提供一个')
         return self
@@ -74,7 +110,7 @@ class PythonRequest(BaseModel):
         return args
 
 
-class CommandRequest(BaseModel):
+class CommandRequest(ExecutionDirectories):
     model_config = ConfigDict(extra='forbid')
     argv: list[str] = Field(min_length=1, max_length=100)
     mode: Literal['isolated', 'workspace_ro', 'workspace_rw'] = 'workspace_ro'
@@ -84,6 +120,7 @@ class CommandRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_command(self):
+        self.validate_execution_roots()
         if any('\x00' in a for a in self.argv) or sum(len(a.encode()) for a in self.argv) > 16384:
             raise ValueError('非法或过长的命令参数')
         if self.mode == 'isolated' and self.working_directory:

@@ -71,7 +71,8 @@ def create_engine(data, store, *, cloud_python_backend=None, **kwargs):
             if root == Path(data).resolve()/'workspaces'/'default':
                 root.mkdir(parents=True,exist_ok=True)
             return root
-        runner = WorkspaceRunner(Path(data)/'workspace-runner',resolve_workspace)
+        runner = WorkspaceRunner(Path(data)/'workspace-runner', resolve_workspace,
+                                 external_access=lambda root, access: catalog._safe_root(str(root)))
         service.runners.setdefault(('device_fs',catalog.device_id),runner)
         service.runners.setdefault(('cloud_storage','cloud-default'),runner)
         kwargs['tool_factory']=partial(build_tools,execution_service=service)

@@ -133,6 +133,8 @@ class ExecutionService:
         if req['code'] is None:
             req.pop('code')  # Existing path-based approvals use the original request shape.
         context={'session':ws.session,'run':ws.run,'task':ws.task,'step':getattr(ws,'step',None),'call':call_id}
+        if getattr(ws, 'unit', None):
+            context['unit'] = ws.unit
         eid='exec_'+hashed(context)[:40];rh=hashed(req)
         inline_code = req.pop('code', None)
         existing=self.repo.get(eid)
