@@ -3,7 +3,7 @@ import logging
 from artorias_server.integrations.search.models import IndexUnavailable
 from artorias_shared.ids import uid
 from artorias_server.integrations.search.tasks.indexing import TaskSearch
-from .errors import CriterionReferenceError
+from .errors import CriterionReferenceError, PlanInstallError
 from .requirements import requirements_for, initial_requirements, apply_patch
 from .models import Plan
 from pathlib import Path
@@ -48,7 +48,10 @@ class TaskRepository:
             if item.relation == 'new':
                 if item.task_id: raise ValueError('New task cannot reference an existing ID')
             elif item.task_id not in allowed:
-                raise ValueError('Task outside candidate/session scope')
+                raise PlanInstallError(f'步骤 {item.key} 的 task_id 不在本轮候选中。', {
+                    'code': 'invalid_task_reference', 'step_key': item.key,
+                    'field': 'task_id', 'available_ids': list(allowed),
+                })
             if item.relation in ('continue','refine'):
                 if item.task_id in reused: raise ValueError('Duplicate task execution')
                 reused.add(item.task_id)
@@ -124,11 +127,18 @@ class TaskRepository:
                                          (run['id'],wait.step_key)).fetchone()
                     rules = json.loads(producer['effective_requirements'])['criteria']
                     local = json.loads(producer['scope'])['step_spec']['local_reviews']
-                    if wait.criterion_ref not in rules and wait.criterion_ref not in local:
-                        raise ValueError('Unknown dependency criterion')
-                    policy = (local.get(wait.criterion_ref) or rules[wait.criterion_ref])["verification"]
-                    if policy["method"] != "user":
-                        raise ValueError("A gated dependency requires explicit user confirmation")
+                    criteria = {**rules, **local}
+                    criterion = criteria.get(wait.criterion_ref)
+                    if criterion is None or criterion['verification']['method'] != 'user':
+                        user_ids = sorted(key for key, rule in criteria.items()
+                                          if rule['verification']['method'] == 'user')
+                        raise CriterionReferenceError(item.key, user_ids, [{
+                            'field': 'step_spec.wait_for.criterion_ref',
+                            'producer': wait.step_key,
+                            'reason': 'unknown_id' if criterion is None else 'requires_user_confirmation',
+                            'ids': [wait.criterion_ref],
+                            'hint': '仅引用生产者的用户确认标准。普通先后顺序请改用 depends_on。',
+                        }])
                     version = rules.get(wait.criterion_ref,{}).get('v',1)
                     c.execute("INSERT INTO task_step_waits(run,consumer,producer,criterion_id,criterion_version,artifact_role,state) VALUES(?,?,?,?,?,?,'pending')",
                               (run['id'],item.key,wait.step_key,wait.criterion_ref,version,wait.artifact_role))

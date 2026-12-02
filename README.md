@@ -19,7 +19,7 @@ openssl rand -hex 32
 
 ```dotenv
 ARTORIAS_MODEL_PROVIDER=deepseek
-ARTORIAS_MODEL=deepseek-chat
+ARTORIAS_MODEL=deepseek-flash
 DEEPSEEK_API_KEY=your-model-api-key
 
 ARTORIAS_SEARCH_MODE=remote
@@ -171,7 +171,7 @@ Runtime 依赖 model_provider 工厂，不再直接依赖 ChatOpenAI。API 写�
 | openai | ChatOpenAI | OPENAI_API_KEY | OPENAI_BASE_URL |
 | anthropic | ChatAnthropic | ANTHROPIC_API_KEY | ANTHROPIC_BASE_URL |
 
-统一通过 ARTORIAS_MODEL 设置你账号实际可用且支持工具调用的模型 ID。三家的密钥和地址互相隔离；Anthropic 不经过 OpenAI 协议转换。供应商设置修改后重启服务；不要在尚有待审批 Run 时切换模型，应先完成或取消原 Run。聊天和工具调用共用选定模型。Anthropic 文本块转换为统一文本事件，thinking/tool 内容不拼接为用户回答。
+统一通过 ARTORIAS_MODEL 设置你账号实际可用且支持工具调用的模型 ID。 确保 `data/app.sqlite` 的 `model_metadata` 已登记该模型的上下文窗口和最大输出。DeepSeek Flash、V4 Pro 及旧 Flash 别名已内置。其他模型的登记方式见 [上下文预算](docs/design/context_compaction.md#10-当前代码接入与配置)。三家的密钥和地址互相隔离；Anthropic 不经过 OpenAI 协议转换。供应商设置修改后重启服务；不要在尚有待审批 Run 时切换模型，应先完成或取消原 Run。聊天和工具调用共用选定模型。Anthropic 文本块转换为统一文本事件，thinking/tool 内容不拼接为用户回答。
 
 模型构造测试不发送网络请求；没有厂商密钥，未完成三家在线 API 验收。
 

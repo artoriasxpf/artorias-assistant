@@ -1,3 +1,4 @@
+from task_fixtures import PlannerModelStub
 from task_fixtures import plan_item, deliver
 import asyncio
 import json
@@ -92,7 +93,7 @@ def test_model_plan_binds_revision_from_candidates(tmp_path, monkeypatch, patch)
     run = store.claim()
     candidates = repo.candidates(sid, '报告')
 
-    class Model:
+    class Model(PlannerModelStub):
         structured_output_mode = "json_object"
 
         async def ainvoke(self, messages, **kwargs):
@@ -101,7 +102,7 @@ def test_model_plan_binds_revision_from_candidates(tmp_path, monkeypatch, patch)
                 'task_patch': patch, 'step_spec': {'goal': '更新报告'},
             }]}))
 
-    monkeypatch.setattr(planner, 'create_model', Model)
+    monkeypatch.setattr(planner, 'create_model', lambda **_: Model())
     plan = asyncio.run(planner.TaskPlanner(store).plan(run, candidates))
     saved = repo.install(run, plan, candidates)
     assert saved.items[0].task_patch.expected_revision == 1

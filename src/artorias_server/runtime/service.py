@@ -30,7 +30,7 @@ class DeepAgentRuntime:
                  checkpoint_provider=None, tool_factory=None):
         self.data, self.store = data, store
         self.workspace_factory = workspace_factory if workspace_factory is not None else WorkspaceFactory(store)
-        self.model_factory = model_factory if model_factory is not None else create_model
+        self.model_factory = model_factory if model_factory is not None else lambda: create_model(store=store)
         self.checkpoint_provider = checkpoint_provider if checkpoint_provider is not None else SQLiteCheckpointProvider(data/'checkpoints.sqlite')
         if tool_factory is None and os.getenv('ARTORIAS_RUNNER_ROUTES'):
             from functools import partial
@@ -188,21 +188,27 @@ class DeepAgentRuntime:
             config={'configurable':{'thread_id':thread_id},'recursion_limit':200}
             payload=Command(resume=run['decision']) if run.get('decision') else {'messages':messages}
             async def submit_repair(history):
+                target = "finish_work_unit" if general and child else "finish_step"
                 prior = next((msg for msg in reversed(history)
-                              if msg.type == 'tool' and msg.name == 'finish_step'), None)
+                              if msg.type == 'tool' and msg.name == target), None)
                 if prior is not None and prior.status == 'error':
                     raise ValueError(str(prior.content))
-                problem = '模型未调用 finish_step'
+                problem = f"模型未调用 {target}"
+                repair_state = run.get("repair_state") or {}
                 try:
                     submission = await repair_submission(
-                        model, repair_registry.get("finish_step"), history, emit, problem,
-                        reserve=general.reserve if general else None,
+                        model, repair_registry.get(target), history, emit, problem,
+                        reserve=general.reserve if general else None, state=repair_state,
                     )
                 except (SliceEnded, StepBudgetEnded) as boundary:
                     yield 'execution.boundary', {
                         'action': 'pause' if isinstance(boundary, StepBudgetEnded) else 'yielded',
-                        'repair_pending': True,
+                        'repair_pending': True, 'repair_state': repair_state,
                     }
+                    return
+                if target == "finish_work_unit":
+                    from artorias_server.work.repository import save_submission
+                    save_submission(self.store, run, "complete", submission.model_dump(exclude_defaults=True))
                     return
                 yield 'step.submitted', submission.model_dump()
                 yield 'assistant.final', {'text': submission.final_text}
@@ -298,7 +304,9 @@ class DeepAgentRuntime:
                 ]}
                 return
             if general and child:
-                raise ValueError('子单元缺少 finish_work_unit 交付')
+                async for event in submit_repair(state.values.get('messages', [])):
+                    yield event
+                return
             text=''
             if result:
                 for m in reversed(result.get('messages',[])):

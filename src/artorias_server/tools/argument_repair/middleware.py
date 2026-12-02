@@ -1,4 +1,5 @@
 """Validate before tool execution and repair invalid arguments in one model call."""
+import json
 from dataclasses import replace
 from typing import Annotated, NotRequired, TypedDict
 
@@ -16,6 +17,7 @@ from artorias_server.runtime.model_activity import track_model_request
 from artorias_server.tools.schemas.common import validation_feedback
 
 from .context import repair_messages
+from .feedback import issues_for, validate_reply
 from .registry import InvalidToolArguments
 
 
@@ -33,26 +35,16 @@ class RepairState(AgentState):
 
 
 def submission_error(exc):
-    return validation_feedback(exc) if isinstance(exc, ValidationError) else str(exc)[:1800]
-
-
-def _invalid_fields(error):
-    if isinstance(error, ValidationError):
-        locations = [item["loc"] for item in error.errors(include_input=False)]
-        if all(locations):
-            return {location[0] for location in locations}
-    if isinstance(error, InvalidToolArguments) and error.fields:
-        return set(error.fields)
-    return None
-
-
-def _repair_fields(original, repaired, invalid):
-    if invalid is None:
-        return repaired
-    return {
-        **repaired,
-        **{key: value for key, value in original.items() if key not in invalid},
-    }
+    if not isinstance(exc, ValidationError):
+        return str(exc)[:1800]
+    feedback = validation_feedback(exc)
+    for err in exc.errors(include_input=False, include_url=False):
+        ctx = err.get("ctx", {})
+        if "allowed" in ctx:
+            location = ".".join(map(str, err["loc"]))
+            allowed = json.dumps(ctx["allowed"], ensure_ascii=False)
+            feedback += f"；{location} 可选值 {allowed}"
+    return feedback[:2400]
 
 
 class ToolArgumentRepair(AgentMiddleware):
@@ -109,14 +101,14 @@ class ToolArgumentRepair(AgentMiddleware):
         snapshot = request.state.get("tool_repair_context") or {}
         malformed = snapshot.get("malformed", {})
         original = malformed.get(call["id"], call["args"])
-        invalid = None
+        issues = []
         if call["id"] in malformed:
             problem = "工具参数无法解析为合法 JSON 对象。"
         else:
             try:
                 contract.validate(call["args"])
             except (ValidationError, InvalidToolArguments) as exc:
-                invalid = _invalid_fields(exc)
+                issues = issues_for(exc, original, call["name"])
                 problem = submission_error(exc)
             else:
                 return await handler(request)
@@ -130,7 +122,7 @@ class ToolArgumentRepair(AgentMiddleware):
             None,
         )
         messages = repair_messages(snapshot["messages"], contract.tool, problem,
-                                   call=call, assistant=assistant, original_args=original)
+                                   call=call, assistant=assistant, original_args=original, issues=issues)
         details = {
             "tool": call["name"], "call_id": call["id"],
             "model": getattr(self.model, "model_name", None) or getattr(self.model, "model", None),
@@ -157,16 +149,7 @@ class ToolArgumentRepair(AgentMiddleware):
                 "output_tokens": usage.get("output_tokens"),
                 "output_bytes": result.output_bytes,
             })
-            args = _repair_fields(original, result.data, invalid)
-            try:
-                validated = contract.validate(args)
-            except InvalidToolArguments as exc:
-                # Fixing the schema can uncover a semantic error. Reuse the
-                # same repair response for those fields and validate again.
-                additional = set(exc.fields)
-                if invalid is None or not additional - invalid:
-                    raise
-                validated = contract.validate(_repair_fields(original, result.data, invalid | additional))
+            validated = validate_reply(contract, original, result.data, issues)
         except RequestTooLarge:
             code, detail = "repair_context_too_large", "原模型上下文与修复指令超过请求预算"
         except StructuredOutputError as exc:

@@ -26,6 +26,7 @@ class StructuredResult:
     request_id: str | None
     usage: dict | None
     output_bytes: int
+    raw_output: str = ""
 
 
 def _schema_nodes(schema):
@@ -160,11 +161,23 @@ class StructuredRequest:
                 "provider_request_failed", f"结构化模型请求失败（{type(exc).__name__}）"
             ) from exc
 
-        data = _decode(reply, self.mode, self.schema)
+        raw_output = reply.text
+        if self.mode == "tool":
+            wire_calls = reply.additional_kwargs.get("tool_calls")
+            raw_output = json.dumps(wire_calls or [*reply.tool_calls, *reply.invalid_tool_calls],
+                                    ensure_ascii=False, default=str) if (
+                wire_calls or reply.tool_calls or reply.invalid_tool_calls
+            ) else raw_output
+        try:
+            data = _decode(reply, self.mode, self.schema)
+        except StructuredOutputError as exc:
+            exc.raw = raw_output
+            raise
         return StructuredResult(
             data, self.mode, reply.response_metadata.get("id") or reply.id, reply.usage_metadata,
             len(json.dumps([reply.content, reply.tool_calls, reply.invalid_tool_calls],
                            ensure_ascii=False, default=str).encode()),
+            raw_output,
         )
 
 

@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from artorias_shared.ids import uid
+from artorias_server.model_provider.metadata import initialize_model_metadata
 
 from .migrations import ensure_timestamps, rename_business_tasks
 
@@ -21,6 +22,17 @@ class Store:
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,session TEXT,run TEXT,kind TEXT,payload TEXT, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS event_session ON events(session,seq);
             CREATE INDEX IF NOT EXISTS event_run_seq ON events(session,run,seq);
+            CREATE TABLE IF NOT EXISTS task_plan_failures(
+                id INTEGER PRIMARY KEY,
+                run TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                stage TEXT NOT NULL,
+                raw_output TEXT NOT NULL,
+                errors TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS task_plan_failures_run ON task_plan_failures(run, id);
             CREATE TABLE IF NOT EXISTS context_compactions(
                 session TEXT NOT NULL, thread TEXT NOT NULL, digest TEXT NOT NULL, body TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
@@ -32,6 +44,7 @@ class Store:
             c.executescript((Path(__file__).parents[1]/"work"/"schema.sql").read_text())
         with self.tx() as c:
             rename_business_tasks(c)
+            initialize_model_metadata(c)
 
     @contextmanager
     def tx(self):

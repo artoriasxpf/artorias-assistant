@@ -1,12 +1,12 @@
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator
 
 from .common import SchemaObject, Text
 
 
 class Delivery(SchemaObject):
-    artifact_id: Text = Field(description="当前 step 发布时获得的产物 ID。")
+    artifact_id: Text = Field(description="从本次发布回执复制 artifact_id 或已提交的变更 ID。文件路径、执行 ID 均不能代替。")
     role: Text = Field(description="本次交付内唯一的产物角色，response 为保留角色。")
 
 
@@ -15,7 +15,7 @@ class Milestone(SchemaObject):
     text: Text = Field(description="当前步骤实际取得的阶段成果。")
     evidence_refs: list[Text] = Field(
         default_factory=lambda: ["response"], min_length=1,
-        description="可引用 response、本次声明的交付或当前 step 已结束的执行 ID。",
+        description="省略即引用 response。显式填本次声明的交付 ID 或本步已结束的执行 ID，自然语言说明写入 text。",
     )
 
 
@@ -25,13 +25,13 @@ class Blocker(SchemaObject):
     text: Text = Field(description="阻塞原因或解除说明。")
     evidence_refs: list[Text] = Field(
         default_factory=lambda: ["response"], min_length=1,
-        description="可引用 response、本次声明的交付或当前 step 已结束的执行 ID。",
+        description="省略即引用 response。显式填本次声明的交付 ID 或本步已结束的执行 ID，自然语言说明写入 text。",
     )
 
 
 class Claim(SchemaObject):
     id: Text = Field(description="本 step 适用的 criterion ID，使用执行上下文给出的标识。")
-    claim: Literal["met", "partial", "unmet"] = Field(description="根据实际证据选择达成、部分达成或未达成。")
+    claim: Literal["met", "partial", "unmet"] = Field(description="本项标准的自评，与整步状态分别判断。step 部分交付时某项仍可 met；用户审阅项仍须用户确认。")
     reason: Text = Field(description="基于实际交付和已知工具结果说明自评理由。")
     artifact_id: Text | None = Field(default=None, description="显式要求审阅文件时引用已发布的交付 ID。")
 
@@ -57,11 +57,12 @@ class FinishStep(SchemaObject):
     )
     criterion_claims: list[Claim] = Field(
         default_factory=list, max_length=60,
-        description="逐条提交本 step 适用的必选标准及 local_reviews 的自评。存在适用标准时遗漏会阻止交付。",
+        description="有 criterion_refs 时覆盖全部指定项，否则覆盖快照的全部必选标准；另加必选 local_reviews。每个 ID 仅一次，使用运行时 required_ids、allowed_ids。",
     )
 
-    @model_validator(mode="after")
-    def check_text(self):
-        if not self.final_text.strip():
+    @field_validator("final_text")
+    @classmethod
+    def check_text(cls, value):
+        if not value.strip():
             raise ValueError("final_text 不能为空白")
-        return self
+        return value

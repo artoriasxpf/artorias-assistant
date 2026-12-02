@@ -1,3 +1,4 @@
+from task_fixtures import PlannerModelStub
 from task_fixtures import plan_item, submission, finish_message
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import asyncio
@@ -21,11 +22,12 @@ def test_invalid_criterion_references_are_logged_after_rollback(tmp_path, caplog
 
     db, run = setup(tmp_path)
     item = plan_item(key='read-docs', goal='读取文档', criteria=['完成目录摘要'])
+    plan = Plan(kind='tasks', items=[item])
     item.step_spec.criterion_refs = ['C1', 'C99']
     item.step_spec.local_reviews = {'C1': Criterion(text='另一个标准')}
 
     async def planner(_):
-        return Plan(kind='tasks', items=[item])
+        return plan
 
     runtime = TaskRuntime(tmp_path, db, engine=object(), planner=planner)
     asyncio.run(Scheduler(db, runtime).execute(run))
@@ -98,7 +100,7 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
         AIMessage(content='',tool_calls=[{'name':'project_write','args':{'path':'b.txt','content':'B'},'id':'b','type':'tool_call'}]),
         finish_message('B written'),
         AIMessage(content='已写入 a.txt 和 b.txt。')]))
-    monkeypatch.setattr(module,'create_model',lambda:model)
+    monkeypatch.setattr(module,'create_model',lambda **_: model)
     db,r=setup(tmp_path)
     async def planner(payload):return Plan(kind='tasks',items=[plan_item(key='a',goal='写 A'),plan_item(key='b',goal='写 B',depends_on=['a'])])
     from artorias_local_app.bootstrap import create_engine
@@ -134,14 +136,14 @@ def test_planner_retries_null_patch_with_field_feedback(tmp_path, monkeypatch):
         '{"kind":"tasks","items":[{"key":"a","initial_requirements":{"goal":"example"},"step_spec":{"goal":"example"},"task_patch":{"operations":[]}}]}',
     ])
 
-    class Model:
+    class Model(PlannerModelStub):
         structured_output_mode = "json_object"
 
         async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return AIMessage(content=next(replies))
 
-    monkeypatch.setattr(module,'create_model',Model)
+    monkeypatch.setattr(module,'create_model',lambda **_: Model())
     plan=asyncio.run(module.TaskPlanner(db).plan(run,[]))
     assert plan.items[0].task_patch.operations==[]
     assert len(calls)==2
@@ -165,14 +167,14 @@ def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
         '"task_patch":{"expected_revision":"1","unexpected":true}}]}',
     ])
 
-    class Model:
+    class Model(PlannerModelStub):
         structured_output_mode = "json_object"
 
         async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return AIMessage(content=next(replies))
 
-    monkeypatch.setattr(module,'create_model',Model)
+    monkeypatch.setattr(module,'create_model',lambda **_: Model())
     asyncio.run(Scheduler(db,TaskRuntime(tmp_path,db,engine=object())).execute(run))
     assert len(calls)==2
     assert '必须返回有效的 JSON 对象' in calls[1][0]['content']
@@ -183,16 +185,23 @@ def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
     error=json.loads(event['payload'])['error']
     assert 'items[0].task_patch.expected_revision' in error
     assert 'items[0].task_patch.unexpected' in error
+    failures = db.query('SELECT stage,raw_output,errors FROM task_plan_failures WHERE run=? ORDER BY id', (run['id'],))
+    assert [failure['stage'] for failure in failures] == ['structured_output', 'plan_validation']
+    assert failures[0]['raw_output'] == 'not-json'
+    assert json.loads(failures[0]['errors'])['code'] == 'invalid_structured_json'
+    assert 'unexpected' in failures[1]['raw_output']
 
 
 def test_deepseek_planner_requests_json_and_retries_blank_content(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
     from artorias_server.model_provider.deepseek import DeepSeekChatModel
+    from artorias_server.model_provider.factory import create_model
+    from artorias_server.model_provider.settings import ModelSettings
     from artorias_server.tasks import planner as module
 
     db, run = setup(tmp_path)
-    model = DeepSeekChatModel(model='deepseek-flash', api_key='test-key',
-                              base_url='https://api.deepseek.com')
+    model = create_model(ModelSettings('deepseek', 'deepseek-flash', 'test-key',
+                                       'https://api.deepseek.com'), store=db)
     replies = iter([
         AIMessage(content='   ', response_metadata={'finish_reason': 'stop'}),
         AIMessage(content='{"kind":"clarify","question":"要处理哪个目录？"}'),
@@ -204,7 +213,7 @@ def test_deepseek_planner_requests_json_and_retries_blank_content(tmp_path, monk
         return next(replies)
 
     monkeypatch.setattr(DeepSeekChatModel, 'ainvoke', invoke)
-    monkeypatch.setattr(module, 'create_model', lambda: model)
+    monkeypatch.setattr(module, 'create_model', lambda **_: model)
     assert asyncio.run(module.TaskPlanner(db).plan(run, [])).kind == 'clarify'
     assert [kwargs['response_format'] for _, kwargs in calls] == [{'type': 'json_object'}] * 2
     assert '模型返回的正文为空' in calls[1][0][0]['content']
@@ -221,14 +230,14 @@ def test_planner_accepts_single_fenced_json_and_reports_truncation(tmp_path, mon
         AIMessage(content='规划如下\n```json\n{"kind":"chat"}\n```\n'),
     ])
 
-    class Model:
+    class Model(PlannerModelStub):
         structured_output_mode = "json_object"
 
         async def ainvoke(self, messages, **kwargs):
             calls.append(messages)
             return next(replies)
 
-    monkeypatch.setattr(module, 'create_model', Model)
+    monkeypatch.setattr(module, 'create_model', lambda **_: Model())
     assert asyncio.run(module.TaskPlanner(db).plan(run, [])).kind == 'chat'
     assert '模型输出达到长度上限' in calls[1][0]['content']
     assert len(calls) == 2
@@ -249,7 +258,7 @@ def test_single_step_internal_references_are_composed_for_user(tmp_path, monkeyp
         finish_message(draft),
         AIMessage(content='方案按回合保存执行状态，恢复时可避免重复执行。'),
     ]))
-    monkeypatch.setattr(module, 'create_model', lambda: model)
+    monkeypatch.setattr(module, 'create_model', lambda **_: model)
     db, run = setup(tmp_path)
 
     async def planner(_):

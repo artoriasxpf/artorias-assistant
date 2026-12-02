@@ -245,7 +245,7 @@ def test_real_agent_authorization_resume(tmp_path,monkeypatch,decision):
         finish_message('done'),
     ]
     model=Model(disable_streaming=True,messages=iter(replies))
-    monkeypatch.setattr(runtime,'create_model',lambda:model)
+    monkeypatch.setattr(runtime,'create_model',lambda **_: model)
     db.submit(sid,'create external file','1');run=db.claim()
     from artorias_local_app.bootstrap import create_engine
     async def planner(_):return Plan(kind='tasks',items=[plan_item(key='write',goal='create external file')])

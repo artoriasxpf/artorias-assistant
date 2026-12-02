@@ -17,8 +17,8 @@ class TaskRuntime:
         self.store=store;self.repo=TaskRepository(store,text_index=text_index);self.context=ContextBuilder(self.repo)
         self.engine=engine or DeepAgentRuntime(data,store);self.planner=planner
         self.task_planner = TaskPlanner(store, planner)
-    async def plan(self, run, candidates):
-        return await self.task_planner.plan(run, candidates)
+    async def plan(self, run, candidates, *, install=None):
+        return await self.task_planner.plan(run, candidates, install=install)
 
     async def execute(self, run):
         stored=self.store.query('SELECT plan FROM task_plans WHERE run=?',(run['id'],))
@@ -29,7 +29,7 @@ class TaskRuntime:
             plan = Plan.model_validate(saved_plan)
         else:
             candidates=await asyncio.to_thread(self.repo.candidates, run['session'], run['input'])
-            plan=self.repo.install(run,await self.plan(run,candidates),candidates)
+            plan=await self.plan(run,candidates,install=self.repo.install)
             yield 'task.plan',plan.model_dump()
             # Surface the requirements patches that actually took effect: the plan
             # only carries intent, the step rows carry the applied revisions.

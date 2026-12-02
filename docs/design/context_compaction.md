@@ -47,13 +47,15 @@
 
 ## 4. 预算与触发算法
 
-计量对象是最终候选请求，包括系统块、历史消息、工具参数定义、修复或摘要请求的响应 schema，以及 provider 消息封装开销。模型窗口、端点最大输入、最大输出均由 provider profile 提供。保留此次调用实际请求的输出上限和估算余量。采用 provider 对应的计数器或经 usage 校准的保守估算，记录估算方式。中文、JSON、代码分别做样本校准。禁止用固定 KB/token 比率认定请求安全。
+计量对象是最终候选请求，包括系统块、历史消息、工具参数定义、修复或摘要请求的响应 schema，以及 provider 消息封装开销。模型目录必须提供窗口和最大输出。输入预检和实际请求使用同一个输出预算。采用 provider 对应的计数器或经 usage 校准的保守估算，记录估算方式。中文、JSON、代码分别做样本校准。禁止用固定 KB/token 比率认定请求安全。
 
-    token_cap = min(模型上下文窗口 - 本次预留输出 - 安全余量, 端点输入上限, 产品输入上限)
-    byte_cap  = ARTORIAS_REQUEST_MAX_BYTES
-    pressure  = max(估算输入 tokens / token_cap, 序列化输入 bytes / byte_cap)
+    output_budget = min(floor(模型总窗口 * 0.15), 模型最大输出)
+    safety = max(512, floor(模型总窗口 * 0.02))
+    token_cap = min(模型总窗口 - output_budget - safety, 已配置的输入上限)
+    warning_tokens = floor(token_cap * 0.80)
+    target_tokens = floor(token_cap * 0.65)
 
-可选上限缺省时从 min 中省略。token_cap 必须为正。首版保留 160000 字节默认产品上限，其作用是控制单请求体量，即使模型窗口很大也独立生效；沿用应用层序列化口径，并单独预留 provider 封装误差。建议初始高水位 0.80、压缩目标 0.65、硬限 1.00，均可配置。这些是工程起点，不是模型特性。例：可用输入 100000 tokens，估算 35000 tokens、132000 字节，压力为 82.5%，由字节指标触发。
+模型未登记或缺少任一字段时，返回 `model_metadata_missing`，由使用方补全目录。请求实际输入 token 由本地估算器统计。网关可另外配置传输层字节上限。高水位 0.80 和目标 0.65 均可配置。
 
 1. **每次即将请求模型时**投影全文并计量。低于高水位直接发送。工具刚返回、审批恢复或切换模型后都重新计量。
 2. 达到高水位，先做确定性折叠，再计量。若未降到目标且有足够长的已完成历史，尝试一次语义压缩。最近已压过且无新可处理回合时跳过重复摘要。
@@ -186,6 +188,10 @@ flowchart TD
 
 工具调用的原始消息保存在已有 checkpoint。当前 `context_history_read` 支持本 thread 的 `project_read` 和 `project_read_many` 结果，回读时检查当前读取权限。批量回读要通过其中所有路径的权限检查。历史已过期或当前无权限时返回 unavailable。模型摘要按 session、thread、策略版本和源内容摘要复用，已提交结果不可覆盖。
 
-本版使用保守的 UTF-8 字节数估算 token，字节上限仍独立生效。对无可靠上下文元数据的模型，设置 `ARTORIAS_CONTEXT_WINDOW_TOKENS` 和 `ARTORIAS_CONTEXT_MAX_INPUT_TOKENS`。预算、高低水位及模式的配置见 `.env.example`。旧 task 快照、已有交付回读协议和用户原文继续适用。
+`model_metadata` 按 provider 和 API 模型 ID 保存窗口、最大输出及可扩展的 JSON 能力。启动时幂等初始化 DeepSeek Pro、Flash 和旧 Flash 别名。推理档位、结构化输出和 prompt cache 是能力描述，当前预算同时读取窗口和最大输出。
+
+`model_provider.tokens.count_input_tokens` 在本地对请求做分段估算，纳入系统提示、工具定义、结构化输出声明和消息协议开销。设置 `ARTORIAS_CONTEXT_MAX_INPUT_TOKENS` 可额外限制输入。字节仅供观测，除非显式设置 `ARTORIAS_CONTEXT_TRANSPORT_MAX_BYTES`。预算、高低水位及模式的配置见 `.env.example`。旧 task 快照、已有交付回读协议和用户原文继续适用。
+
+新模型先通过 `ModelMetadataRepository.upsert(ModelMetadata(...))` 登记厂商确认的 `context_window_tokens` 和 `max_output_tokens`，然后将配置指向对应的 provider 和模型 ID。模型适配器将计算后的输出预算写入请求。Anthropic 和 DeepSeek Chat Completions 使用 `max_tokens`，OpenAI Chat Completions 使用 `max_completion_tokens`。
 
 设计中的通用历史归档表和摘要 head、跨批滚动合成、按业务约束 ID 对 task/step/unit 的统一渲染，以及 provider 拒绝后的自动重发仍属于后续增强。当前阶段通过 checkpoint 保留原文，并按可验证的源内容复用摘要。

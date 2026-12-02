@@ -14,11 +14,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from artorias_shared.workspace import ConnectorUnavailable
 
+from artorias_server.model_provider.metadata import limits_for_model
 from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
+from artorias_server.model_provider.tokens import count_input_tokens
 
 from .budget import (PRESERVE_TOOL_RESULT, ModelBudgetBoundary, RequestTooLarge,
                      ProtectedToolResultTooLarge,
-                     _batch_note, _compact_result, _completed_batches, _request_limit, _size)
+                     _batch_note, _compact_result, _completed_batches, _size)
 from .model_activity import track_model_request
 
 
@@ -60,31 +62,32 @@ def _watermarks():
 
 
 def usage(messages, envelope, model):
-    # Count the adapter envelope and use serialized UTF-8 bytes as a conservative
-    # token estimate for supported text transports without a local tokenizer.
-    payload = {**envelope, 'messages': [
-        item.model_dump(exclude={'artifact', 'usage_metadata', 'response_metadata'})
-        if isinstance(item, BaseModel) else item for item in messages
-    ]}
-    size = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str).encode())
-    tokens = size + 256
-    profile = getattr(model, 'profile', None) or {}
-    window = int(os.getenv('ARTORIAS_CONTEXT_WINDOW_TOKENS') or profile.get('max_input_tokens') or 0)
+    limits = limits_for_model(model)
+    count = count_input_tokens(messages, envelope)
+    token_cap = limits.input
     input_limit = int(os.getenv('ARTORIAS_CONTEXT_MAX_INPUT_TOKENS', '0'))
-    settings = envelope.get('model_settings') or envelope
-    output = int(settings.get('max_tokens') or settings.get('max_completion_tokens')
-                 or settings.get('max_output_tokens') or getattr(model, 'max_tokens', None)
-                 or getattr(model, 'max_completion_tokens', None)
-                 or os.getenv('ARTORIAS_CONTEXT_OUTPUT_RESERVE', '4096'))
-    limits = [limit for limit in (input_limit, profile.get('max_input_tokens')) if limit]
-    if window:
-        limits.append(window - output - 512)
-    token_cap = min(limits, default=None)
-    pressure = max(size / _request_limit(), 0 if token_cap is None else (
-        tokens / token_cap if token_cap > 0 else float('inf')
-    ))
-    return {'request_bytes': size, 'estimated_input_tokens': tokens,
-            'token_cap': token_cap, 'pressure': pressure}
+    if input_limit:
+        token_cap = min(token_cap, input_limit)
+
+    high, target = _watermarks()
+    warning_tokens = int(token_cap * high)
+    target_tokens = int(token_cap * target)
+    byte_cap = int(os.getenv('ARTORIAS_CONTEXT_TRANSPORT_MAX_BYTES', '0'))
+    pressure = count.tokens / token_cap if token_cap > 0 else float('inf')
+    if byte_cap:
+        pressure = max(pressure, count.request_bytes / byte_cap)
+    return {
+        'request_bytes': count.request_bytes,
+        'estimated_input_tokens': count.tokens,
+        'token_count_method': count.method,
+        'context_window_tokens': limits.window,
+        'output_reserve_tokens': limits.output,
+        'token_cap': token_cap,
+        'warning_tokens': warning_tokens,
+        'target_tokens': target_tokens,
+        'pressure': pressure,
+        'should_compact': count.tokens >= warning_tokens or pressure > 1,
+    }
 
 
 def check_request(messages, envelope, model):
@@ -95,7 +98,8 @@ def check_request(messages, envelope, model):
         ) else RequestTooLarge
         raise error_type(
             f"context_budget_exceeded: {metrics['request_bytes']} bytes, "
-            f"{metrics['estimated_input_tokens']} estimated tokens. 缩小输入或读取范围。"
+            f"{metrics['estimated_input_tokens']} estimated tokens, "
+            f"input budget {metrics['token_cap']}. 缩小输入或读取范围。"
         )
     return metrics
 
@@ -160,7 +164,7 @@ def _trim_task_history(messages):
 
 
 def project(messages, envelope, model, *, allow_history=False, summary=None, mode='deterministic'):
-    if mode == 'off' or usage(messages, envelope, model)['pressure'] < _watermarks()[0]:
+    if mode == 'off' or not usage(messages, envelope, model)['should_compact']:
         return messages
     groups = list(_old_groups(messages))
     notes = [(start, stop, _note(messages, start, stop, allow_history)) for start, stop in groups]
@@ -345,9 +349,8 @@ class ContextCompaction(AgentMiddleware):
         before = usage(request.messages, envelope, request.model)
         messages = project(request.messages, envelope, request.model,
                            allow_history=self.allow_history, mode=self.mode)
-        high, target = _watermarks()
-        if self.mode == 'hybrid' and before['pressure'] >= high and (
-                usage(messages, envelope, request.model)['pressure'] > target
+        if self.mode == 'hybrid' and before['should_compact'] and (
+                usage(messages, envelope, request.model)['estimated_input_tokens'] > before['target_tokens']
                 or not any(isinstance(m, HumanMessage) and '程序生成的历史工具调用摘录' in str(m.content)
                            for m in messages)):
             summary = await self._summary(request.messages, request.model)
