@@ -67,10 +67,13 @@ class EvidenceRef(BaseModel):
 
     kind: Literal[
         'file', 'tool_result', 'execution', 'artifact', 'change', 'message', 'external', 'other',
-    ] = Field(default='other', description='引用类型。message 也可引用历史任务结果。')
+    ] = Field(default='other', description='按实际来源选择引用类型，其他可定位来源用 other。')
     ref: str = Field(
         min_length=1, max_length=500,
-        description='实际可定位的引用，例如文件路径与行号、工具调用 ID、执行 ID、产物 ID 或 URL。',
+        description='按 kind 填可定位的引用。file 用文件路径和可用行号，tool_result 用对应工具调用的 call_id。'
+                    'execution 从执行回执复制 execution_id，artifact 从产物记录复制 artifact_id，'
+                    'change 从变更回执复制 change_id。message 用消息标识或上下文中的历史任务结果引用，'
+                    'external 用实际来源 URL。不要混用 ID 或用自然语言代替引用，说明写入 note。',
     )
     note: str = Field(default='', max_length=240, description='说明该引用支持的结论或供下游复用的用途。')
 
@@ -86,15 +89,18 @@ class FinishWorkUnit(BaseModel):
     result: str = Field(
         min_length=1, max_length=16000,
         description='必填。提供独立可用的交接内容，回应本单元的 goal 和 output。'
-                    '下游默认只预览前 1200 字符，把主要结论、产物位置和关键缺口放在开头，不能只写“见 evidence”。受阻时说明已尝试什么、原因和后续所需条件。',
+                    '下游默认只预览前 1200 字符，把主要结论、产物位置和关键缺口放在开头，不能只写“见 evidence”。'
+                    '受阻时说明已尝试什么、原因和后续所需条件。使用 result 交接，final_text 属于 finish_step。',
     )
     outcome: Literal['completed', 'partial', 'blocked'] = Field(
         default='completed',
         description='建议显式选择。completed 已达到交付目标，partial 有有效结果但未全部完成，'
-                    'blocked 缺少继续执行的条件。三种状态均结束本单元并允许下游继续；blocked 不会自动等待或重试。省略时为 completed。',
+                    'blocked 缺少继续执行的条件。三种状态均结束本单元并允许下游继续；blocked 不会自动等待或重试。'
+                    '省略时为 completed。部分完成或受阻时应显式填写。step_outcome 属于 finish_step。',
     )
     evidence: list[EvidenceRef] = Field(
-        default_factory=list, max_length=8, description='下游可核对或复用的来源、工具结果和产物引用。',
+        default_factory=list, max_length=8,
+        description='可选。提供下游需要核对结论或复用产出的来源引用，按每项实际来源填写 kind 和 ref。',
     )
     covered: list[WorkUnitDetail] = Field(
         default_factory=list, max_length=8, description='本单元实际检查、读取、执行、修改或比较的范围。',

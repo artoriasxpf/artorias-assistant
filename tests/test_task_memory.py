@@ -207,3 +207,53 @@ def test_finish_step_can_reference_only_its_own_execution_receipt(tmp_path):
     submission.blocker_changes[0].evidence_refs = ["exec_other"]
     with pytest.raises(ValueError, match="exec_other"):
         resolve(store, run, step, submission)
+
+
+def test_finish_step_can_cite_file_evidence_without_deliveries(tmp_path):
+    from hashlib import sha256
+
+    from artorias_server.storage.executions import ExecutionRepository
+    from artorias_server.tasks.verification import resolve
+    from artorias_server.tools.schemas.step import FinishStep
+
+    store = Store(tmp_path / "app.sqlite")
+    executions = ExecutionRepository(store)
+    run = {"id": "run", "session": "session"}
+    step = {
+        "key": "step", "task": "task",
+        "scope": json.dumps({"step_spec": {"local_reviews": {}, "criterion_refs": []}}),
+        "effective_requirements": json.dumps({"criteria": {}}),
+    }
+    report = b"report"
+    version = sha256(report).hexdigest()
+    (tmp_path / version).write_bytes(report)
+    with store.tx() as db:
+        db.execute("CREATE TABLE workspace_operations(id TEXT, run TEXT, session TEXT, status TEXT, path TEXT, after_hash TEXT)")
+        db.execute("CREATE TABLE resource_changes(change_id TEXT, task_id TEXT, blob_root TEXT)")
+        db.execute("INSERT INTO workspace_operations VALUES('change','run','session','committed','report.md',?)", (version,))
+        db.execute("INSERT INTO resource_changes VALUES('change','task',?)", (str(tmp_path),))
+
+    eid, aid = "exec_current", "exec_current_0"
+    executions.install({"id": eid, "context": {
+        "session": "session", "run": "run", "task": "task", "step": "step", "call": "call",
+    }, "request_hash": eid})
+    artifact = tmp_path / "executions" / eid / "artifacts" / aid
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(report)
+    receipt = {"execution_status": "succeeded",
+               "artifacts": [{"id": aid, "action": "write", "sha256": version, "path": "report.md"}],
+               "published": [{"artifact_id": aid, "change_id": "change"}]}
+    executions.save(eid, "completed", receipt)
+
+    submission = FinishStep(step_outcome="completed", final_text="已生成报告", milestones=[
+        {"key": "report", "text": "报告已写入并发布", "evidence_refs": ["change", aid, eid]},
+    ])
+    evidence, _, _ = resolve(store, run, step, submission)
+    assert not submission.deliveries
+    assert evidence["change"]["version"] == evidence[aid]["version"] == version
+    assert evidence[aid]["change_id"] == "change"
+    assert evidence[eid]["execution_status"] == "succeeded"
+
+    executions.save(eid, "completed", {**receipt, "published": []})
+    with pytest.raises(ValueError, match=aid):
+        resolve(store, run, step, submission)

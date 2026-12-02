@@ -136,14 +136,14 @@ class Execution(AgentMiddleware):
             save_submission(self.store, self.run, 'plan', proposal.model_dump())
             return '工作计划已保存'
 
-        @tool(args_schema=FinishWorkUnit, description=(
-            '结束当前子单元并保存交付，供依赖单元和 root 汇总使用。请单独调用。'
-            '必须提供非空字符串 result，写明针对本单元 goal 和 output 的实际产出。'
-            '建议显式填写 outcome。部分完成或受阻时，在 result 开头写清主要缺口和下游可用的信息。'
-            '可用 evidence、covered、not_covered、assumptions 和 blockers 补充交接。'
-            '最小有效参数为 {"result":"本单元的实际产出"}。'
-        ))
+        @tool(args_schema=FinishWorkUnit)
         def finish_work_unit(**kwargs):
+            """Submit the current child unit's result for its dependents and the final synthesis.
+
+            Use this when the child unit has finished its assigned work or has reached a point where
+            it cannot make further progress. You must call this tool on its own before ending the
+            child unit, even when the result is partial or blocked.
+            """
             submission = FinishWorkUnit.model_validate(kwargs)
             save_submission(self.store, self.run, 'complete', submission.model_dump(exclude_defaults=True))
             return '已记录单元结果'

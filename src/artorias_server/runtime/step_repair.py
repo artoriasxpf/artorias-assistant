@@ -1,5 +1,4 @@
 """Recover a step that reached the end of the graph without a step or unit submission."""
-from langchain_core.messages import HumanMessage
 from pydantic import ValidationError
 
 from artorias_server.tools.argument_repair.feedback import issues_for, merge_arguments
@@ -25,14 +24,8 @@ async def repair_submission(model, contract, history, emit, problem, *, reserve=
     candidate = state.get("candidate")
     issues = state.get("issues", [])
     problem = state.get("problem", problem)
-    guidance = ("根据历史完成缺失的本步交付。所有 step_outcome 都必须提交非空 final_text。"
-                "没有足够证据的标准用 partial 或 unmet 并解释。" if name == "finish_step" else
-                "根据本子单元的历史向下游交接。result 必填；覆盖不足或受阻时说明有效结论与缺口。")
     for attempt in range(state.get("attempts", 0), MAX_REPAIRS):
         messages = repair_messages(history, contract.tool, problem, original_args=candidate, issues=issues)
-        messages[-1] = HumanMessage(content=(
-            guidance + "\n" + str(messages[-1].content)
-        ))
         try:
             request = prepare_structured(
                 model, messages=messages, schema=schema, schema_name=contract.schema.__name__,

@@ -21,6 +21,45 @@ def claim_scope(spec, rules):
     }
 
 
+def _file_evidence(store, run, step, requested, tables, executions):
+    candidates = set()
+    evidence = {}
+    if {"resource_changes", "workspace_operations"} <= tables:
+        changes = store.query(
+            """SELECT o.id,o.path,o.after_hash,r.blob_root FROM workspace_operations o
+               JOIN resource_changes r ON r.change_id=o.id
+               WHERE o.run=? AND o.session=? AND r.task_id=? AND o.status='committed'
+               AND o.after_hash IS NOT NULL""", (run["id"], run["session"], step["task"]))
+        for change in changes:
+            cid = change["id"]
+            candidates.add(cid)
+            if cid in requested:
+                blob = Path(change["blob_root"]) / change["after_hash"]
+                if hashlib.sha256(blob.read_bytes()).hexdigest() != change["after_hash"]:
+                    raise ValueError("Workspace blob changed")
+                evidence[cid] = dict(artifact_id=cid, change_id=cid,
+                                     version=change["after_hash"], path=change["path"])
+
+    for row, execution in executions:
+        if row["status"] != "completed":
+            continue
+        published = {p["artifact_id"]: p for p in execution.get("published", [])}
+        for item in execution.get("artifacts", []):
+            aid = item["id"]
+            if aid not in published or item["action"] != "write":
+                continue
+            candidates.add(aid)
+            if aid in requested:
+                path = Path(store.path).parent / "executions" / row["id"] / "artifacts" / aid
+                if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+                    raise ValueError("Artifact content changed")
+                evidence[aid] = dict(
+                    artifact_id=aid, version=item["sha256"], path=item["path"],
+                    execution_id=row["id"], change_id=published[aid]["change_id"],
+                )
+    return evidence, candidates
+
+
 def resolve(store, run, step, result):
     evidence = {
         "response": {
@@ -29,75 +68,42 @@ def resolve(store, run, step, result):
             "role": "response",
         }
     }
+    delivery_ids = {delivery.artifact_id for delivery in result.deliveries}
+    references = {
+        ref
+        for entry in [*result.milestones, *result.blocker_changes]
+        for ref in entry.evidence_refs
+    }
     published_ids = set()
-    if result.deliveries:
-        tables = {
-            t["name"]
-            for t in store.query("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        if {"resource_changes", "workspace_operations"} <= tables:
-            changes = store.query(
-                """SELECT o.id,o.path,o.after_hash,r.blob_root FROM workspace_operations o
-                   JOIN resource_changes r ON r.change_id=o.id
-                   WHERE o.run=? AND o.session=? AND r.task_id=? AND o.status='committed'
-                   AND o.after_hash IS NOT NULL""", (run["id"], run["session"], step["task"]))
-            by_id = {change["id"]: change for change in changes}
-            published_ids.update(by_id)
-            for delivery in result.deliveries:
-                change = by_id.get(delivery.artifact_id)
-                if change:
-                    blob = Path(change["blob_root"]) / change["after_hash"]
-                    if (
-                        hashlib.sha256(blob.read_bytes()).hexdigest()
-                        != change["after_hash"]
-                    ):
-                        raise ValueError("Workspace blob changed")
-                    evidence[delivery.artifact_id] = dict(
-                        artifact_id=delivery.artifact_id,
-                        role=delivery.role,
-                        version=change["after_hash"],
-                        path=change["path"],
-                        change_id=delivery.artifact_id,
-                    )
-        rows = (
-            store.query(
-                """SELECT id,result FROM python_executions WHERE session_id=? AND run_id=?
-            AND task_id=? AND task_step_id=? AND status='completed' """,
+    allowed_refs = set(evidence)
+    requested = (delivery_ids | references) - evidence.keys()
+    if requested:
+        tables = {row["name"] for row in store.query("SELECT name FROM sqlite_master WHERE type='table'")}
+        executions = []
+        if "python_executions" in tables:
+            rows = store.query(
+                """SELECT id,status,result FROM python_executions WHERE session_id=? AND run_id=?
+                   AND task_id=? AND task_step_id=?""",
                 (run["session"], run["id"], step["task"], step["key"]),
             )
-            if "python_executions" in tables
-            else []
-        )
-        for row in rows:
-            execution = json.loads(row["result"])
-            published = {p["artifact_id"]: p for p in execution.get("published", [])}
-            for item in execution.get("artifacts", []):
-                aid = item["id"]
-                if aid not in published or item["action"] != "write":
-                    continue
-                published_ids.add(aid)
-                for delivery in result.deliveries:
-                    if delivery.artifact_id == aid:
-                        path = (
-                            Path(store.path).parent
-                            / "executions"
-                            / row["id"]
-                            / "artifacts"
-                            / aid
-                        )
-                        if (
-                            hashlib.sha256(path.read_bytes()).hexdigest()
-                            != item["sha256"]
-                        ):
-                            raise ValueError("Artifact content changed")
-                        evidence[aid] = dict(
-                            artifact_id=aid,
-                            version=item["sha256"],
-                            role=delivery.role,
-                            path=item["path"],
-                            execution_id=row["id"],
-                            change_id=published[aid]["change_id"],
-                        )
+            executions = [(row, json.loads(row["result"]) if row["result"] else {}) for row in rows]
+        files, published_ids = _file_evidence(store, run, step, requested, tables, executions)
+        evidence.update(files)
+        allowed_refs.update(published_ids)
+        for row, receipt in executions:
+            status = receipt.get("execution_status")
+            if status in ("succeeded", "failed", "timed_out"):
+                eid = row["id"]
+                allowed_refs.add(eid)
+                if eid in references and eid not in evidence:
+                    evidence[eid] = {
+                        "role": "execution",
+                        "execution_id": eid,
+                        "execution_status": status,
+                        "exit_code": receipt.get("exit_code"),
+                        "version": digest(row["result"]),
+                    }
+
     issues = []
     roles, delivery_refs = set(), set()
     for i, delivery in enumerate(result.deliveries):
@@ -114,45 +120,17 @@ def resolve(store, run, step, result):
                                       actual=role, item=aid))
         roles.add(role)
         delivery_refs.add(aid)
+        if aid in published_ids:
+            evidence[aid]["role"] = role
     spec = json.loads(step["scope"])["step_spec"]
     rules = json.loads(step["effective_requirements"])["criteria"]
     local = spec["local_reviews"]
-    references = {
-        ref
-        for entry in [*result.milestones, *result.blocker_changes]
-        for ref in entry.evidence_refs
-    }
-    allowed_refs = set(evidence)
-    missing_refs = references - evidence.keys()
-    if missing_refs and store.query(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='python_executions'"
-    ):
-        # An execution receipt can support a milestone or blocker update even
-        # when the script produced no file to declare as a delivery.
-        receipts = store.query(
-            """SELECT id,result FROM python_executions WHERE session_id=? AND run_id=?
-               AND task_id=? AND task_step_id=?""",
-            (run["session"], run["id"], step["task"], step["key"]))
-        for row in receipts:
-            receipt = json.loads(row["result"]) if row["result"] else {}
-            status = receipt.get("execution_status")
-            if status in ("succeeded", "failed", "timed_out"):
-                allowed_refs.add(row["id"])
-                if row["id"] not in missing_refs:
-                    continue
-                evidence[row["id"]] = {
-                    "role": "execution",
-                    "execution_id": row["id"],
-                    "execution_status": status,
-                    "exit_code": receipt.get("exit_code"),
-                    "version": digest(row["result"]),
-                }
     for group in ("milestones", "blocker_changes"):
         for i, entry in enumerate(getattr(result, group)):
             for j, ref in enumerate(entry.evidence_refs):
                 if ref not in evidence:
                     issues.append(field_issue((group, i, "evidence_refs", j), "unknown_evidence",
-                        "正文用 response，产物用已声明 ID，执行用本步已结束的回执 ID。自然语言写入 text。",
+                        "正文用 response，也可直接引用本次已提交的写入变更 ID、已发布的产物 ID 或本步已结束的执行回执 ID。自然语言写入 text。",
                         actual=ref, allowed=allowed_refs, item=entry.key if group == "milestones" else entry.id))
 
     valid_deliveries = published_ids & delivery_refs

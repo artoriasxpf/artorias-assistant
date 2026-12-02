@@ -227,6 +227,7 @@ def deliver_result(c, search, run, step, result, evidence, verdicts):
         (SELECT assessment_id FROM task_review_requests WHERE state='pending'))""",
         (run["id"], step["key"]),
     )
+    delivery_ids = {"response", *(item.artifact_id for item in result.deliveries)}
     envelope = dict(
         schema_version=2,
         step_ref=ref,
@@ -234,13 +235,17 @@ def deliver_result(c, search, run, step, result, evidence, verdicts):
         applied_revision=step["applied_revision"],
         submitted=submitted,
         final_hash=digest(result.final_text),
-        verified_deliveries={key: value for key, value in evidence.items() if "artifact_id" in value},
+        verified_deliveries={key: evidence[key] for key in sorted(delivery_ids)},
         initial_assessment_ids=assessment_ids,
         merge_status="applied" if applicable else "historical_only",
     )
     execution_refs = {key: value for key, value in evidence.items() if "artifact_id" not in value}
     if execution_refs:
         envelope["verified_executions"] = execution_refs
+    file_refs = {key: value for key, value in evidence.items()
+                 if "artifact_id" in value and key not in delivery_ids}
+    if file_refs:
+        envelope["verified_file_evidence"] = file_refs
     c.execute(
         "UPDATE task_steps SET status='delivered',result=?,result_json=? WHERE run=? AND key=?",
         (result.final_text, dump(envelope), run["id"], step["key"]),

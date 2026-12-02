@@ -304,6 +304,7 @@ def test_root_plan_review_counts_distinct_read_rounds(tmp_path):
 
 
 def test_finish_work_unit_schema_and_handoff(tmp_path):
+    submission_tools = set()
     estimate = {
         'result': '预计成本 120 元，税费尚未确认',
         'outcome': 'partial',
@@ -330,6 +331,12 @@ def test_finish_work_unit_schema_and_handoff(tmp_path):
             return self
 
         def _generate(self, messages, *args, **kwargs):
+            from re import findall
+
+            system = '\n'.join(message.text for message in messages if message.type == 'system')
+            instructions = findall(r'必须单独调用 (finish_\w+)，参数必须按该工具的 Schema 构造', system)
+            assert len(instructions) == 1
+            submission_tools.add(instructions[0])
             for message in messages:
                 if message.type != 'tool':
                     continue
@@ -356,6 +363,7 @@ def test_finish_work_unit_schema_and_handoff(tmp_path):
         call('read_work_unit_result', {'key': 'review'}, 'blocked-handoff'),
         finish_message('汇总完成'),
     ], model_type=HandoffModel)
+    assert submission_tools == {'finish_step', 'finish_work_unit'}
     assert len(store.query('SELECT * FROM unit_result_details')) == 2
     completions = store.query("SELECT payload FROM events WHERE kind='work.unit.completed' ORDER BY seq")
     last = json.loads(completions[-1]['payload'])
