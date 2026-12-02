@@ -102,6 +102,9 @@ def claim(db):
     db.execute('UPDATE unit_jobs SET attempt_id=? WHERE unit_id=?', (attempt, row['unit_id']))
     db.execute("UPDATE runs SET status='work_active' WHERE id=?", (row['id'],))
     result = dict(row)
+    if row['repair_pending']:
+        saved = db.execute('SELECT state FROM unit_submission_repair WHERE unit_id=?', (row['unit_id'],)).fetchone()
+        result['repair_state'] = json.loads(saved[0]) if saved else {}
     result['attempt_id'] = attempt
     result['decision'] = json.loads(row['decision']) if row['decision'] else None
     result['unit_tool_groups'] = json.loads(row['tool_groups'])
@@ -194,6 +197,11 @@ def finish(db, run, action, payload=None):
     db.execute('UPDATE execution_units SET status=?,resume_graph=? WHERE id=?', (state, resume, unit['id']))
     db.execute('UPDATE unit_jobs SET attempt_id=NULL,decision=NULL,approval_seq=?,submission=NULL,side_effect_started=0,repair_pending=? WHERE unit_id=?',
                (approval_seq, int(payload.get('repair_pending', False)), unit['id']))
+    if payload.get('repair_state') and payload.get('repair_pending'):
+        db.execute('INSERT OR REPLACE INTO unit_submission_repair(unit_id,state) VALUES(?,?)',
+                   (unit['id'], json.dumps(payload['repair_state'], ensure_ascii=False)))
+    else:
+        db.execute('DELETE FROM unit_submission_repair WHERE unit_id=?', (unit['id'],))
     refresh(db, run)
     if progress:
         kind, details = progress
@@ -227,6 +235,7 @@ def cancel(db, run, *, status='cancelled'):
         JOIN execution_steps s ON s.id=u.step_id WHERE s.origin_run=? AND u.status NOT IN ('done','failed','blocked')
     """, (run['id'],)).fetchall():
         steps[job['step_id']] = job['step_key']
+        db.execute('DELETE FROM unit_submission_repair WHERE unit_id=?', (job['unit_id'],))
         if job['attempt_id']:
             db.execute("UPDATE execution_runs SET status='cancelled' WHERE id=?", (job['attempt_id'],))
         if job['approval_seq']:

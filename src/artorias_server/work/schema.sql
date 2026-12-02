@@ -52,3 +52,8 @@ CREATE TABLE IF NOT EXISTS unit_result_details (
  unit_id TEXT PRIMARY KEY REFERENCES execution_units(id),
  details TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS unit_submission_repair (
+ unit_id TEXT PRIMARY KEY REFERENCES execution_units(id),
+ state TEXT NOT NULL
+);

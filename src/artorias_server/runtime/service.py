@@ -5,7 +5,8 @@ from deepagents import create_deep_agent
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from langchain.agents.middleware import AgentMiddleware
 from artorias_server.model_provider.factory import create_model
-from .budget import RequestBudget, RequestTooLarge
+from .budget import RequestTooLarge
+from .compaction import ContextCompaction, DisableFrameworkSummary, compaction_mode, history_tool
 from .model_activity import ModelActivity
 from .checkpoints import SQLiteCheckpointProvider
 from .tool_errors import ToolErrorBoundary
@@ -29,7 +30,7 @@ class DeepAgentRuntime:
                  checkpoint_provider=None, tool_factory=None):
         self.data, self.store = data, store
         self.workspace_factory = workspace_factory if workspace_factory is not None else WorkspaceFactory(store)
-        self.model_factory = model_factory if model_factory is not None else create_model
+        self.model_factory = model_factory if model_factory is not None else lambda: create_model(store=store)
         self.checkpoint_provider = checkpoint_provider if checkpoint_provider is not None else SQLiteCheckpointProvider(data/'checkpoints.sqlite')
         if tool_factory is None and os.getenv('ARTORIAS_RUNNER_ROUTES'):
             from functools import partial
@@ -63,7 +64,9 @@ class DeepAgentRuntime:
                 '如果只有部分预览，先用 task_result_read 按引用取回正文。只有用户要求重扫或确有信息缺失时才重读原文件。'
                 '其他目标由调度器执行。依赖结果可引用，不要重复执行。'
                 '本步骤职责之外的部分可能由后续步骤执行；本步骤的只读范围不代表整轮未能保存。只有仍影响交付的问题需要说明。不要虚报完成。\n'
-                +json.dumps(run['task_context'],ensure_ascii=False)})
+                })
+            messages.insert(1, {'role':'system', 'name':'artorias_task_snapshot',
+                                'content':json.dumps(run['task_context'], ensure_ascii=False)})
         messages.insert(0,{'role':'system','content':'文件默认位置由程序固定。相对路径使用本次 Task 空间；明确的本机绝对路径或 workspace://ID/path 可指定其他位置；缺少文件权限时工具会申请授权；拒绝后停止对该目标重复申请。工作空间数据：'+json.dumps(ws.describe(),ensure_ascii=False)})
         tools=list(self.tool_factory(ws,emit))
         from artorias_server.tools.policy import step_tools
@@ -98,7 +101,12 @@ class DeepAgentRuntime:
 
             @tool(args_schema=FinishStep, return_direct=True, response_format="content_and_artifact")
             def finish_step(**kwargs):
-                """Always provide nonblank final_text for completed, partial, blocked and failed. Explain delivered work and outstanding limitations. For applicable criteria give id, claim and a plain-language reason. File deliveries are optional. Milestones and blocker changes may cite response, a declared delivery, or a saved execution ID from this step."""
+                """Submit the final delivery for the current task step.
+
+                Use this when a root unit is ready to end the step, either after doing the work directly
+                or after combining child results. You must call this tool on its own to close the step,
+                even when the step ends partially complete, blocked, or failed.
+                """
                 submission = FinishStep.model_validate(kwargs, strict=True)
                 check_submission(submission)
                 if run.get('unit_id'):
@@ -109,12 +117,12 @@ class DeepAgentRuntime:
 
             tools.append(finish_step)
             repair_registry.register(finish_step, preflight=check_submission)
-            messages[0]['content'] += ' 当前任务结束时必须单独调用 finish_step，所有 step_outcome（含 partial、blocked、failed）都必须提交非空 final_text。final_text 写本步实际成果、结论及仍未解决的限制，使用面向用户的自然语言。内部标准编号、约束编号和步骤 key 留在结构化字段中。根据本步目标、相关历史交互和实际工具结果，对 criterion_refs 指定的标准和必选 local_reviews 填写 id、claim 和自然语言 reason。未指定 criterion_refs 时填写快照中全部必选标准。没有足够依据时填 partial 或 unmet。普通文字无需证据编号或 deliveries。milestones 和 blocker_changes 的 evidence_refs 默认使用 response，也可引用本步工具返回的 execution_id。显式要求用户审阅文件时，使用发布工具返回的 artifact_id 并声明 deliveries。'
 
         thread_id = run.get('thread_id', run['id'])
         middleware = [ModelActivity(), ToolErrorBoundary()]
         from artorias_server.work.general import Execution, SliceEnded, StepBudgetEnded
         general = None
+        child = False
         if run.get('unit_id'):
             general = Execution(self.store, run, ws)
             child = general.unit['name'] != 'root'
@@ -129,18 +137,33 @@ class DeepAgentRuntime:
             middleware.append(general)
             messages.insert(0, {'role': 'system', 'content': (
                 '以下是当前工作单元及其直接依赖的结果。只执行本单元目标，保留任务约束。'
-                '子单元结束时单独调用 finish_work_unit，必须提交非空 result，说明实际产出。请根据依赖预览的 outcome 和实际产出判断是否具备继续条件，把部分完成或受阻的原因纳入交接。依赖预览标有 has_details 时，可用 read_work_unit_result 从 offset 0 读取交付明细。汇总单元用 finish_step 交付。'
+                '请根据依赖预览的 outcome 和实际产出判断是否具备继续条件。'
+                '依赖预览标有 has_details 时，可用 read_work_unit_result 从 offset 0 读取交付明细。'
                 '根单元直接执行时可先探索以确认输入和范围。需要拆分时按 propose_work_plan 的说明提交计划。'
                 '预算不足由程序续跑。'
                 + json.dumps({'unit': general.unit['name'], 'goal': general.unit['goal'],
                               'dependency_results': general.dependency_context()}, ensure_ascii=False)
             )})
-            if child:
-                messages[1]['content'] = messages[1]['content'].split(' 当前任务结束时必须单独调用 finish_step')[0]
             if not run.get('planned'):
                 emit('work.execution.started', {'step_id': run['step_id']})
+        submission_tool = 'finish_work_unit' if child else 'finish_step' if run.get('task_id') else None
+        submission_guidance = (
+            f'结束当前执行时必须单独调用 {submission_tool}，参数必须按该工具的 Schema 构造。'
+            if submission_tool else ''
+        )
+        mode = compaction_mode()
+        compaction = ContextCompaction(
+            self.store, run['session'], thread_id, ws, mode=mode,
+            can_summarize=general.can_summarize if general else None,
+            reserve=general.reserve if general else None,
+        )
+        if mode != 'off' and compaction.allow_history and 'project_read' in tool_names:
+            tools.append(history_tool())
+        else:
+            compaction.allow_history = False
         middleware.extend([
-            RequestBudget(),
+            DisableFrameworkSummary(),
+            compaction,
             ToolArgumentRepair(repair_registry, model, reserve=general.reserve if general else None),
         ])
         async with self.checkpoint_provider.open() as saver:
@@ -167,6 +190,7 @@ class DeepAgentRuntime:
                      '覆盖已有文件前先读取。批量替换或补丁先用 project_change_plan 预览，再用 project_change_apply 应用。'
                      '执行 Python 用 run_python。就地读取用 workspace_ro，直接修改用 workspace_rw；可用时用 run_command 执行受限命令，等待审批。')
                     + '不要声称未实际执行的操作成功。不要自行拆分业务 Task。'
+                    + submission_guidance
                 ),
             )
             result=None
@@ -174,21 +198,27 @@ class DeepAgentRuntime:
             config={'configurable':{'thread_id':thread_id},'recursion_limit':200}
             payload=Command(resume=run['decision']) if run.get('decision') else {'messages':messages}
             async def submit_repair(history):
+                target = submission_tool
                 prior = next((msg for msg in reversed(history)
-                              if msg.type == 'tool' and msg.name == 'finish_step'), None)
+                              if msg.type == 'tool' and msg.name == target), None)
                 if prior is not None and prior.status == 'error':
                     raise ValueError(str(prior.content))
-                problem = '模型未调用 finish_step'
+                problem = f"模型未调用 {target}"
+                repair_state = run.get("repair_state") or {}
                 try:
                     submission = await repair_submission(
-                        model, repair_registry.get("finish_step"), history, emit, problem,
-                        reserve=general.reserve if general else None,
+                        model, repair_registry.get(target), history, emit, problem,
+                        reserve=general.reserve if general else None, state=repair_state,
                     )
                 except (SliceEnded, StepBudgetEnded) as boundary:
                     yield 'execution.boundary', {
                         'action': 'pause' if isinstance(boundary, StepBudgetEnded) else 'yielded',
-                        'repair_pending': True,
+                        'repair_pending': True, 'repair_state': repair_state,
                     }
+                    return
+                if target == "finish_work_unit":
+                    from artorias_server.work.repository import save_submission
+                    save_submission(self.store, run, "complete", submission.model_dump(exclude_defaults=True))
                     return
                 yield 'step.submitted', submission.model_dump()
                 yield 'assistant.final', {'text': submission.final_text}
@@ -284,7 +314,9 @@ class DeepAgentRuntime:
                 ]}
                 return
             if general and child:
-                raise ValueError('子单元缺少 finish_work_unit 交付')
+                async for event in submit_repair(state.values.get('messages', [])):
+                    yield event
+                return
             text=''
             if result:
                 for m in reversed(result.get('messages',[])):

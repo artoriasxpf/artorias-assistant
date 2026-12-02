@@ -1,5 +1,6 @@
 import json
 from .requirements import requirements_for
+from .verification import claim_scope
 
 class ContextBuilder:
     def __init__(self, repo, budget=24000):
@@ -25,6 +26,7 @@ class ContextBuilder:
             task['progress']['assessment_heads']={k:v for k,v in task['progress']['assessment_heads'].items() if k in refs}
         task['summary']=task['summary'][:1000]
         body={'effective_requirements':effective,'selection_policy':'task-memory-v2','task':task,'execution_scope':scope['step_spec'],'dependency_results':dependencies,'source_results':[],'history':[], 'accepted_dependencies':store.query("SELECT criterion_id,criterion_version,evidence_version,assessment_id FROM task_step_waits WHERE run=? AND consumer=? AND state='satisfied'",(run['id'],step['key']))}
+        body["claim_scope"] = claim_scope(scope["step_spec"], effective["criteria"])
         # A character budget, intentionally not advertised as a token budget.
         essential=len(json.dumps(body,ensure_ascii=False))+len(run['input'])
         if essential>self.budget: raise ValueError('Required context exceeds budget; refine the request')

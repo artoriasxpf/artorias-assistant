@@ -5,7 +5,7 @@ import logging
 import os
 from contextlib import aclosing
 
-from artorias_server.tasks.errors import CriterionReferenceError
+from artorias_server.tasks.errors import PlanInstallError
 from artorias_server.work import repository as work
 
 
@@ -82,7 +82,7 @@ class Scheduler:
         except Exception as error:
             self.store.finish(run, 'failed')
             payload = {'error': str(error)[:1000]}
-            if isinstance(error, CriterionReferenceError):
+            if isinstance(error, PlanInstallError):
                 payload['details'] = error.details
                 logging.getLogger(__name__).warning(
                     'task.plan.install_failed run=%s session=%s details=%s',

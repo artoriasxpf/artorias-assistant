@@ -9,7 +9,6 @@ class ModelSettings:
     base_url: str | None = None
     timeout: float = 60
     max_retries: int = 1
-    max_tokens: int = 4096
 
     @classmethod
     def from_env(cls):

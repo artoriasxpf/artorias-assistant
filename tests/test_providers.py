@@ -5,16 +5,24 @@ import httpx
 import pytest
 from artorias_server.model_provider.settings import ModelSettings
 from artorias_server.model_provider.factory import create_model
+from artorias_server.model_provider.metadata import ModelMetadata, ModelMetadataError, ModelMetadataRepository
+from artorias_server.storage.sqlite import Store
 from artorias_server.runtime.service import text_content
 
+def provider_fixture(settings, tmp_path):
+    store = Store(tmp_path / 'models.sqlite')
+    ModelMetadataRepository(store).upsert(ModelMetadata(settings.provider, settings.model, 100_000, 12_000))
+    return create_model(settings, store=store)
+
+
 @pytest.mark.parametrize('provider,module,cls',[('openai','langchain_openai','ChatOpenAI'),('deepseek','langchain_deepseek','ChatDeepSeek'),('anthropic','langchain_anthropic','ChatAnthropic')])
-def test_real_constructor(provider,module,cls,monkeypatch):
+def test_real_constructor(provider,module,cls,monkeypatch,tmp_path):
     # Constructor test: do not inherit execution-host proxy transports.
     import os
     for key in list(os.environ):
         if key.lower().endswith("_proxy"):monkeypatch.delenv(key,raising=False)
     import importlib
-    model=create_model(ModelSettings(provider,'test-model','test-key'))
+    model=provider_fixture(ModelSettings(provider,'test-model','test-key'), tmp_path)
     assert isinstance(model,getattr(importlib.import_module(module),cls))
     assert hasattr(model,'bind_tools')
 
@@ -81,7 +89,7 @@ def test_deepseek_round_trips_streamed_reasoning_after_tool_call():
     assert all('reasoning_content' not in message for message in requests[0]['messages'])
 
 
-def test_deepseek_budget_compaction_does_not_invent_assistant_turns():
+def test_deepseek_budget_compaction_does_not_invent_assistant_turns(tmp_path):
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from artorias_server.runtime.budget import _fit_messages, _size
 
@@ -99,7 +107,7 @@ def test_deepseek_budget_compaction_does_not_invent_assistant_turns():
     assert _size({'messages': [message.model_dump() for message in compacted]}) <= 5000
     assert compacted[-2:] == latest
 
-    model = create_model(ModelSettings('deepseek', 'deepseek-reasoner', 'offline-test'))
+    model = provider_fixture(ModelSettings('deepseek', 'deepseek-reasoner', 'offline-test'), tmp_path)
     payload = model._get_request_payload(compacted)['messages']
     assert payload[1]['role'] == 'user'
     assert '历史工具调用摘录' in payload[1]['content']
@@ -139,7 +147,7 @@ def test_request_budget_preserves_pending_batch_with_newer_tool_result():
     ('deepseek', 'step', 'deepseek-v4-pro', 'json_object'),
     ('deepseek', 'plan', 'deepseek-v4-pro', 'json_object'),
 ])
-def test_structured_provider_wire_payload(monkeypatch, provider, name, model_name, expected_mode):
+def test_structured_provider_wire_payload(monkeypatch, tmp_path, provider, name, model_name, expected_mode):
     from langchain_core.messages import AIMessage, HumanMessage
     from artorias_server.model_provider.structured import prepare_structured
     from artorias_server.tasks.models import Plan
@@ -149,7 +157,7 @@ def test_structured_provider_wire_payload(monkeypatch, provider, name, model_nam
     monkeypatch.delenv('ARTORIAS_STRUCTURED_OUTPUT_MODE', raising=False)
     endpoints = {'openai': 'https://api.openai.com/v1', 'anthropic': 'https://api.anthropic.com',
                  'deepseek': 'https://api.deepseek.com'}
-    model = create_model(ModelSettings(provider, model_name, 'offline-key', endpoints[provider]))
+    model = provider_fixture(ModelSettings(provider, model_name, 'offline-key', endpoints[provider]), tmp_path)
     schema = Plan if name == 'plan' else FinishStep
     args = {'kind': 'chat'} if name == 'plan' else {'step_outcome': 'partial', 'final_text': '已提交部分结果'}
     if expected_mode == 'openai_schema':
@@ -169,6 +177,8 @@ def test_structured_provider_wire_payload(monkeypatch, provider, name, model_nam
                                  schema=schema.model_json_schema(), schema_name=schema.__name__)
     result = asyncio.run(request.invoke())
     payload, = captured
+    token_field = 'max_completion_tokens' if provider == 'openai' else 'max_tokens'
+    assert payload[token_field] == 12_000
     assert result.mode == expected_mode
     value = schema.model_validate(result.data, strict=True)
     if expected_mode == 'json_object':
@@ -203,5 +213,33 @@ def test_structured_provider_returns_decoded_data_for_caller_validation():
                                  schema=Plan.model_json_schema(), schema_name='Plan')
     result = asyncio.run(request.invoke())
     assert result.data['items'][0]['step_spec']['goal'] == '分析目录'
-    with pytest.raises(ValueError, match='new/followup requires initial_requirements'):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as error:
         Plan.model_validate(result.data, strict=True)
+    issue, = error.value.errors()
+    assert issue['loc'] == ('items', 0, 'initial_requirements')
+
+
+def test_output_budget_matches_anthropic_request_and_reserves_input(tmp_path):
+    from langchain_core.messages import HumanMessage
+    from artorias_server.runtime.compaction import usage
+
+    store = Store(tmp_path / 'catalog.sqlite')
+    settings = ModelSettings('anthropic', 'unlisted-test-model', 'offline-key')
+    with pytest.raises(ModelMetadataError, match='context_window_tokens, max_output_tokens'):
+        create_model(settings, store=store)
+
+    catalog = ModelMetadataRepository(store)
+    catalog.upsert(ModelMetadata('anthropic', settings.model, 8192))
+    with pytest.raises(ModelMetadataError, match='缺少 max_output_tokens'):
+        create_model(settings, store=store)
+
+    messages = [HumanMessage(content='test')]
+    for model_max, expected_output, expected_input in ((6000, 1228, 6452), (1024, 1024, 6656)):
+        catalog.upsert(ModelMetadata('anthropic', settings.model, 8192, model_max))
+        model = create_model(settings, store=store)
+        payload = model._get_request_payload(messages)
+        metrics = usage(messages, {}, model)
+        assert payload['max_tokens'] == metrics['output_reserve_tokens'] == expected_output
+        assert metrics['token_cap'] == expected_input

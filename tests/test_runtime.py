@@ -58,7 +58,7 @@ class StreamingToolModel(FakeModel):
 def test_real_deepagents_tool_loop(tmp_path,monkeypatch):
     import artorias_server.runtime.service as rt
     model=StreamingToolModel(messages=iter([AIMessage(content='',tool_calls=[{'name':'project_write','args':{'path':'hello.py','content':'print(42)'},'id':'call_1','type':'tool_call'}]),AIMessage(content='文件已生成')]))
-    monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda:model)
+    monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda **_: model)
     db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'写代码','k');run=db.claim()
     async def execute():return [e async for e in DeepAgentRuntime(tmp_path,db).execute(run)]
     events=asyncio.run(execute())
@@ -132,7 +132,7 @@ def test_approval_reject_resume(tmp_path,monkeypatch):
     import artorias_server.runtime.service as rt
     replies=iter([AIMessage(content='',tool_calls=[{'name':'run_python','args':{'path':'x.py'},'id':'code1','type':'tool_call'}]),AIMessage(content='已取消运行')])
     model=FakeModel(disable_streaming=True,messages=replies)
-    monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda:model)
+    monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda **_: model)
     db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'运行','k');run=db.claim()
     from artorias_local_app.bootstrap import create_workspace
     from artorias_device.tools.python_backend import DockerPythonBackend
@@ -287,3 +287,31 @@ def test_invalid_finish_step_gets_one_repair_and_no_missing_submission_fallback(
     stages = [json.loads(event["payload"])["stage"] for event in store.events(session, 0)
               if event["kind"] == "model.started"]
     assert stages == ["agent", "tool_argument_repair"]
+
+
+def test_missing_step_second_candidate_preserves_final_text_and_valid_claim(tmp_path):
+    from artorias_server.scheduler.service import Scheduler
+    from artorias_server.tasks.executor import TaskRuntime
+    from artorias_server.tasks.models import Plan
+
+    first_claim = dict(id="C1", claim="met", reason="检查了原始清单")
+    first = dict(final_text="现有清单已核对，报价尚未交付。", step_outcome="partial",
+                 criterion_claims=[first_claim])
+    second = dict(final_text="意外重写的正文", step_outcome="completed", criterion_claims=[
+        dict(id="C2", claim="unmet", reason="尚无报价"), dict(first_claim, reason="意外改写")])
+    model = FakeModel(disable_streaming=True, messages=iter([
+        AIMessage(content="已有阶段性结论"), structured_reply(first), structured_reply(second)]))
+    store = Store(tmp_path / "app.sqlite")
+    store.submit(store.session(), "核对清单并报价", "run")
+    run = store.claim()
+    runtime = TaskRuntime(tmp_path, store, DeepAgentRuntime(tmp_path, store, model_factory=lambda: model))
+    item = plan_item("a", "核对清单并报价", criteria=["核对", "报价"])
+    runtime.repo.install(run, Plan(kind="tasks", items=[item]), [])
+    asyncio.run(drive_scheduler(Scheduler(store, runtime), run))
+    row, = store.query("SELECT result,result_json FROM task_steps")
+    assert row["result"] == first["final_text"]
+    submitted = json.loads(row["result_json"])["submitted"]
+    assert submitted["step_outcome"] == "partial"
+    assert {claim["id"]: claim["reason"] for claim in submitted["criterion_claims"]} == {
+        "C1": first_claim["reason"], "C2": "尚无报价",
+    }

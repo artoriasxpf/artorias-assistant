@@ -1,6 +1,7 @@
 import json
 
 from langchain_core.messages import AIMessage
+from artorias_server.model_provider.metadata import ModelMetadata
 from artorias_server.tasks.models import Claim, Criterion, FinishStep, Item, RequirementPatch
 from artorias_server.tasks.verification import assess
 
@@ -76,3 +77,10 @@ async def drive_scheduler(scheduler, first):
         await scheduler.execute(run)
         run = scheduler.store.claim()
     raise AssertionError('Scheduler did not quiesce')
+
+
+FIXTURE_MODEL_METADATA = ModelMetadata('test', 'fixture', 65536, 32768)
+
+
+class PlannerModelStub:
+    _artorias_model_metadata = FIXTURE_MODEL_METADATA

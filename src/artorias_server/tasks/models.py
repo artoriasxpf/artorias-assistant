@@ -1,5 +1,5 @@
 from typing import Literal
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, model_validator
 
 from artorias_server.tools.schemas.common import SchemaObject as PlanObject, Text
 from artorias_server.tools.schemas.step import (
@@ -13,102 +13,192 @@ from artorias_server.tools.schemas.work import WorkProposal
 
 
 class SelfAssessment(PlanObject):
-    method: Literal["self"] = "self"
+    method: Literal["self"] = Field(default="self", description="执行模型根据本步交付自评。")
 
 
 class UserReview(PlanObject):
-    method: Literal["user"]
-    question: Text
+    method: Literal["user"] = Field(description="必须由用户确认时使用。")
+    question: Text = Field(description="直接询问用户是否认可指定产物或标准。写成可作出明确判断的问题。")
 
 
 class Criterion(PlanObject):
-    text: Text
-    required: bool = True
-    verification: SelfAssessment | UserReview = Field(default_factory=SelfAssessment)
+    text: Text = Field(description="可以按交付成果判断是否达成的验收条件。")
+    required: bool = Field(default=True, description="是否为必选验收条件。")
+    verification: SelfAssessment | UserReview = Field(default_factory=SelfAssessment, description="默认自评。只有用户明确要求确认时才填 user 及 question。")
 
 
 class Initial(PlanObject):
-    goal: Text
-    constraints: list[Text] = Field(default_factory=list, max_length=30)
-    criteria: list[Criterion] = Field(default_factory=list, max_length=30)
+    goal: Text = Field(description="新任务的业务目标。")
+    constraints: list[Text] = Field(default_factory=list, max_length=30, description="任务长期约束，程序按顺序分配 K1、K2 等 ID。")
+    criteria: list[Criterion] = Field(default_factory=list, max_length=30, description="任务长期验收标准，程序按顺序分配 C1、C2 等 ID。")
 
 
 class RequirementOperation(PlanObject):
-    op: Literal["add", "replace", "remove"]
-    field: Literal["goal", "constraints", "criteria"]
-    id: str | None = None
-    client_ref: str | None = None
-    value: Text | Criterion | None = None
-    evidence: Text
+    op: Literal["add", "replace", "remove"] = Field(description="长期要求的新增、替换或移除操作。")
+    field: Literal["goal", "constraints", "criteria"] = Field(description="操作目标。goal 仅支持整体 replace。")
+    id: str | None = Field(default=None, description="替换或移除时填现有条目 ID。新增和替换整体 goal 时省略。")
+    client_ref: str | None = Field(default=None, description="为新增标准提供可在本计划内引用的临时别名。永久 ID 由程序分配。")
+    value: Text | Criterion | None = Field(default=None, description="goal 或约束用文本，criteria 用 Criterion。remove 省略该字段。")
+    evidence: Text = Field(description="支持这一永久变更的本次用户原文片段，必须逐字出现。")
 
 
 class RequirementPatch(PlanObject):
-    expected_revision: int | None = Field(default=None, ge=0)
-    operations: list[RequirementOperation] = Field(default_factory=list, max_length=30)
+    expected_revision: int | None = Field(default=None, ge=0, description="程序根据候选任务绑定版本。模型省略。")
+    operations: list[RequirementOperation] = Field(default_factory=list, max_length=30, description="只填写用户明确要求的永久变更。")
 
 
 class LocationIntent(PlanObject):
-    intent: Text
-    device_id: str | None = None
-    workspace_id: str | None = None
+    intent: Text = Field(description="保留用户原文中的位置或文件名。只有明确路径时才写绝对路径。")
+    device_id: str | None = Field(default=None, description="仅填写已知设备 ID。")
+    workspace_id: str | None = Field(default=None, description="仅填写已知工作区 ID。")
 
 
 class Wait(PlanObject):
-    step_key: Text
-    criterion_ref: Text
-    verdict: Literal["met"] = "met"
-    artifact_role: Text = "response"
+    step_key: Text = Field(description="生产者的 item.key，必须来自同一计划的另一步。")
+    criterion_ref: Text = Field(description="生产者的 user 确认标准 ID 或 local_reviews 键。可引用生产者新增标准的 client_ref。")
+    verdict: Literal["met"] = Field(default="met", description="生产者的确认标准必须取得通过结论。")
+    artifact_role: Text = Field(default="response", description="待确认的生产者交付角色。文字结果使用 response。")
 
 
 class StepSpec(PlanObject):
-    goal: Text
-    constraints: list[Text] = Field(default_factory=list)
-    criteria: list[Text] = Field(default_factory=list)
+    goal: Text = Field(description="本步骤具体可交付目标，包含本步操作范围。")
+    constraints: list[Text] = Field(default_factory=list, description="仅适用于本步骤的临时约束。")
+    criteria: list[Text] = Field(default_factory=list, description="本步文字验收条件，用于执行指导。用户确认规则写在 local_reviews。")
     local_reviews: dict[str, Criterion] = Field(
         default_factory=dict, max_length=30,
-        description="本次 step 独有的验收规则，键为本步内稳定标识。",
+        description="本步骤独有的验收规则。键为本步唯一标识，供下游 wait_for 引用。用户要求确认时填 user 验证方式。",
     )
     criterion_refs: list[str] = Field(
-        default_factory=list, description="适用于本步的已有标准 ID。空列表使用任务的必选标准。",
+        default_factory=list, description="适用于本步的任务标准 ID，或本步骤新增标准的 client_ref。空列表使用任务必选标准。本地验收键留在 local_reviews。",
     )
-    wait_for: list[Wait] = Field(default_factory=list)
+    wait_for: list[Wait] = Field(default_factory=list, description="用户要求生产者的指定产物先获确认时使用。普通先后顺序只填 depends_on。")
 
 
 class Item(PlanObject):
-    work_proposal: WorkProposal | None = None
-    key: Text
-    relation: Literal["new", "continue", "refine", "followup"] = "new"
+    work_proposal: WorkProposal | None = Field(default=None, description="已能明确拆分本步骤的执行单元时填写。需要探索后才能拆分时省略。")
+    key: Text = Field(description="本计划内唯一的步骤键，供依赖字段引用。")
+    relation: Literal["new", "continue", "refine", "followup"] = Field(default="new", description="new 新建，continue 延续同一目标，refine 调整已有目标或要求，followup 以已有任务为来源另建任务。")
     task_id: str | None = Field(
-        default=None, description="关联或衍生已有任务时，从本轮候选中选取 ID。",
+        default=None, description="continue、refine、followup 必须从本轮候选中选取 ID。new 省略。",
     )
-    initial_requirements: Initial | None = None
-    step_spec: StepSpec
+    initial_requirements: Initial | None = Field(default=None, description="new 或 followup 必填。continue 或 refine 省略。")
+    step_spec: StepSpec = Field(description="本步骤的目标、临时约束与验收规则。")
     depends_on: list[str] = Field(
-        default_factory=list, description="仅引用本计划内必须先交付的其他 item key。",
+        default_factory=list, description="普通执行顺序。仅引用本计划内必须先交付的其他 item key。禁止自引用和环。需要先获用户确认时使用 wait_for。",
     )
-    task_patch: RequirementPatch = Field(default_factory=RequirementPatch)
-    input_locations: list[LocationIntent] = Field(default_factory=list)
-    output_target: LocationIntent | None = None
-    allowed_tool_groups: list[Literal["project_read", "project_write", "execution"]] | None = None
+    task_patch: RequirementPatch = Field(default_factory=RequirementPatch, description="continue 或 refine 的永久需求变更。没有变更时省略。new 和 followup 使用 initial_requirements。")
+    input_locations: list[LocationIntent] = Field(default_factory=list, description="用户明确指定的输入文件或目录。")
+    output_target: LocationIntent | None = Field(default=None, description="用户明确指定的输出位置。")
+    allowed_tool_groups: list[Literal["project_read", "project_write", "execution"]] | None = Field(default=None, description="仅允许本步所需的工具组。只读步骤可指定 project_read。")
 
     @model_validator(mode="after")
     def check_initial(self):
         fresh = self.relation in ("new", "followup")
-        if (
-            fresh != bool(self.initial_requirements)
-            or fresh
-            and self.task_patch.operations
-        ):
-            raise ValueError(
-                "new/followup requires initial_requirements; persistent patches apply to existing tasks"
-            )
+        errors = []
+        if fresh != (self.initial_requirements is not None):
+            action = "填写" if fresh else "省略"
+            errors.append(_plan_error(("initial_requirements",),
+                                      f"relation={self.relation} 时应{action} initial_requirements。"))
+        if fresh and self.task_patch.operations:
+            errors.append(_plan_error(("task_patch", "operations"),
+                                      "新任务的要求写入 initial_requirements。"))
+        if errors:
+            raise ValidationError.from_exception_data(type(self).__name__, errors)
         return self
 
 
 class Plan(PlanObject):
-    schema_version: Literal[2] = 2
+    schema_version: Literal[2] = Field(default=2, description="规划协议版本，使用默认值。")
     kind: Literal["chat", "tasks", "clarify"] = Field(
         description="chat 直接回答，tasks 按 items 调度，clarify 先向用户澄清。",
     )
-    question: str = ""
-    items: list[Item] = Field(default_factory=list, max_length=6)
+    question: str = Field(default="", description="kind 为 clarify 时，填写一个可消除歧义的问题。")
+    items: list[Item] = Field(default_factory=list, max_length=6, description="tasks 至少一个业务步骤。chat 和 clarify 省略。")
+
+    @model_validator(mode="after")
+    def check_references(self):
+        errors = []
+
+        def issue(path, message):
+            errors.append(_plan_error(path, message))
+
+        if (self.kind == 'tasks') != bool(self.items):
+            issue(('items',), 'tasks 需要至少一个步骤；chat 和 clarify 省略 items。')
+
+        by_key = {}
+        graph = {}
+        reused_tasks = set()
+        for index, item in enumerate(self.items):
+            base = ('items', index)
+            if item.key in by_key:
+                issue((*base, 'key'), f'重复步骤键 {item.key}，请分配唯一键。')
+            by_key[item.key] = item
+            graph[item.key] = set(item.depends_on) | {wait.step_key for wait in item.step_spec.wait_for}
+            if (item.relation == 'new') == bool(item.task_id):
+                issue((*base, 'task_id'), 'new 省略 task_id；其他 relation 必须从候选中选择。')
+            if item.relation in ('continue', 'refine') and item.task_id:
+                if item.task_id in reused_tasks:
+                    issue((*base, 'task_id'), '同一已有任务在本计划中只能执行一次 continue 或 refine。')
+                reused_tasks.add(item.task_id)
+
+        for index, item in enumerate(self.items):
+            base = ('items', index)
+            allowed_keys = ', '.join(key for key in by_key if key != item.key) or '无'
+            for dep_index, key in enumerate(item.depends_on):
+                if key == item.key or key not in by_key:
+                    issue((*base, 'depends_on', dep_index), f'引用 {key} 无效。可选步骤键为 {allowed_keys}。')
+
+            if item.initial_requirements is not None:
+                criteria = _initial_criteria(item)
+                for ref_index, ref in enumerate(item.step_spec.criterion_refs):
+                    if ref not in criteria:
+                        available = ', '.join(criteria) or '无'
+                        issue((*base, 'step_spec', 'criterion_refs', ref_index),
+                              f'标准 {ref} 不存在。可选任务标准 ID 为 {available}。')
+                for key in item.step_spec.local_reviews.keys() & criteria.keys():
+                    issue((*base, 'step_spec', 'local_reviews', key), '本地验收键与任务标准 ID 重复。')
+
+            for wait_index, wait in enumerate(item.step_spec.wait_for):
+                path = (*base, 'step_spec', 'wait_for', wait_index)
+                producer = by_key.get(wait.step_key)
+                if producer is None or producer is item:
+                    issue((*path, 'step_key'), f'引用 {wait.step_key} 无效。可选步骤键为 {allowed_keys}。')
+                    continue
+                known = dict(producer.step_spec.local_reviews)
+                known.update(_initial_criteria(producer))
+                criterion = known.get(wait.criterion_ref)
+                if criterion is None and producer.initial_requirements is None:
+                    # Existing-task requirements and patch aliases are resolved by the repository.
+                    continue
+                if criterion is None or not isinstance(criterion.verification, UserReview):
+                    available = ', '.join(key for key, rule in known.items()
+                                          if isinstance(rule.verification, UserReview)) or '无'
+                    issue((*path, 'criterion_ref'),
+                          f'{producer.key}.{wait.criterion_ref} 不是用户确认标准。'
+                          f'可选 ID 为 {available}。普通先后顺序请改用 depends_on。')
+
+        if not errors and graph:
+            remaining = set(graph)
+            while remaining:
+                ready = {key for key in remaining if not graph[key] & remaining}
+                if not ready:
+                    for index, item in enumerate(self.items):
+                        if item.key in remaining:
+                            field = ('step_spec', 'wait_for') if item.step_spec.wait_for else ('depends_on',)
+                            issue(('items', index, *field), '依赖形成环或指向环内步骤，请检查 depends_on 和 wait_for。')
+                    break
+                remaining -= ready
+
+        if errors:
+            raise ValidationError.from_exception_data(type(self).__name__, errors)
+        return self
+
+
+def _initial_criteria(item):
+    if item.initial_requirements is None:
+        return {}
+    return {f'C{index}': rule for index, rule in enumerate(item.initial_requirements.criteria, 1)}
+
+
+def _plan_error(path, message):
+    return {'type': 'value_error', 'loc': path, 'ctx': {'error': ValueError(message)}}

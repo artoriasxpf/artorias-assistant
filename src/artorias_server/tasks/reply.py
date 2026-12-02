@@ -3,7 +3,8 @@ import json
 import logging
 import re
 
-from artorias_server.runtime.budget import check_budget
+from artorias_server.model_provider.metadata import ModelMetadataError
+from artorias_server.runtime.compaction import check_request
 from artorias_server.runtime.model_activity import track_model_request
 
 log = logging.getLogger(__name__)
@@ -56,14 +57,16 @@ async def compose_reply(model_factory, run, deliveries, emit):
         {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)},
     ]
     try:
-        check_budget({'messages': messages})
         model = model_factory()
+        check_request(messages, {}, model)
         with track_model_request(emit, 'final_reply'):
             response = await model.ainvoke(messages)
         text = text_content(response.content).strip()
         if text and response.response_metadata.get('finish_reason') != 'length' and (
                 response.response_metadata.get('stop_reason') != 'max_tokens'):
             return text
+    except ModelMetadataError:
+        raise
     except Exception as exc:
         log.warning('Could not compose final reply for %s (%s)', run['id'], type(exc).__name__)
     return fallback_reply(deliveries)

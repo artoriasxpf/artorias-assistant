@@ -221,6 +221,7 @@ def test_finish_step_repair_can_resume_in_its_own_attempt(tmp_path, monkeypatch)
 def test_root_plan_review_uses_file_size_once_across_attempts(tmp_path, monkeypatch, external, scope_tool, path_arg):
     monkeypatch.setenv('ARTORIAS_WORK_ATTEMPT_CALLS', '2')
     monkeypatch.setenv('ARTORIAS_REQUEST_MAX_BYTES', '32000')
+    monkeypatch.setenv('ARTORIAS_CONTEXT_TRANSPORT_MAX_BYTES', '32000')
     data = tmp_path / 'app'
     data.mkdir()
     root = tmp_path / 'external' if external else data / 'workspaces' / 'default'
@@ -303,6 +304,7 @@ def test_root_plan_review_counts_distinct_read_rounds(tmp_path):
 
 
 def test_finish_work_unit_schema_and_handoff(tmp_path):
+    submission_tools = set()
     estimate = {
         'result': '预计成本 120 元，税费尚未确认',
         'outcome': 'partial',
@@ -329,6 +331,12 @@ def test_finish_work_unit_schema_and_handoff(tmp_path):
             return self
 
         def _generate(self, messages, *args, **kwargs):
+            from re import findall
+
+            system = '\n'.join(message.text for message in messages if message.type == 'system')
+            instructions = findall(r'必须单独调用 (finish_\w+)，参数必须按该工具的 Schema 构造', system)
+            assert len(instructions) == 1
+            submission_tools.add(instructions[0])
             for message in messages:
                 if message.type != 'tool':
                     continue
@@ -355,6 +363,7 @@ def test_finish_work_unit_schema_and_handoff(tmp_path):
         call('read_work_unit_result', {'key': 'review'}, 'blocked-handoff'),
         finish_message('汇总完成'),
     ], model_type=HandoffModel)
+    assert submission_tools == {'finish_step', 'finish_work_unit'}
     assert len(store.query('SELECT * FROM unit_result_details')) == 2
     completions = store.query("SELECT payload FROM events WHERE kind='work.unit.completed' ORDER BY seq")
     last = json.loads(completions[-1]['payload'])
@@ -415,3 +424,26 @@ def test_malformed_finish_step_is_repaired_after_attempt_boundary(tmp_path, monk
     assert store.query('SELECT result FROM task_steps') == [{'result': '已整理索引，原文仍待核对。'}]
     repairs = store.query("SELECT payload FROM events WHERE kind='tool.argument_repair'")
     assert [json.loads(row['payload'])['call_id'] for row in repairs] == ['malformed']
+
+
+def test_missing_child_handoff_preserves_previous_reply_across_attempts(tmp_path, monkeypatch):
+    monkeypatch.setenv('ARTORIAS_WORK_ATTEMPT_CALLS', '1')
+    units = [dict(key='a', goal='核算成本', output='金额'),
+             dict(key='b', goal='报告差额', output='差额', depends_on=['a'])]
+    class InspectRepair(Model):
+        def _generate(self, messages, *args, **kwargs):
+            reply = super()._generate(messages, *args, **kwargs)
+            if '错误改写' in str(reply.generations[0].message.tool_calls):
+                assert '原始报价 300' in messages[-1].text
+                assert 'issues' in messages[-1].text
+            return reply
+    store = exercise(tmp_path, [
+        call('propose_work_plan', dict(units=units, combine='发布总额'), 'plan'),
+        AIMessage(content='已核算'),
+        structured_reply(dict(result='原始报价 300', outcome='unknown')),
+        structured_reply(dict(result='错误改写', outcome='partial')),
+        call('finish_work_unit', dict(result='差额 10'), 'finish-b'),
+        finish_message('结果已汇总'),
+    ], model_type=InspectRepair)
+    assert store.query("SELECT result FROM execution_units WHERE name='a'") == [{'result': '原始报价 300'}]
+    assert not store.query("SELECT * FROM unit_submission_repair")
