@@ -1,13 +1,12 @@
 """Recover a step that reached the end of the graph without a submission."""
-from dataclasses import replace
-
 from langchain_core.messages import HumanMessage
 
 from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
 from artorias_server.tools.argument_repair.context import repair_messages
 from artorias_server.tools.argument_repair.middleware import submission_error
 
-from .budget import RequestTooLarge, _fit_messages, _request_limit, check_budget
+from .budget import RequestTooLarge
+from .compaction import fit_structured
 from .model_activity import track_model_request
 
 MAX_REPAIRS = 2
@@ -16,7 +15,6 @@ MAX_REPAIRS = 2
 async def repair_submission(model, contract, history, emit, problem, *, reserve=None):
     # A missing call has no provider request snapshot. Use the checkpoint and
     # the normal history budget for this distinct recovery path.
-    limit = _request_limit()
     schema = contract.schema.model_json_schema()
     for _ in range(MAX_REPAIRS):
         messages = repair_messages(history, contract.tool, problem)
@@ -28,9 +26,7 @@ async def repair_submission(model, contract, history, emit, problem, *, reserve=
             request = prepare_structured(
                 model, messages=messages, schema=schema, schema_name=contract.schema.__name__,
             )
-            fitted = _fit_messages(request.messages, request.envelope, limit)
-            request = replace(request, messages=fitted)
-            check_budget(request.request_payload(), limit)
+            request, _ = fit_structured(request, model)
             if reserve is not None:
                 reserve()
             with track_model_request(emit, "step_repair"):

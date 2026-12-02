@@ -10,7 +10,8 @@ from langgraph.types import Command
 from pydantic import ValidationError
 
 from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
-from artorias_server.runtime.budget import RequestTooLarge, check_budget
+from artorias_server.runtime.budget import RequestTooLarge
+from artorias_server.runtime.compaction import fit_structured
 from artorias_server.runtime.model_activity import track_model_request
 from artorias_server.tools.schemas.common import validation_feedback
 
@@ -144,10 +145,10 @@ class ToolArgumentRepair(AgentMiddleware):
                 self.model, messages=messages, schema=contract.schema.model_json_schema(),
                 schema_name=contract.schema.__name__,
             )
-            size = check_budget(structured.request_payload())
+            structured, metrics = fit_structured(structured, self.model)
             if self.reserve is not None:
                 self.reserve()
-            emit("runtime.request_metrics", {"request_bytes": size})
+            emit("runtime.request_metrics", metrics)
             with track_model_request(emit, "tool_argument_repair"):
                 result = await structured.invoke(config={"tags": ["nostream"]})
             usage = result.usage or {}

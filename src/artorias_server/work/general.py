@@ -59,6 +59,18 @@ class Execution(AgentMiddleware):
                 raise SliceEnded
             db.execute('UPDATE execution_runs SET calls=calls+1 WHERE id=?', (attempt,))
 
+    def can_summarize(self):
+        row, = self.store.query("""
+            SELECT current.calls, l.call_limit,
+                   (SELECT COALESCE(SUM(r.calls),0) FROM execution_runs r
+                    JOIN execution_units u ON u.id=r.unit_id WHERE u.step_id=l.step_id) AS used
+            FROM execution_runs current JOIN execution_limits l ON l.step_id=?
+            WHERE current.id=?
+        """, (self.unit['step_id'], self.run['attempt_id']))
+        # The regular call has already reserved its slot in awrap_model_call.
+        return (row['used'] < row['call_limit']
+                and row['calls'] < max(1, int(os.getenv('ARTORIAS_WORK_ATTEMPT_CALLS', '24'))))
+
     @hook_config(can_jump_to=['end'])
     async def abefore_model(self, state, runtime):
         messages = state['messages']

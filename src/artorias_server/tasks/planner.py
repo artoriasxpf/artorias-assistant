@@ -6,6 +6,7 @@ from artorias_server.model_provider.factory import create_model
 from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
 from .models import Plan
 from artorias_server.runtime.budget import check_budget
+from artorias_server.runtime.compaction import check_request
 from artorias_server.runtime.model_activity import track_model_request
 from artorias_server.tools.schemas.common import validation_feedback
 from artorias_server.work.prompts import WORK_PLAN_GUIDANCE
@@ -82,7 +83,7 @@ class TaskPlanner:
             messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_content}]
             try:
                 request = prepare_structured(model, messages=messages, schema=schema, schema_name='Plan')
-                check_budget(request.request_payload())
+                check_request(request.messages, request.envelope, model)
                 with track_model_request(emit, 'planner'):
                     result = await request.invoke()
             except StructuredOutputError as error:

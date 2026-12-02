@@ -5,7 +5,8 @@ from deepagents import create_deep_agent
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from langchain.agents.middleware import AgentMiddleware
 from artorias_server.model_provider.factory import create_model
-from .budget import RequestBudget, RequestTooLarge
+from .budget import RequestTooLarge
+from .compaction import ContextCompaction, DisableFrameworkSummary, compaction_mode, history_tool
 from .model_activity import ModelActivity
 from .checkpoints import SQLiteCheckpointProvider
 from .tool_errors import ToolErrorBoundary
@@ -63,7 +64,9 @@ class DeepAgentRuntime:
                 '如果只有部分预览，先用 task_result_read 按引用取回正文。只有用户要求重扫或确有信息缺失时才重读原文件。'
                 '其他目标由调度器执行。依赖结果可引用，不要重复执行。'
                 '本步骤职责之外的部分可能由后续步骤执行；本步骤的只读范围不代表整轮未能保存。只有仍影响交付的问题需要说明。不要虚报完成。\n'
-                +json.dumps(run['task_context'],ensure_ascii=False)})
+                })
+            messages.insert(1, {'role':'system', 'name':'artorias_task_snapshot',
+                                'content':json.dumps(run['task_context'], ensure_ascii=False)})
         messages.insert(0,{'role':'system','content':'文件默认位置由程序固定。相对路径使用本次 Task 空间；明确的本机绝对路径或 workspace://ID/path 可指定其他位置；缺少文件权限时工具会申请授权；拒绝后停止对该目标重复申请。工作空间数据：'+json.dumps(ws.describe(),ensure_ascii=False)})
         tools=list(self.tool_factory(ws,emit))
         from artorias_server.tools.policy import step_tools
@@ -139,8 +142,19 @@ class DeepAgentRuntime:
                 messages[1]['content'] = messages[1]['content'].split(' 当前任务结束时必须单独调用 finish_step')[0]
             if not run.get('planned'):
                 emit('work.execution.started', {'step_id': run['step_id']})
+        mode = compaction_mode()
+        compaction = ContextCompaction(
+            self.store, run['session'], thread_id, ws, mode=mode,
+            can_summarize=general.can_summarize if general else None,
+            reserve=general.reserve if general else None,
+        )
+        if mode != 'off' and compaction.allow_history and 'project_read' in tool_names:
+            tools.append(history_tool())
+        else:
+            compaction.allow_history = False
         middleware.extend([
-            RequestBudget(),
+            DisableFrameworkSummary(),
+            compaction,
             ToolArgumentRepair(repair_registry, model, reserve=general.reserve if general else None),
         ])
         async with self.checkpoint_provider.open() as saver:
