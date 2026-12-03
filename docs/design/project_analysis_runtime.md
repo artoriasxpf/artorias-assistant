@@ -43,7 +43,7 @@ LangGraph 的 super-step 是图调度单位。并行节点可以共享一个 sup
 
 ### 第一阶段实现记录
 
-- 三个新工具默认启用。设置 `ARTORIAS_PROJECT_ANALYSIS=0` 后启动服务，可切回基础文件工具与对应提示词。
+- `project_inventory`、`project_search` 和 `project_read_many` 属于项目读取工具组，按步骤允许的工具组提供。
 - 目录清点统计按页返回。游标受 Session、Run、Task Step、路径与参数约束，采用进程内缓存，重启后需重新扫描。搜索按稳定目录遍历顺序及行号输出，支持文件名、区分大小写的正文和单行正则。扫描和耗时预算触发时返回覆盖率及停止原因，端点可报告上限导致的未覆盖范围。
 - 批读单文件上限为 1 MB，单次最多 8 项并以最多 4 路并发读取。同一路径的多个范围共享一次读取和内容版本。超长单行可改用字符范围继续。返回正文与元数据合计默认最多 24 KiB。
 - 本机和本地启动器的托管云空间已接入。实际云存储或远程设备 Connector 通过 `AnalysisOperations` 提供能力，未实现的操作返回 `unsupported`。
@@ -125,6 +125,6 @@ Runtime 根据任务目标、搜索歧义和剩余总预算决定是否委派。
 
 ## 发布与回退
 
-三个阶段分别以只读批量工具、持久执行段、符号索引与委派开关灰度。开关关闭时当前已创建的执行段和已批准清单仍需可查询、取消和对账；停止创建新项，不删除已有 journal、Blob 或权限记录。每阶段提交附固定夹具、配置、实际指标及失败样本。先以同一仓库和相同任务复现基线，再决定是否调整 recursion_limit。
+分阶段验证只读批量工具、持久执行段、符号索引和委派。停用后续阶段的功能时，已有执行段和已批准清单仍需支持查询、取消和对账，并保留 journal、Blob 和权限记录。每阶段提交附固定夹具、配置、实际指标及失败样本。先以同一仓库和相同任务复现基线，再决定是否调整 recursion_limit。
 
 研究依据与相关设计：[Codex 工具使用指引](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/prompts/base_instructions/default.md)、[Aider repository map](https://aider.chat/docs/repomap.html)、[Claude Code 子 Agent](https://code.claude.com/docs/en/sub-agents)、[项目权限设计](permissions.md)、[Workspace 设计](workspace_design.md)。

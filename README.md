@@ -90,7 +90,6 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 | `ARTORIAS_WORK_ATTEMPT_CALLS` | 一个工作单元的单次执行尝试可消耗的模型调用数，默认 `24` |
 | `ARTORIAS_WORK_MODEL_CALLS` | 新步骤的模型调用总预算，默认 `80`，由该步骤的工作单元共享 |
 | `ARTORIAS_ENABLE_SUBAGENTS` | 默认 `0`。设为 `1` 启用 Deep Agents 自带子代理；项目的 Work Plan 调度独立运行 |
-| `ARTORIAS_PROJECT_ANALYSIS` | 默认 `1`。控制 `project_inventory`、`project_search`、`project_read_many` 等分析工具的注册 |
 | `ARTORIAS_CONTEXT_COMPACTION` | 默认 `deterministic`，也支持 `off` 和 `hybrid`。控制发送给模型的历史上下文压缩方式 |
 | `ARTORIAS_CONTEXT_MAX_INPUT_TOKENS` | 可选。额外收紧输入 token 上限，默认 `0`，由模型元数据计算预算 |
 | `ARTORIAS_CONTEXT_HIGH_WATER`、`ARTORIAS_CONTEXT_TARGET` | 压缩触发水位和目标水位，默认 `0.80`、`0.65`，需满足 `0 < target < high <= 1` |

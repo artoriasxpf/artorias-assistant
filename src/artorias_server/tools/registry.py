@@ -1,5 +1,4 @@
 """Expose workspace executors as DeepAgents tools."""
-import os
 from typing import Annotated, Literal
 from time import monotonic
 
@@ -273,7 +272,8 @@ def build_tools(ws, emit, *, sandbox=None, execution_service=None):
                                  **({'write_roots': write_roots} if write_roots else {}))
         return await run_bound(tool_call_id, request, 'run_command')
 
-    tools = [project_tree, project_list, project_read, project_write, project_edit,
+    tools = [project_inventory, project_search, project_read_many,
+             project_tree, project_list, project_read, project_write, project_edit,
              project_delete, project_move, project_mkdir, project_change_plan,
              project_change_apply, project_authorize, run_python]
     from .workspace_execution import runner_for
@@ -287,6 +287,4 @@ def build_tools(ws, emit, *, sandbox=None, execution_service=None):
                     tools.append(run_command)
             else:
                 tools.append(run_command)
-    if os.getenv('ARTORIAS_PROJECT_ANALYSIS', '1') == '1':
-        tools[:0] = [project_inventory, project_search, project_read_many]
     return tools

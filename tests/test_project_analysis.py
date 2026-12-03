@@ -197,14 +197,6 @@ def test_search_reports_unsupported_endpoint(project):
     assert tools['project_search'].invoke({'query': 'hello'})['stop_reason'] == 'unsupported'
 
 
-def test_first_phase_tools_can_be_disabled(project, monkeypatch):
-    _, _, _, workspace, _ = project
-    monkeypatch.setenv('ARTORIAS_PROJECT_ANALYSIS', '0')
-    names = {tool.name for tool in build_tools(workspace, lambda *_: None)}
-    assert 'project_read' in names
-    assert names.isdisjoint({'project_inventory', 'project_search', 'project_read_many'})
-
-
 def test_hidden_inventory_and_search_across_scan_modes(tmp_path, monkeypatch):
     from artorias_local_app.bootstrap import create_workspace
     from artorias_server.storage.sqlite import Store
