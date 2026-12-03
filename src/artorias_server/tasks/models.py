@@ -54,10 +54,22 @@ class LocationIntent(PlanObject):
 
 
 class Wait(PlanObject):
-    step_key: Text = Field(description="生产者的 item.key，必须来自同一计划的另一步。")
-    criterion_ref: Text = Field(description="生产者的 user 确认标准 ID 或 local_reviews 键。可引用生产者新增标准的 client_ref。")
-    verdict: Literal["met"] = Field(default="met", description="生产者的确认标准必须取得通过结论。")
-    artifact_role: Text = Field(default="response", description="待确认的生产者交付角色。文字结果使用 response。")
+    step_key: Text = Field(
+        description="待验收交付由哪一步产生。从同一计划的前置步骤复制 item.key，用于定位用户要确认的交付。",
+    )
+    criterion_ref: Text = Field(
+        description="用户要确认的验收标准。填写前置步骤所用的任务标准 ID，或其 step_spec.local_reviews 的键。"
+                    "引用该前置步骤新建的任务标准时可填 client_ref。所引用标准的 verification.method 必须是 user。",
+    )
+    verdict: Literal["met"] = Field(
+        default="met",
+        description="放行所需的用户验收结论。固定为 met，可省略。用户确认该标准对应的交付版本后，当前等待条件才满足。",
+    )
+    artifact_role: Text = Field(
+        default="response",
+        description="要让用户确认前置步骤的哪份交付。确认回复正文时填 response 或省略。"
+                    "确认文件时填前置步骤在 finish_step.deliveries 中为该文件使用的 role，并让该验收标准引用这份文件。",
+    )
 
 
 class StepSpec(PlanObject):
@@ -66,12 +78,12 @@ class StepSpec(PlanObject):
     criteria: list[Text] = Field(default_factory=list, description="本步文字验收条件，用于执行指导。用户确认规则写在 local_reviews。")
     local_reviews: dict[str, Criterion] = Field(
         default_factory=dict, max_length=30,
-        description="本步骤独有的验收规则。键为本步唯一标识，供下游 wait_for 引用。用户要求确认时填 user 验证方式。",
+        description="本步骤独有的验收规则。键为本步唯一标识。如果某个验收规则是需要用户确认，填 user 验证方式。",
     )
     criterion_refs: list[str] = Field(
         default_factory=list, description="适用于本步的任务标准 ID，或本步骤新增标准的 client_ref。空列表使用任务必选标准。本地验收键留在 local_reviews。",
     )
-    wait_for: list[Wait] = Field(default_factory=list, description="用户要求生产者的指定产物先获确认时使用。普通先后顺序只填 depends_on。")
+    wait_for: list[Wait] = Field(default_factory=list, description="如果当前Step需要依赖 前序Step的产物被用户确认 才能执行，则填写该字段；普通先后顺序依赖只填 depends_on。")
 
 
 class Item(PlanObject):

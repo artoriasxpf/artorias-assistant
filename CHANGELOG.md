@@ -15,8 +15,4 @@
 
 ## 0.6.0
 
-- Web 拆分为 HTML、CSS 与 ES Modules。
-- 业务表与 checkpoint 表增加时间字段、兼容迁移与自动更新时间。
-- Task 需求版本化 patch、来源快照、幂等交付与累积进展。
-- 上下文采用 Step 成果与分页引用，增加规划与运行时请求大小保护。
-- 详见 [v0.6 发布说明](docs/releases/release_v0.6.md)。
+- Web 拆分为静态模块，Task 新增版本化需求和幂等交付。迁移和其他改动见 [v0.6 发布说明](docs/releases/release_v0.6.md)。
