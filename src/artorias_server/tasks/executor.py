@@ -142,8 +142,21 @@ class TaskRuntime:
         yield 'assistant.final', {'text': text}
 
     def _scope(self, run, step):
-        groups = json.loads(step['scope']).get('allowed_tool_groups')
-        return dict(run, allowed_tool_groups=groups, step_key=step['key'],
+        scope = json.loads(step['scope'])
+        groups = scope.get('allowed_tool_groups')
+        locations = [*scope.get('input_locations', []), scope.get('output_target')]
+        interaction_locations = []
+        if any(locations):
+            recent = self.store.query(
+                """SELECT role,content FROM messages WHERE session=? AND
+                   rowid < (SELECT rowid FROM messages WHERE id=?) ORDER BY rowid DESC LIMIT 6""",
+                (run['session'], step['source_message_id']),
+            )
+            user_texts = [run['input'], *(row['content'] for row in recent if row['role'] == 'user')]
+            interaction_locations = [item for item in locations if item and item['intent'].strip()
+                                     and any(item['intent'] in user_text for user_text in user_texts)]
+        return dict(run, allowed_tool_groups=groups, interaction_locations=interaction_locations,
+                    step_key=step['key'],
                     task_step_id=step['key'], task_id=step['task'],
                     thread_id=run['id']+':'+step['key'], task_context=self.context.build(run, step))
 

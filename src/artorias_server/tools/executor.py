@@ -193,6 +193,14 @@ class WorkspaceToolExecutor:
             raise ValueError('请提供本机绝对目录路径')
         if access not in ('read', 'write'):
             raise ValueError('access 必须为 read 或 write')
+        if hasattr(self.workspace, 'permissions'):
+            workspace, canonical = self.workspace._target(path, directory=True)
+            try:
+                self.workspace._authorize(workspace, canonical, access, directory=True)
+            except MissingPermission:
+                pass
+            else:
+                return {'path': str(canonical), 'access': access, 'scope': 'existing'}
         request = ApprovalRequest('file_access', path, {'access':access, 'scope':'当前 Run；包含目录下的文件'})
         if call_id and hasattr(self.workspace, 'permissions'):
             ws = self.workspace

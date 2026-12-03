@@ -43,16 +43,17 @@ class Checkpoints:
         self.opened += 1
         async with self.local.open() as saver:yield saver
 
-class Sandbox:
-    def __init__(self):self.calls = []
-    async def run_python(self, workspace, path):
-        self.calls.append((workspace, path))
-        return {'exit_code': 0, 'output': '42'}
-
 def test_injected_backends_survive_approval_resume(tmp_path):
     db = Store(tmp_path/'app.sqlite');sid = db.session()
     db.submit(sid, 'run script', 'one');run = db.claim()
-    ws = MemoryWorkspace();sandbox = Sandbox();cp = Checkpoints(tmp_path/'injected.sqlite')
+    from artorias_local_app.bootstrap import create_workspace
+    from artorias_server.tools.execution_service import ExecutionService
+    from task_fixtures import InPlaceRunner
+
+    ws = create_workspace(db, sid, run['id'])
+    runner = InPlaceRunner(tmp_path)
+    execution = ExecutionService(tmp_path, db, runners={('device_fs', ws.catalog.device_id): runner})
+    cp = Checkpoints(tmp_path/'injected.sqlite')
     model = Model(disable_streaming=True, messages=iter([
         AIMessage(content='', tool_calls=[{'name':'run_python','args':{'path':'a.py'},'id':'c1','type':'tool_call'}]),
         AIMessage(content='finished'),
@@ -61,15 +62,15 @@ def test_injected_backends_survive_approval_resume(tmp_path):
     def factory(r):factory_calls.append(r['id']);return ws
     engine = DeepAgentRuntime(tmp_path, db, workspace_factory=factory,
         model_factory=lambda:model, checkpoint_provider=cp,
-        tool_factory=partial(build_tools, sandbox=sandbox))
+        tool_factory=partial(build_tools, execution_service=execution))
     async def collect(r):return [e async for e in engine.execute(r)]
     first = asyncio.run(collect(run))
     assert first[-1][0] == 'approval.requested'
-    assert sandbox.calls == []
+    assert runner.invocations == []
     db.finish(run, 'waiting');db.decide(run['id'], 'approve')
     second = asyncio.run(collect(db.claim()))
     assert second[-1] == ('assistant.final', {'text':'finished'})
-    assert sandbox.calls == [(ws, 'a.py')]
+    assert [request.path for request in runner.invocations] == ['a.py']
     assert cp.opened == 2 and factory_calls == [run['id'], run['id']]
     assert not (tmp_path/'checkpoints.sqlite').exists()
 

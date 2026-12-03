@@ -125,20 +125,16 @@ def test_remote_workspace_tool_routes_and_publishes(tmp_path,monkeypatch):
         assert written['publish_status'] == 'not_requested'
         assert (project/'live.txt').read_text() == 'live'
         read = await invoke('run_python', {
-            'mode': 'workspace_ro', 'output': None,
+            'mode': 'workspace_ro',
             'code': "from pathlib import Path\nprint(Path('live.txt').read_text())",
         }, 'live-read')
         assert read['execution_status'] == 'succeeded', read
         assert read['stdout_tail'].strip() == 'live'
-        with pytest.raises(ValueError, match='请省略 output'):
+        with pytest.raises(ValueError, match='Extra inputs are not permitted'):
             await invoke('run_python', {
                 'mode': 'workspace_rw', 'output': {'target': 'reports'}, 'code': 'pass',
             }, 'invalid-output')
-        staged = await invoke('run_python',dict(code="from pathlib import Path\nimport os\n(Path(os.environ['ARTORIAS_OUTPUT_DIR'])/'x.txt').write_text('ok')",
-                                     output={'target':'reports'}),'staged')
-        assert staged['publish_status']=='succeeded',staged
-        assert (project/'reports/x.txt').read_text()=='ok'
-        assert len(approvals)==4
+        assert len(approvals)==3
         assert not (tmp_path/'logical-only').exists()
     asyncio.run(run())
 
@@ -349,3 +345,24 @@ def test_declared_external_workspace_directories(tmp_path):
             assert 'changed' in result['stdout_tail']
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('name,args', [('run_python', {'code': 'pass'}), ('run_command', {'argv': ['rg', 'test']})])
+def test_runtime_execution_schema_only_accepts_in_place_parameters(name, args):
+    from pydantic import ValidationError
+    from artorias_server.tools.schemas.execution import CommandArguments, RunPythonArguments
+
+    schema = {'run_python': RunPythonArguments, 'run_command': CommandArguments}[name]
+    fields = schema.model_json_schema()['properties']
+    assert fields['mode']['enum'] == ['workspace_ro', 'workspace_rw']
+    assert all(field.get('description') for key, field in fields.items() if key != 'tool_call_id')
+    for field in ('inputs', 'output', 'code_directory', 'allow_delete', 'execution_hint', 'environment'):
+        assert field not in fields
+        with pytest.raises(ValidationError):
+            schema.model_validate(dict(args, tool_call_id='test', **{field: None}))
+    for mode in ('workspace_copy', 'isolated'):
+        with pytest.raises(ValidationError):
+            schema.model_validate(dict(args, tool_call_id='test', mode=mode))
+    assert schema.model_validate(dict(args, tool_call_id='test')).to_request().mode == 'workspace_ro'
+    with pytest.raises(ValidationError):
+        schema.model_validate(dict(args, tool_call_id='test', write_roots=['/external']))

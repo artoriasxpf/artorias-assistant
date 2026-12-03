@@ -185,7 +185,10 @@ def test_revoke_after_execution_blocks_publication(tmp_path):
         (root/'outputs/a').write_text('ok')
         with db.tx() as c:c.execute('DELETE FROM workspace_grants')
     ws,service,db=setup(tmp_path,Backend(action))
-    plan=service.prepare(ws,'call',{'path':'script.py'})
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    ws.catalog.grant(str(outside), 'write')
+    plan = service.prepare(ws, 'call', {'path': 'script.py', 'output': {'target': str(outside)}})
     result=execute(service,ws,plan)
     assert not result.get('published')
 
@@ -237,42 +240,6 @@ def test_artifact_api_ownership(tmp_path):
         assert response.status_code==200 and response.content==b'\x00binary'
         other=db.session()
         assert client.get(path.replace(ws.session,other),headers=headers).status_code==404
-
-
-@pytest.mark.parametrize('entry', [{'path':'script.py'}, {'code':'print("内联")'}], ids=['path','code'])
-def test_real_graph_approval_resume_publishes_once(tmp_path, entry):
-    from functools import partial
-    from langchain_core.messages import AIMessage
-    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-    from artorias_server.runtime.service import DeepAgentRuntime
-    from artorias_server.tools.registry import build_tools
-    class Model(GenericFakeChatModel):
-        def bind_tools(self,*args,**kwargs):return self
-    def write_output(plan, root):
-        assert (root/'app/__entry__.py').read_text() == entry.get('code', 'print(42)')
-        (root/'outputs/a.bin').write_bytes(b'\x00\xff')
-
-    backend=Backend(write_output)
-    ws,service,db=setup(tmp_path,backend)
-    run=db.query('SELECT * FROM runs')[0]
-    model=Model(disable_streaming=True,messages=iter([
-        AIMessage(content='',tool_calls=[{'name':'run_python','args':{**entry,'args':['hello world'],'output':{'target':'out'}},'id':'actual-call','type':'tool_call'}]),
-        AIMessage(content='saved')]))
-    engine=DeepAgentRuntime(tmp_path/'data',db,workspace_factory=lambda r:ws,model_factory=lambda:model,tool_factory=partial(build_tools,execution_service=service))
-    async def collect(r):return [x async for x in engine.execute(r)]
-    first=asyncio.run(collect(run))
-    assert first[-1][0]=='approval.requested' and backend.calls==0
-    approval = first[-1][1]['requests'][0]
-    assert approval['output']['target']=='out'
-    if 'code' in entry:
-        import hashlib
-        assert approval['path'] == '内联 Python 代码'
-        assert approval['script_sha256'] == hashlib.sha256(entry['code'].encode()).hexdigest()
-        assert approval['inputs'] == []
-    db.finish(run,'waiting',approval=first[-1][1]);db.decide(run['id'],'approve')
-    second=asyncio.run(collect(db.claim()))
-    assert second[-1][0]=='assistant.final' and backend.calls==1
-    assert ws.read_bytes('out/a.bin')==b'\x00\xff'
 
 
 def test_inline_code_revalidates_staging_and_rejects_changed_request(tmp_path):
@@ -391,7 +358,12 @@ def test_startup_resumes_collected_publication_without_execution(tmp_path):
 
 def test_permission_revoked_before_execution(tmp_path):
     ws,service,db=setup(tmp_path,Backend())
-    plan=service.prepare(ws,'call',{'path':'script.py'})
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    script = outside / 'script.py'
+    script.write_text('print(42)')
+    ws.catalog.grant(str(outside), 'read')
+    plan = service.prepare(ws, 'call', {'path': str(script)})
     with db.tx() as c:c.execute('DELETE FROM workspace_grants')
     result=execute(service,ws,plan)
     assert result['execution_status']=='stale_plan' and service.backend.calls==0
@@ -447,3 +419,48 @@ def test_remembered_python_permission_matches_only_same_plan(tmp_path):
     assert result['execution_status'] == 'rejected'
     assert requests[1]['script_sha256'] != plan['inputs'][0]['sha256']
     assert backend.calls == 1
+
+
+@pytest.mark.parametrize('entry', [{'path': 'script.py'}, {'code': 'print("内联")'}], ids=['path', 'code'])
+def test_in_place_python_graph_executes_once_after_approval(tmp_path, entry):
+    from functools import partial
+
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    from artorias_server.runtime.service import DeepAgentRuntime
+    from artorias_server.tools.registry import build_tools
+    from task_fixtures import InPlaceRunner
+
+    class Model(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            python = next(tool for tool in tools if tool.name == 'run_python')
+            assert 'tool_call_id' not in python.tool_call_schema.model_json_schema()['properties']
+            return self
+
+    ws, service, db = setup(tmp_path, Backend())
+    runner = InPlaceRunner(tmp_path)
+    service.runners[('device_fs', ws.catalog.device_id)] = runner
+    run, = db.query('SELECT * FROM runs')
+    args = {**entry, 'args': ['hello world'], 'mode': 'workspace_rw'}
+    model = Model(disable_streaming=True, messages=iter([
+        AIMessage(content='', tool_calls=[{'name': 'run_python', 'args': args, 'id': 'python'}]),
+        AIMessage(content='completed'),
+    ]))
+    engine = DeepAgentRuntime(tmp_path / 'data', db, workspace_factory=lambda _: ws,
+                              model_factory=lambda: model,
+                              tool_factory=partial(build_tools, execution_service=service))
+
+    async def collect(attempt):
+        return [event async for event in engine.execute(attempt)]
+
+    first = asyncio.run(collect(run))
+    assert first[-1][0] == 'approval.requested'
+    assert first[-1][1]['requests'][0]['mode'] == 'workspace_rw'
+    assert not runner.invocations
+    db.finish(run, 'waiting', approval=first[-1][1])
+    db.decide(run['id'], 'approve')
+    second = asyncio.run(collect(db.claim()))
+    assert second[-1] == ('assistant.final', {'text': 'completed'})
+    request, = runner.invocations
+    assert request.model_dump(include=set(args)) == args

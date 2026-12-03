@@ -36,8 +36,8 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 - **会话和事件**。网页左侧选择会话，右侧查看最新回合的回复和完整过程，向上滚动可加载早期回合。Enter 发送，Shift+Enter 换行，输入法组词期间由输入法处理 Enter。切换工作区会影响新任务，已有任务保留原绑定。
 - **Task 和 Work Plan**。Task Plan 建立步骤依赖。普通依赖等待前置步骤完成，用户确认依赖等待指定交付版本验收通过。较大的步骤可拆为多个工作单元，按依赖调度，汇总后交付。关键词召回由 Search 索引提供。[Task 设计](docs/design/task_design.md) · [通用 Work Plan](docs/design/general_task_work_plan.md)
-- **工作区文件**。支持工作区相对路径、授权的本机绝对路径和 `workspace://ID/path`。可通过 `project_tree` 浏览、`project_list` 完整列出直属条目及文件大小，也可清点、搜索、分页读取、编辑、移动和保存变更。macOS 可用系统窗口选择本机目录。默认云端逻辑空间由当前服务的数据目录托管。[工作区设计](docs/design/workspace_design.md) · [文件工具](docs/design/project_tooling.md)
-- **脚本与命令**。Python 支持脚本路径或内联代码，以及隔离、工作副本、就地只读和就地读写。隔离或副本执行可收集并按策略发布产物。受限命令可用性由 Runner 和安装环境决定，支持的命令包括 `rg`、`git status`、`ruff format`。就地执行在审批允许的范围内操作原目录。[本地执行与远程 Runner](docs/design/local_agent_execution.md)
+- **工作区文件**。支持工作区相对路径、授权的本机绝对路径和 `workspace://ID/path`。可通过 `project_tree` 浏览、`project_list` 完整列出直属条目及文件大小，也可清点、搜索、分页读取、编辑、移动和保存变更。已绑定工作区内可直接读写。当前步骤从用户交互确定的外部本机位置可直接读取，写入与删除需要已有授权或审批。macOS 可用系统窗口选择本机目录。默认云端逻辑空间由当前服务的数据目录托管。[工作区设计](docs/design/workspace_design.md) · [文件工具](docs/design/project_tooling.md)
+- **脚本与命令**。Python 接受脚本路径或内联代码。Python 和受限命令均使用就地执行，默认 `workspace_ro`，需要修改时显式用 `workspace_rw`。受限命令可用性由 Runner 和安装环境决定，支持的命令包括 `rg`、`git status`、`ruff format`。就地执行在审批允许的范围内操作原目录。[本地执行与远程 Runner](docs/design/local_agent_execution.md)
 
 ## 项目结构
 

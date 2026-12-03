@@ -134,11 +134,18 @@ def test_approval_reject_resume(tmp_path,monkeypatch):
     model=FakeModel(disable_streaming=True,messages=replies)
     monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda **_: model)
     db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'运行','k');run=db.claim()
+    from functools import partial
     from artorias_local_app.bootstrap import create_workspace
-    from artorias_device.tools.python_backend import DockerPythonBackend
-    create_workspace(db,sid,run['id']).write('x.py','print(42)',expected=None)
-    monkeypatch.setattr(DockerPythonBackend,'profile',lambda self:{'image':'test-image','location':'device'})
-    async def collect(r):return [e async for e in DeepAgentRuntime(tmp_path,db).execute(r)]
+    from artorias_server.tools.execution_service import ExecutionService
+    from artorias_server.tools.registry import build_tools
+    from task_fixtures import InPlaceRunner
+
+    ws = create_workspace(db, sid, run['id'])
+    ws.write('x.py','print(42)',expected=None)
+    runner = InPlaceRunner(tmp_path)
+    execution = ExecutionService(tmp_path, db, runners={('device_fs', ws.catalog.device_id): runner})
+    engine = DeepAgentRuntime(tmp_path, db, tool_factory=partial(build_tools, execution_service=execution))
+    async def collect(r):return [e async for e in engine.execute(r)]
     first=asyncio.run(collect(run));assert first[-1][0]=='approval.requested'
     request=first[-1][1]['requests'][0]
     assert request['request_id'] and request['key']=='code_execution'

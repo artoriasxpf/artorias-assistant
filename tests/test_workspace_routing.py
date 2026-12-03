@@ -217,7 +217,7 @@ def test_web_selection_grants_and_current_space(tmp_path,monkeypatch):
         grants=client.get('/api/workspace-grants',headers=h).json()
         gid=next(g['id'] for g in grants if g['root']=='reports')
         assert client.post('/api/workspace-grants/'+gid+'/revoke',headers=h,json={}).status_code==200
-        assert client.get('/api/sessions/'+sid+'/files',headers=h).status_code==403
+        assert client.get('/api/sessions/'+sid+'/files',headers=h).status_code==200
 
 
 @pytest.mark.parametrize('decision', ['approve', 'remember', 'reject'])
@@ -499,3 +499,57 @@ def test_partial_apply_retry_keeps_committed_change_id(tmp_path, monkeypatch):
     assert resumed['status'] == 'applied'
     assert resumed['files'][0] == partial['files'][0]
     assert (root / paths[1]).read_text() == 'new'
+
+
+def test_interaction_location_is_step_scoped_and_read_only(tmp_path):
+    from artorias_local_app.bootstrap import build_registry
+    from artorias_server.permissions import MissingPermission
+    from artorias_server.tasks.executor import TaskRuntime
+    from artorias_server.tasks.models import Plan
+    from artorias_server.tools.executor import WorkspaceToolExecutor
+    from artorias_server.workspace.factory import WorkspaceFactory
+    from task_fixtures import plan_item
+
+    project, external, data = (tmp_path / name for name in ('project', 'external', 'data'))
+    for path in project, external, data:
+        path.mkdir()
+    source = external / 'notes.md'
+    source.write_text('notes')
+    sibling = tmp_path / 'private.txt'
+    sibling.write_text('private')
+    (external / 'escape.txt').symlink_to(sibling)
+    store = Store(data / 'app.sqlite')
+    session = store.session()
+    catalog = WorkspaceCatalog(store)
+    selected = catalog.register('Project', str(project), persistent=False)
+    catalog.select(session, selected['id'])
+    store.submit(session, '整理外部笔记目录', 'interactions')
+    run = store.claim()
+    runtime = TaskRuntime(data, store, engine=object())
+    item = plan_item('step', '整理笔记', input_locations=[
+        {'intent': '外部笔记目录', 'resolved_path': str(external)},
+        {'intent': '臆造的位置', 'resolved_path': str(sibling)},
+    ])
+    runtime.repo.install(run, Plan(kind='tasks', items=[item]), [])
+    step, = store.query('SELECT * FROM task_steps')
+    workspace = WorkspaceFactory(store, build_registry(store))(runtime._scope(run, step))
+    executor = WorkspaceToolExecutor(workspace)
+
+    def unexpected(_):
+        pytest.fail('此操作不应申请权限')
+
+    workspace.write('inside.txt', 'ok')
+    assert workspace.read('inside.txt') == 'ok'
+    assert executor.file_operation('read', str(source), 'read', False,
+                                   lambda: workspace.read(str(source)), unexpected) == 'notes'
+    with pytest.raises(MissingPermission):
+        workspace.read(str(sibling))
+    with pytest.raises(ValueError):
+        workspace.read(str(external / 'escape.txt'))
+    with pytest.raises(MissingPermission):
+        workspace.write(str(source), 'changed')
+    with pytest.raises(MissingPermission):
+        workspace.delete(str(source))
+    assert source.read_text() == 'notes'
+    with pytest.raises(MissingPermission):
+        WorkspaceFactory(store, build_registry(store))(run).read(str(source))

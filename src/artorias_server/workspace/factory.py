@@ -6,4 +6,7 @@ class WorkspaceFactory:
         self.store, self.registry = store, registry
 
     def __call__(self, run):
-        return WorkspaceService(self.store, run['session'], run['id'], run.get('task_id'), registry=self.registry)
+        return WorkspaceService(
+            self.store, run['session'], run['id'], run.get('task_id'), registry=self.registry,
+            interaction_locations=run.get('interaction_locations', ()),
+        )

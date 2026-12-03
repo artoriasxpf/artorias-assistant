@@ -49,6 +49,11 @@ class RequirementPatch(PlanObject):
 
 class LocationIntent(PlanObject):
     intent: Text = Field(description="保留用户原文中的位置或文件名。只有明确路径时才写绝对路径。")
+    resolved_path: str | None = Field(
+        default=None,
+        description="只有能从用户明确给出的位置或已知设备上下文确定本机绝对路径时才填。"
+                    "目录填实际目标目录，文件填文件本身。路径不确定时省略，禁止猜测或扩大到父目录。",
+    )
     device_id: str | None = Field(default=None, description="仅填写已知设备 ID。")
     workspace_id: str | None = Field(default=None, description="仅填写已知工作区 ID。")
 
@@ -99,8 +104,8 @@ class Item(PlanObject):
         default_factory=list, description="普通执行顺序。仅引用本计划内必须先交付的其他 item key。禁止自引用和环。需要先获用户确认时使用 wait_for。",
     )
     task_patch: RequirementPatch = Field(default_factory=RequirementPatch, description="continue 或 refine 的永久需求变更。没有变更时省略。new 和 followup 使用 initial_requirements。")
-    input_locations: list[LocationIntent] = Field(default_factory=list, description="用户明确指定的输入文件或目录。")
-    output_target: LocationIntent | None = Field(default=None, description="用户明确指定的输出位置。")
+    input_locations: list[LocationIntent] = Field(default_factory=list, description="当前用户交互明确指定或可确定的输入文件或操作目录。")
+    output_target: LocationIntent | None = Field(default=None, description="当前用户交互明确指定或可确定的输出文件或目录。")
     allowed_tool_groups: list[Literal["project_read", "project_write", "execution"]] | None = Field(default=None, description="仅允许本步所需的工具组。只读步骤可指定 project_read。")
 
     @model_validator(mode="after")

@@ -2,12 +2,11 @@
 import asyncio
 import json
 import os
-from pathlib import PurePosixPath
 from time import monotonic
 from urllib.parse import urlsplit
 import httpx
 
-from artorias_shared.execution.models import DirectoryAccessError, safe_relative
+from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob, digest
 
 
@@ -79,29 +78,6 @@ async def workspace_execution(service, ws, call_id, req, approve, emit, name):
     runner = runner_for(service, ws)
     if runner is None:
         raise ValueError('该 workspace 未配置就地执行器')
-    def check(relative, action, is_directory):
-        if relative != '.':
-            relative = safe_relative(relative)
-        target = str(PurePosixPath(binding['root']) / relative)
-        resource = dict(workspace_id=binding['id'], location_id=binding['location_id'],
-                        resource_kind='directory' if is_directory else 'file',root=target,action=action)
-        if not ws.permissions.matching(ws.session,resource):
-            ws.catalog.authorize(binding['location_id'],target,action,ws.run)
-
-    def authorize():
-        # The cloud runtime compares logical grants. Only the owner can resolve
-        # symlinks, validate directory identity and apply its local policy.
-        check(req.working_directory or '.', 'write' if req.mode in ('workspace_rw','workspace_copy') else 'read',True)
-        for item in req.inputs:
-            check(item.resource,'read',item.directory)
-        if name == 'run_python' and req.mode in ('isolated','workspace_copy'):
-            if req.path:
-                check(req.path,'read',False)
-            if req.code_directory:
-                check(req.code_directory,'read',True)
-            if req.output.publish == 'auto_if_authorized':
-                check(req.output.target or 'artifacts','write',True)
-
     def directories():
         approval = []
         for access, paths in (('read', req.read_roots), ('write', req.write_roots)):
@@ -114,11 +90,10 @@ async def workspace_execution(service, ws, call_id, req, approve, emit, name):
                     ws.catalog._safe_root(str(target))
                 except ValueError as error:
                     raise DirectoryAccessError(path, access, 'protected_directory', str(error)) from error
-                resource = dict(workspace_id=workspace['id'], location_id=workspace['location_id'],
-                                resource_kind='directory', root=str(target), action=access)
                 try:
-                    if not ws.permissions.matching(ws.session, resource):
-                        ws.catalog.authorize(resource['location_id'], resource['root'], access, ws.run)
+                    ws._authorize(workspace, target, access, directory=True, check_canonical=False)
+                except ValueError as error:
+                    raise DirectoryAccessError(path, access, 'invalid_directory', str(error)) from error
                 except PermissionError:
                     approval.append({'path': path, 'access': access})
         return approval
@@ -129,7 +104,6 @@ async def workspace_execution(service, ws, call_id, req, approve, emit, name):
         emit('tool.result', dict(result, name=name, call_id=call_id))
         return result
 
-    authorize()
     context = dict(session=ws.session, run=ws.run, task=ws.task, step=getattr(ws,'step',None), call=call_id)
     eid = 'exec_' + digest(context)[:40]
     job = WorkspaceJob(execution_id=eid, workspace_id=binding['id'], location_id=binding['location_id'],
@@ -168,13 +142,13 @@ async def workspace_execution(service, ws, call_id, req, approve, emit, name):
         additional_access = row['plan'].get('additional_directory_access', [])
         approved = approve(dict(kind='code_execution',execution_id=eid, tool=name,
             path=getattr(req,'path',None), code=getattr(req,'code',None), argv=getattr(req,'argv',None),
-            inputs=[i.model_dump() for i in req.inputs], dependencies=getattr(req,'dependencies',[]),
+            dependencies=getattr(req,'dependencies',[]),
             plan_hash=remote['plan_hash'], execution_location=binding['location_id'],
-            working_directory=remote['directory'], mode=req.mode, network='none', output=remote.get('output'),
+            working_directory=remote['directory'], mode=req.mode, network='none',
             read_roots=req.read_roots, write_roots=req.write_roots,
             additional_directory_access=additional_access,
             timeout_seconds=req.timeout_seconds, allow_remember=False,
-            notice='直接写入原目录，超时或失败可能保留部分修改' if req.mode=='workspace_rw' else '审批后按产物策略发布' if 'staged_id' in remote else '工作空间只读'))
+            notice='直接写入原目录，超时或失败可能保留部分修改' if req.mode=='workspace_rw' else '工作空间只读'))
         if approved != 'approve':
             if repo.transition(eid,'awaiting_approval','rejected'):
                 repo.save(eid,'rejected',dict(execution_id=eid,execution_status='rejected',publish_status='not_requested'))
@@ -183,7 +157,6 @@ async def workspace_execution(service, ws, call_id, req, approve, emit, name):
                 except (httpx.TransportError, ValueError):
                     pass  # The runtime permanently rejects start; the prepared plan also expires.
         else:
-            authorize()
             try:
                 for item in directories():
                     if item not in additional_access:
