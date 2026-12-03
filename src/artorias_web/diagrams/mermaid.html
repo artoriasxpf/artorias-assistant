@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Mermaid 图表</title>
+    <style>
+      :root { color-scheme: dark; }
+      body { margin: 0; padding: 8px 10px; background: #0e1117; }
+      #diagram > svg { display: block; max-width: none !important; }
+    </style>
+    <script defer src="../js/vendor/mermaid-12.4.1.min.js"></script>
+    <script defer src="../js/mermaid-frame.js"></script>
+  </head>
+  <body><div id="diagram"></div></body>
+</html>

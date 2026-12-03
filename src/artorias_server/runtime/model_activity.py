@@ -13,7 +13,7 @@ def track_model_request(emit, stage):
     payload = {'request_id': uid(), 'stage': stage}
     emit('model.started', payload)
     try:
-        yield
+        yield payload['request_id']
     finally:
         emit('model.finished', payload)
 

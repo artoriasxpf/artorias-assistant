@@ -21,6 +21,7 @@
 | `assistant.final` | 本轮最终回复、澄清问题或各任务结果拼接完成 | `text`（可能为空） |
 | `model.started` | 开始等待一次规划或 Agent 模型请求 | `request_id`、`stage`（`planner` / `agent`）；任务模式另有 `task_id` |
 | `model.finished` | 同一次模型请求结束；如果流提前关闭，由 Run 终态结束加载提示 | 字段与对应的 `model.started` 相同 |
+| `task.submission_repair.failed` | 单次 `finish_step` 或 `finish_work_unit` 补交失败 | `tool`、`stage`、`attempt`、`max_attempts`、`mode`、`request_id`、`failure_stage`、`error_code`、`reason`、`status`。解析失败可带有限的模型输出片段和 `json_error` 位置，字段校验失败带 `issues` |
 | `tool.call` | 运行时从完整模型消息读取工具调用，每次调用写一条 | `call_id`、`name`、`args`；任务模式另有 `task_id` |
 | `tool.result` | 工具消息进入图状态；工具失败也以 `status='error'` 的结果返回，不中断运行 | 普通结果为 `call_id`、`name`、`status`、`content`；任务模式另有 `task_id`。Python 详细结果字段见下文 |
 | `approval.requested` | 图暂停等待审批，同步记录等待状态 | `requests`（审批对象列表，见下文）；任务模式另有 `task_id` |

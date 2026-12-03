@@ -259,6 +259,49 @@ def test_exhausted_finish_repairs_preserve_pending_and_summary(tmp_path):
     assert sum(request["stage"] == "step_repair" for request in repairs) == 2
 
 
+def test_finish_step_logs_each_failed_json_repair(tmp_path, monkeypatch):
+    from artorias_server.scheduler.service import Scheduler
+    from artorias_server.tasks.executor import TaskRuntime
+    from artorias_server.tasks.models import Plan
+
+    class FakeJSONModel(FakeModel):
+        structured_output_mode: str = "json_object"
+
+    monkeypatch.setenv("ARTORIAS_STRUCTURED_OUTPUT_MODE", "auto")
+    malformed = '{"final_text": "' + 'a' * 2000
+    model = FakeJSONModel(disable_streaming=True, messages=iter([
+        AIMessage(content="仅回复了正文"),
+        AIMessage(content=malformed),
+        AIMessage(content='["不是对象"]'),
+    ]))
+    store = Store(tmp_path / "app.sqlite")
+    session = store.session()
+    store.submit(session, "生成报告", "run")
+    run = store.claim()
+    engine = DeepAgentRuntime(tmp_path, store, model_factory=lambda: model)
+    runtime = TaskRuntime(tmp_path, store, engine)
+    runtime.repo.install(run, Plan(kind="tasks", items=[plan_item("a", "生成报告")]), [])
+
+    asyncio.run(drive_scheduler(Scheduler(store, runtime), run))
+
+    events = store.events(session, 0)
+    failures = [json.loads(event["payload"]) for event in events
+                if event["kind"] == "task.submission_repair.failed"]
+    first, second = failures
+    assert store.query("SELECT status FROM runs")[0]["status"] == "failed"
+    assert [event["attempt"] for event in failures] == [1, 2]
+    assert [event["error_code"] for event in failures] == ["invalid_structured_json", "invalid_structured_output"]
+    assert all(event["mode"] == "json_object" and event["failure_stage"] == "decode" for event in failures)
+    assert first["output_chars"] == len(malformed)
+    assert len(first["output_head"]) == len(first["output_tail"]) == 600
+    assert first["json_error"]["line"] == 1
+    assert second["output_preview"] == '["不是对象"]'
+    requests = [json.loads(event["payload"]) for event in events if event["kind"] == "model.started"]
+    assert [event["request_id"] for event in failures] == [
+        request["request_id"] for request in requests if request["stage"] == "step_repair"
+    ]
+
+
 def test_invalid_finish_step_gets_one_repair_and_no_missing_submission_fallback(tmp_path):
     from artorias_server.scheduler.service import Scheduler
     from artorias_server.tasks.executor import TaskRuntime

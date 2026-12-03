@@ -131,6 +131,15 @@ def test_web_modules_served(tmp_path):
     page=client.get('/')
     assert page.status_code==200 and 'type="module"' in page.text
     assert '<style>' not in page.text and '<script>' not in page.text
-    for file in ('app.js','api.js','events.js','workspace.js','reload.js','styles.css'):
+    for file in ('app.js','api.js','events.js','workspace.js','reload.js','markdown.js',
+                 'reply-markdown.js','mermaid-frame.js','styles.css'):
         assert client.get('/static/'+('css/' if file.endswith('.css') else 'js/')+file).status_code==200
+    parser = client.get('/static/js/vendor/markdown-it-15.0.3.mjs')
+    assert parser.status_code == 200
+    assert 'javascript' in parser.headers['content-type']
+    diagram = client.get('/static/diagrams/mermaid.html')
+    assert diagram.status_code == 200 and 'Content-Security-Policy' in diagram.text
+    for asset in ('mermaid-12.4.1.min.js', 'highlight-11.12.0.mjs', 'markdown-it-footnote-4.0.0.mjs'):
+        library = client.get('/static/js/vendor/' + asset)
+        assert library.status_code == 200 and 'javascript' in library.headers['content-type']
     assert client.get('/api/sessions').status_code==401

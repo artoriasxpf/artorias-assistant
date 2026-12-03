@@ -1,5 +1,6 @@
 import { api, bootstrap, headers } from './api.js';
 import { watch } from './events.js';
+import { showReplyMarkdown } from './reply-markdown.js';
 import { setupWorkspace, showWorkspace } from './workspace.js';
 
 const $ = id => document.getElementById(id);
@@ -52,6 +53,7 @@ const EVENT_LABELS = {
   'run.cancelled': '运行取消', 'run.interrupted': '运行中断',
   'task.plan': '任务计划', 'task.started': '任务开始', 'task.resumed': '任务恢复',
   'task.delivered': '任务交付', 'task.failed': '任务失败', 'task.interrupted': '任务中断',
+  'task.submission_repair.failed': '补交失败',
   'work.plan.created': '工作计划', 'work.plan.updated': '工作计划已更新', 'work.unit.started': '步骤开始',
   'work.unit.completed': '步骤完成', 'work.unit.suspended': '步骤暂停', 'work.source.changed': '来源已变更', 'work.plan.waiting': '工作计划已暂停',
   'work.plan.resumed': '继续工作计划', 'work.idle': '等待继续',
@@ -181,7 +183,9 @@ function userBubble(run, text) {
 
 function assistantBubble(run, text) {
   const entry = bubble('assistant', 'Artorias', '最终回复', run, 'reply');
-  entry.article.append(element('div', text, 'message-text'));
+  const content = element('div', undefined, 'message-text');
+  entry.article.append(content);
+  showReplyMarkdown(content, text);
   return entry.article;
 }
 
@@ -228,12 +232,12 @@ function promoteStream(run, text) {
     stream.article.classList.add('entry-assistant');
     stream.label.textContent = 'Artorias';
     stream.sub.textContent = '最终回复';
-    stream.content.textContent = text ?? stream.text;
     if (run) {
       const turn = turnFor(run);
       turn.reply.append(stream.article);
       turn.activity.hidden = !turn.steps.childElementCount;
     }
+    showReplyMarkdown(stream.content, text ?? stream.text);
     return;
   }
   if (text) assistantBubble(run, text);
