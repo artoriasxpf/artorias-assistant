@@ -73,3 +73,26 @@ def test_timeline_restores_only_in_flight_model_output(tmp_path):
     events = page(store, session, None, 1)['turns'][0]['events']
     assert [e['kind'] for e in events] == ['model.started', 'assistant.delta']
     assert events[-1]['payload']['text'] == '当前输出'
+
+
+def test_timeline_restores_archived_work_plan_once(tmp_path):
+    from artorias_server.sse.timeline import page, process_page
+
+    store = Store(tmp_path / 'app.sqlite')
+    session = store.session()
+    run = store.submit(session, '读取文档', 'archived')
+    store.emit(session, run['id'], 'work.plan.created', {'plan_id': 'old-plan'})
+    store.finish(dict(run, session=session), 'completed', '报告')
+    original = {'plan_id': 'old-plan', 'step_key': 'read-docs', 'steps': [
+        {'id': 'old-unit', 'kind': 'read_group', 'status': 'completed', 'target': 'docs.md'},
+    ]}
+    store.emit(session, run['id'], 'work.plan.snapshot', original)
+
+    timeline = page(store, session, None, 1)
+    (snapshot,) = timeline['turns'][0]['historical_work']
+    assert snapshot['kind'] == 'work.plan.snapshot'
+    assert snapshot['payload'] == original
+    events = process_page(store, session, run['id'], 0, timeline['cursor'], 100)['events']
+    assert [event['kind'] for event in events] == [
+        'message.accepted', 'work.plan.created', 'assistant.final', 'run.completed',
+    ]

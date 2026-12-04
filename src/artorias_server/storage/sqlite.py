@@ -147,14 +147,6 @@ class Store:
         with self.tx() as c:
             recover(c)
             has_plans = c.execute("SELECT 1 FROM sqlite_master WHERE name='task_plans'").fetchone()
-            if c.execute("SELECT 1 FROM sqlite_master WHERE name='work_plans'").fetchone():
-                for run in c.execute("""
-                    SELECT r.* FROM runs r WHERE r.status IN ('queued','running','waiting','analysis_waiting','work_waiting')
-                      AND EXISTS (SELECT 1 FROM work_plans p WHERE p.run=r.id AND p.status IN ('running','waiting'))
-                """).fetchall():
-                    c.execute("UPDATE runs SET status='interrupted' WHERE id=?", (run['id'],))
-                    c.execute("UPDATE jobs SET status='done' WHERE run=?", (run['id'],))
-                    event(c, run, 'run.interrupted', {'reason': '旧分析计划已停止，已提交的笔记可以在后续任务中查询。'})
             for run in c.execute("SELECT * FROM runs WHERE status IN ('running','analysis_waiting','work_waiting','waiting')").fetchall():
                 rid, status = run['id'], run['status']
                 has_units = c.execute("""SELECT 1 FROM execution_steps s JOIN execution_units u ON u.step_id=s.id

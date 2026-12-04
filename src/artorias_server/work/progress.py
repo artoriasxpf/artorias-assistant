@@ -1,4 +1,4 @@
-"""Timeline projections for current plans and archived analysis plans."""
+"""Timeline projections for general execution plans."""
 import json
 from graphlib import TopologicalSorter
 from heapq import heapify, heappop, heappush
@@ -18,24 +18,6 @@ def ordered(units, dependencies):
         graph.done(key)
         for successor in graph.get_ready():
             heappush(ready, positions[successor])
-
-
-def analysis_steps(db, plan):
-    units, dependencies = {}, {}
-    for row in db.execute(
-        "SELECT id,kind,inputs,dependencies,status FROM work_units WHERE plan=? AND status!='obsolete' ORDER BY ordinal",
-        (plan,),
-    ):
-        inputs = json.loads(row['inputs'])
-        paths = inputs.get('paths', [])
-        units[row['id']] = dict(
-            id=row['id'], kind=row['kind'], status=row['status'],
-            target=inputs.get('reference') or '、'.join(paths[:2]),
-            target_count=len(paths), start=inputs.get('start'),
-        )
-        dependencies[row['id']] = json.loads(row['dependencies'])
-    return list(ordered(units, {key: [dep for dep in deps if dep in units]
-                                for key, deps in dependencies.items()}))
 
 
 def general_steps(db, step, *, unit_id=None, outcome=None):
