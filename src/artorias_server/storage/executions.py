@@ -11,9 +11,6 @@ class ExecutionRepository:
                 task_id TEXT, task_step_id TEXT, tool_call_id TEXT NOT NULL,
                 request_hash TEXT NOT NULL, plan TEXT NOT NULL,
                 result TEXT, status TEXT NOT NULL, UNIQUE(session_id,run_id,task_id,tool_call_id))''')
-            c.execute('''CREATE TABLE IF NOT EXISTS execution_publications(
-                operation_id TEXT PRIMARY KEY, execution_id TEXT NOT NULL,
-                target TEXT NOT NULL, status TEXT NOT NULL, result TEXT)''')
             ensure_timestamps(c)
 
     def get(self, execution_id):
@@ -37,11 +34,3 @@ class ExecutionRepository:
     def save(self,eid,status,result):
         with self.store.tx() as c:
             c.execute('UPDATE python_executions SET status=?,result=? WHERE id=?',(status,json.dumps(result),eid))
-
-    def publication(self, op):
-        rows=self.store.query('SELECT * FROM execution_publications WHERE operation_id=?',(op,))
-        return rows[0] if rows else None
-
-    def published(self, eid, op, target, result):
-        with self.store.tx() as c:
-            c.execute('INSERT INTO execution_publications(operation_id,execution_id,target,status,result) VALUES(?,?,?,?,?) ON CONFLICT(operation_id) DO UPDATE SET status=excluded.status,result=excluded.result',(op,eid,target,'completed',json.dumps(result)))

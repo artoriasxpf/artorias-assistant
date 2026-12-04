@@ -36,8 +36,8 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 - **会话和事件**。网页左侧选择会话，右侧查看最新回合的回复和完整过程，向上滚动可加载早期回合。Enter 发送，Shift+Enter 换行，输入法组词期间由输入法处理 Enter。切换工作区会影响新任务，已有任务保留原绑定。
 - **Task 和 Work Plan**。Task Plan 建立步骤依赖。普通依赖等待前置步骤完成，用户确认依赖等待指定交付版本验收通过。较大的步骤可拆为多个工作单元，按依赖调度，汇总后交付。关键词召回由 Search 索引提供。[Task 设计](docs/design/task_design.md) · [通用 Work Plan](docs/design/general_task_work_plan.md)
-- **工作区文件**。支持工作区相对路径、授权的本机绝对路径和 `workspace://ID/path`。可通过 `project_tree` 浏览、`project_list` 完整列出直属条目及文件大小，也可清点、搜索、分页读取、编辑、移动和保存变更。macOS 可用系统窗口选择本机目录。默认云端逻辑空间由当前服务的数据目录托管。[工作区设计](docs/design/workspace_design.md) · [文件工具](docs/design/project_tooling.md)
-- **脚本与命令**。Python 支持脚本路径或内联代码，以及隔离、工作副本、就地只读和就地读写。隔离或副本执行可收集并按策略发布产物。受限命令可用性由 Runner 和安装环境决定，支持的命令包括 `rg`、`git status`、`ruff format`。就地执行在审批允许的范围内操作原目录。[本地执行与远程 Runner](docs/design/local_agent_execution.md)
+- **工作区文件**。支持工作区相对路径、授权的本机绝对路径和 `workspace://ID/path`。可通过 `project_tree` 浏览、`project_list` 完整列出直属条目及文件大小，也可清点、搜索、分页读取、编辑、移动和保存变更。已绑定工作区内可直接读写。当前步骤从用户交互确定的外部本机位置可直接读取，写入与删除需要已有授权或审批。macOS 可用系统窗口选择本机目录。默认云端逻辑空间由当前服务的数据目录托管。[工作区设计](docs/design/workspace_design.md) · [文件工具](docs/design/project_tooling.md)
+- **脚本与命令**。Python 接受脚本路径或内联代码；`run_python` 与 `run_command` 均使用就地执行，默认 `workspace_ro`，需要修改时显式用 `workspace_rw`。`run_command` 在 macOS Seatbelt 下执行 `bash -c`，默认关闭（`ARTORIAS_COMMAND_SHELL=0`）；开启后每次调用需授权，审批卡展示命令、可执行文件、读写目录和超时。就地执行在授权允许的范围内操作原目录。[run_command 与授权设计](docs/design/run_command_authorization.md) · [本地执行与远程 Runner](docs/design/local_agent_execution.md)
 
 ## 项目结构
 
@@ -100,19 +100,19 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 | 配置 | 作用与默认值 |
 |---|---|
-| `ARTORIAS_PYTHON_BACKEND` | 本地应用的暂存 Python 后端。默认 `auto`，macOS 选 `macos-venv`，其他平台选 `docker`，可显式指定 |
 | `ARTORIAS_WORKSPACE_SANDBOX` | 就地执行的沙箱，默认 `auto`，macOS 选 `seatbelt`，Linux 优先使用可用的 `bubblewrap`，否则使用 `docker` |
+| `ARTORIAS_COMMAND_SHELL` | 默认 `0`。设为 `1` 启用 `run_command` 的 `bash -c`；启用后每次仍需要命令授权与目录授权 |
 | `ARTORIAS_IMAGE` | Docker 执行镜像，默认 `python:3.12-slim`。在容器中运行的额外命令需要在镜像内提供 |
 | `DOCKER_HOST` | 可选。就地 Docker 使用的本机 Unix socket，默认读取当前 Docker context |
 | `ARTORIAS_RUNNER_ROUTES` | 远程 Runtime 读取的 Runner 路由 JSON 文件，按工作区类型、位置 ID 和 URL 匹配执行端 |
 | `ARTORIAS_RUNNER_CONFIG` | 独立 Runner 读取的 JSON 文件，定义实际工作区映射、数据目录和可委托的额外目录 |
 | 路由及 Runner 配置中的 `token_env` | 指向保存共享密钥的环境变量名。每组 Runtime/Runner 的实际密钥值须一致 |
 
-本地 Assistant 已注册进程内 Runner。使用 Docker 后端时，需要本地 Docker 和已准备的执行镜像，可执行 `docker pull python:3.12-slim` 获取默认镜像。macOS 就地执行使用 Seatbelt，并支持经授权的额外本机目录。脚本收到的 `ARTORIAS_INPUT_DIR`、`ARTORIAS_OUTPUT_DIR`、`ARTORIAS_WORK_DIR`、`ARTORIAS_IMPORT_DIR`、`ARTORIAS_MODE` 由对应后端按需注入。[Runner 启动与配置格式](docs/design/local_agent_execution.md#已实现的启动与部署方式)
+本地 Assistant 已注册进程内 Runner。使用 Docker 后端时，需要本地 Docker 和已准备的执行镜像，可执行 `docker pull python:3.12-slim` 获取默认镜像。macOS 就地执行使用 Seatbelt，并支持经授权的额外本机目录。就地执行会向脚本注入 `ARTORIAS_WORK_DIR`；Python 入口额外注入 `ARTORIAS_IMPORT_DIR`。[Runner 启动与配置格式](docs/design/local_agent_execution.md#已实现的启动与部署方式)
 
 ## 数据、排障和测试
 
-- Assistant 的 `app.sqlite` 保存业务数据和事件，`checkpoints.sqlite` 保存引擎状态，`blobs/` 和 `cloud/blobs/` 保存文件版本，`executions/` 和 `workspace-runner/` 保存执行相关数据。独立 Search 的 SQLite 是索引库。[事件清单](docs/reference/event_catalog.md)
+- Assistant 的 `app.sqlite` 保存业务数据和事件，`checkpoints.sqlite` 保存引擎状态，`blobs/` 和 `cloud/blobs/` 保存文件版本，`workspace-runner/` 保存就地执行的 job 与日志，`executions/` 由历史暂存执行服务使用。独立 Search 的 SQLite 是索引库。[事件清单](docs/reference/event_catalog.md)
 - Search 连接失败时核对监听端口和 `ARTORIAS_SEARCH_URL`，HTTP 401 时核对双方令牌。模型请求失败时核对供应商、模型 ID、密钥、地址及模型元数据。脚本失败时先查看执行阶段、退出码、日志和审批状态。
 - `project_read` 续页时把上一页的 `next_offset` 和 `version` 分别传给 `offset` 和 `expected_version`。内容版本变化后从首页重新读取。
 - 本地数据库及 Blob 清理前，先停止服务并按需备份。运行 `uv run --locked python scripts/reset_local_data.py` 预览，再加 `--apply` 执行清理。清理范围包括业务库、检查点和两组 Blob。真实工作区文件、执行目录以及独立 Search 数据库需分别管理。
@@ -123,6 +123,6 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 uv run --locked --extra dev pytest -q
 ```
 
-在 `services/search/` 运行同一命令可测试独立 Search。可选 Docker 集成测试使用 `ARTORIAS_TEST_DOCKER=1 uv run --locked --extra dev pytest tests/test_python_execution.py::test_local_docker_integration -q`，需要本机 Docker 和执行镜像。
+在 `services/search/` 运行同一命令可测试独立 Search。可选真实 macOS Seatbelt 测试使用 `uv run --locked --extra dev pytest tests/test_workspace_runner.py::test_seatbelt_runner_executes_when_available -q`，需要当前环境允许应用 `sandbox-exec`。
 
 进一步阅读可参考 [本机架构](docs/architecture/local_deepagents_architecture.md)、[云端架构](docs/architecture/cloud_runtime_architecture.md) 和 [权限设计](docs/design/permissions.md)。历史变更见 [Changelog](CHANGELOG.md)，版本说明见 [docs/releases](docs/releases/)。

@@ -95,7 +95,7 @@ main { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minm
   border-bottom: 1px solid var(--line);
   background: linear-gradient(var(--surface), var(--bg));
 }
-h1 { margin: 0; font-size: 1.02rem; font-weight: 650; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.conversation-header h1 { margin: 0; font-size: 1.02rem; font-weight: 650; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .header-actions { display: flex; gap: 8px; flex: none; }
 .header-actions button { font-size: .84rem; background: transparent; }
 
@@ -115,7 +115,7 @@ h1 { margin: 0; font-size: 1.02rem; font-weight: 650; overflow: hidden; white-sp
   overscroll-behavior: contain;
   padding-block: 24px 16px;
 }
-#log { display: grid; gap: 22px; }
+#log { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
 #empty { color: var(--muted); text-align: center; margin: 12vh 0 0; }
 .timeline-navigation {
   display: block;
@@ -132,7 +132,7 @@ h1 { margin: 0; font-size: 1.02rem; font-weight: 650; overflow: hidden; white-sp
   font-size: .78rem;
 }
 
-.turn { display: grid; gap: 14px; min-width: 0; }
+.turn { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; }
 .turn-header {
   display: flex;
   align-items: baseline;
@@ -199,9 +199,87 @@ h1 { margin: 0; font-size: 1.02rem; font-weight: 650; overflow: hidden; white-sp
 /* 最终回复与处理过程共享输入框的宽度。 */
 .entry-assistant {
   width: 100%;
+  padding-block: 14px;
   background: var(--assistant-bg);
 }
+.entry-assistant .entry-head { margin-bottom: 10px; }
 .entry-assistant .entry-label { color: var(--accent-strong); }
+
+.entry-assistant .message-text {
+  color: #dce3ef;
+  font-size: 1.0625rem;
+  font-weight: 400;
+  line-height: 1.8;
+  white-space: normal;
+}
+.entry-assistant .message-text > :first-child { margin-top: 0; }
+.entry-assistant .message-text > :last-child { margin-bottom: 0; }
+.entry-assistant strong { font-weight: 600; }
+.entry-assistant :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.35em 0 .5em;
+  line-height: 1.4;
+  font-size: 1rem;
+  font-weight: 600;
+}
+.entry-assistant h1 { font-size: 1.3rem; }
+.entry-assistant h2 { font-size: 1.16rem; }
+.entry-assistant :is(p, ul, ol, blockquote, pre, .markdown-table, hr) { margin: .95em 0; }
+.entry-assistant :is(ul, ol) { padding-inline-start: 1.5em; }
+.entry-assistant li + li { margin-block-start: .25em; }
+.entry-assistant li > :is(ul, ol) { margin-block: .25em; }
+.entry-assistant a { color: var(--blue); text-underline-offset: .15em; }
+.entry-assistant blockquote {
+  padding-inline-start: .8em;
+  border-inline-start: 2px solid var(--muted);
+}
+.entry-assistant hr { border: 0; border-top: 1px solid var(--line); }
+.entry-assistant :not(pre) > code {
+  padding: .08em .3em;
+  border-radius: 4px;
+  background: var(--bg);
+  font-size: .9em;
+}
+.entry-assistant :is(pre, .markdown-table) { max-width: 100%; overflow-x: auto; }
+.entry-assistant pre { white-space: pre; overflow-wrap: normal; }
+.entry-assistant table { border-collapse: collapse; }
+.entry-assistant :is(th, td) { border: 1px solid var(--line); padding: .35em .65em; }
+.entry-assistant th { background: var(--surface-2); }
+.entry-assistant .task-list-item { list-style: none; }
+.task-checkbox { margin: 0 .4em 0 0; vertical-align: baseline; accent-color: var(--accent); }
+.entry-assistant .footnotes { font-size: .88em; }
+.entry-assistant .footnote-ref { line-height: 0; }
+.entry-assistant .footnote-item:target { background: var(--surface-2); }
+
+.reply-code {
+  max-width: 100%;
+  min-width: 0;
+  margin: .95em 0;
+  background: #0e1117;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.reply-code-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  color: var(--muted);
+  font-size: .76rem;
+  border-bottom: 1px solid var(--line);
+}
+.reply-code-toolbar button { flex: none; padding: 2px 8px; }
+.entry-assistant .reply-code pre { margin: 0; border: 0; background: transparent; }
+.reply-code :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta) { color: #ff9b9b; }
+.reply-code :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: #a5d6a7; }
+.reply-code :is(.hljs-number, .hljs-literal, .hljs-attr) { color: #8ec5ff; }
+.reply-code :is(.hljs-title, .hljs-built_in, .hljs-type) { color: #cbb2ff; }
+.reply-code :is(.hljs-comment, .hljs-quote) { color: #8c94a7; }
+.entry-assistant .reply-diagram-note { margin: 0; padding: 8px 10px 0; color: var(--muted); font-size: .84rem; }
+.reply-diagram-frame { display: block; width: 100%; height: 52px; border: 0; }
+.reply-diagram-source { padding: 5px 10px; color: var(--muted); font-size: .82rem; }
+.reply-diagram-source summary { cursor: pointer; }
+.reply-diagram-source pre { color: var(--text); }
 
 /* 模型中间输出（流式）：弱化的过渡气泡 */
 .entry-assistant-stream {

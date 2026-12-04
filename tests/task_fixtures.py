@@ -84,3 +84,31 @@ FIXTURE_MODEL_METADATA = ModelMetadata('test', 'fixture', 65536, 32768)
 
 class PlannerModelStub:
     _artorias_model_metadata = FIXTURE_MODEL_METADATA
+
+
+class InPlaceRunner:
+    """Test double for the workspace owner's prepare/start protocol."""
+
+    def __init__(self, root):
+        self.root = root
+        self.invocations = []
+        self.jobs = {}
+
+    async def prepare(self, job):
+        self.jobs[job.execution_id] = job
+        directory = str(self.root)
+        return {
+            'directory': directory, 'plan_hash': 'test-plan', 'mode': job.request.mode,
+            'read_roots': [directory],
+            'write_roots': [directory] if job.request.mode == 'workspace_rw' else [],
+            'sandbox': {'backend': 'test'}, 'script_sha256': 'test-script-hash',
+        }
+
+    async def start(self, execution_id, plan_hash):
+        assert plan_hash == 'test-plan'
+        request = self.jobs[execution_id].request
+        self.invocations.append(request)
+        return {'execution_status': 'succeeded', 'stdout_tail': '42'}
+
+    async def cancel(self, execution_id):
+        return {'execution_status': 'rejected'}

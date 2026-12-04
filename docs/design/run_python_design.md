@@ -1,5 +1,8 @@
 # run_python 功能设计方案
 
+> 实现状态：当前 `run_python` 只支持 `workspace_ro` / `workspace_rw` 就地执行；`isolated` 与 `workspace_copy` 已从工具契约和运行时移除。下文保留历史设计。
+
+
 日期：2026-11-19。适用基线：Artorias Assistant v0.7 五模块架构。
 
 本文保留完整目标设计。v0.8 已实现本地 isolated/workspace_copy、审批快照、二进制产物提交及启动核对；尚未实现远端作业、长任务自动释放 worker 和 direct_mount。具体接口差异与验证范围见文末实现对照及 release_v0.8.md。

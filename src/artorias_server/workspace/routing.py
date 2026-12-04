@@ -9,7 +9,7 @@ from artorias_shared.workspace import ConnectorUnavailable, WorkspaceContext, UN
 _UNSET = UNSET_VERSION
 
 class WorkspaceService:
-    def __init__(self, store, session, run=None, task=None, registry=None):
+    def __init__(self, store, session, run=None, task=None, registry=None, *, interaction_locations=()):
         self.store,self.session,self.run,self.task=store,session,run,task
         self.catalog=WorkspaceCatalog(store)
         self.permissions = Permissions(store)
@@ -18,6 +18,15 @@ class WorkspaceService:
         w=self.catalog.task_binding(task,session) if task else self.catalog.current(session)
         self.workspace=self.catalog.snapshot_run(run,session,task or '',w['id']) if run else w
         self.root=self.workspace['root']
+        self.interaction_roots = tuple(
+            Path(path) for location in interaction_locations
+            if location.get('device_id') in (None, self.catalog.device_id)
+            and location.get('workspace_id') is None
+            and (path := location['intent'] if Path(location['intent']).is_absolute()
+                 else location.get('resolved_path'))
+            and Path(path).is_absolute() and '..' not in Path(path).parts
+            and not any(char in path for char in ('\\', '\x00'))
+        )
     def describe(self):
         return {k:self.workspace[k] for k in ('id','name','kind','location_id','root')}
     def _target(self, path, *, directory=False):
@@ -47,13 +56,26 @@ class WorkspaceService:
         target=p if p.is_absolute() else Path(w['root'])/p
         return w, target
 
-    def _authorize(self, workspace, target, action, directory=False):
+    def _interaction_read(self, workspace, target, action, directory, check_canonical):
+        if action != 'read' or workspace['location_id'] != self.catalog.device_id:
+            return None
+        root = max((root for root in self.interaction_roots if target.is_relative_to(root)),
+                   default=None, key=lambda path: len(path.parts))
+        if root is None:
+            return None
+        self.catalog._safe_root(str(root))
+        if check_canonical and (target.resolve() != target or root.resolve() != root):
+            raise ValueError('操作目录必须使用规范路径，不能经过符号链接')
+        # An exact file intent never broadens the read scope to its parent.
+        return {'root': str(root), 'resource_kind': 'file' if target == root and not directory else 'directory'}
+
+    def _authorize(self, workspace, target, action, directory=False, *, check_canonical=True):
         resource = dict(location_id=workspace['location_id'], workspace_id=workspace.get('id'),
                         action=action, root=str(target),
                         resource_kind='directory' if directory else 'file')
         temporary = self.once.get()
         grant = self.permissions.matching(self.session, resource)
-        if workspace['kind'] == 'device_fs' and (temporary or grant):
+        if check_canonical and workspace['kind'] == 'device_fs' and (temporary or grant):
             if target.resolve() != target:
                 raise ValueError('请直接使用规范路径，不能授权符号链接')
         temporary_grants = temporary if isinstance(temporary, tuple) else (temporary,)
@@ -63,12 +85,19 @@ class WorkspaceService:
                 return candidate
         if grant:
             return grant
+        if workspace.get('id') == self.workspace['id'] and target.is_relative_to(Path(self.root)):
+            if check_canonical and workspace['kind'] == 'device_fs' and target.resolve() != target:
+                raise ValueError('工作区路径不能经过符号链接')
+            return {'root': self.root, 'resource_kind': 'directory'}
+        scoped_read = self._interaction_read(workspace, target, action, directory, check_canonical)
+        if scoped_read:
+            return scoped_read
         try:
             return self.catalog.authorize(workspace['location_id'], str(target), action, self.run)
         except PermissionError as exc:
             if workspace['kind'] == 'device_fs':
-                self.catalog._safe_root(str(target.resolve()))
-                if target.resolve() != target:
+                self.catalog._safe_root(str(target.resolve() if check_canonical else target))
+                if check_canonical and target.resolve() != target:
                     raise ValueError('请直接使用规范路径，不能授权符号链接') from exc
             raise MissingPermission(resource) from exc
 

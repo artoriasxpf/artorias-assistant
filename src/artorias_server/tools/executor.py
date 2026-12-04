@@ -2,8 +2,7 @@
 from pathlib import Path, PurePosixPath
 
 from artorias_shared.approvals import ApprovalRequest
-from artorias_server.permissions import MissingPermission, fingerprint
-from artorias_shared.execution.models import OutputPolicy, PythonRequest
+from artorias_server.permissions import MissingPermission
 from artorias_shared.ports.execution import ProjectWorkspacePort
 from artorias_shared.tools import ToolRequest, ToolResult
 from artorias_shared.workspace import ConnectorUnavailable
@@ -193,6 +192,14 @@ class WorkspaceToolExecutor:
             raise ValueError('请提供本机绝对目录路径')
         if access not in ('read', 'write'):
             raise ValueError('access 必须为 read 或 write')
+        if hasattr(self.workspace, 'permissions'):
+            workspace, canonical = self.workspace._target(path, directory=True)
+            try:
+                self.workspace._authorize(workspace, canonical, access, directory=True)
+            except MissingPermission:
+                pass
+            else:
+                return {'path': str(canonical), 'access': access, 'scope': 'existing'}
         request = ApprovalRequest('file_access', path, {'access':access, 'scope':'当前 Run；包含目录下的文件'})
         if call_id and hasattr(self.workspace, 'permissions'):
             ws = self.workspace
@@ -209,39 +216,3 @@ class WorkspaceToolExecutor:
         if approve(request.to_payload()) != 'approve':
             return {'rejected': True}
         return self.workspace.grant_access(path, access)
-
-    async def run_python(self, call_id, request: PythonRequest, approve, emit):
-        service = self.execution_service
-        if service is None:
-            if request.code is not None:
-                raise ValueError('此执行器不支持 code，请使用 path')
-            if (request.args or request.inputs or request.output != OutputPolicy()
-                    or request.mode != 'isolated' or request.working_directory or request.code_directory
-                    or request.dependencies or request.allow_delete or request.execution_hint != 'auto'):
-                raise ValueError('此执行器不支持产物模式')
-            approval = ApprovalRequest('code_execution', request.path, {'notice':'Legacy sandbox: logs only'})
-            if approve(approval.to_payload()) != 'approve':
-                return {'rejected': True}
-            result = await self.sandbox.run_python(self.workspace, request.path)
-        else:
-            plan = service.prepare(self.workspace, call_id, request)
-            if hasattr(self.workspace, 'permissions'):
-                ws = self.workspace
-                rule = service.permission_rule(ws, plan)
-                resource = dict(location_id=rule['location_id'], workspace_id=rule['workspace_id'],
-                                action='execute', resource_kind='command', rule=rule,
-                                rule_hash=fingerprint(rule))
-                if not ws.permissions.matching(ws.session, resource) and not self._approval(
-                    call_id, resource, plan['plan_hash'], approve, {**service.approval(plan), 'rule': rule},
-                ):
-                    return service.reject(plan)
-            elif approve(service.approval(plan)) != 'approve':
-                return service.reject(plan)
-            result = await service.execute(self.workspace, plan)
-        emit('tool.result', {**result, 'call_id':call_id, 'name':'run_python'})
-        if service is None:
-            return result
-        return dict(result, stdout_tail=result.get('stdout_tail','')[-4000:], stderr_tail=result.get('stderr_tail','')[-4000:],
-                    artifacts=result.get('artifacts',[])[:30], published=result.get('published',[])[:30],
-                    conflicts=result.get('conflicts',[])[:30],
-                    details_ref=f"/api/sessions/{self.workspace.session}/executions/{result['execution_id']}")

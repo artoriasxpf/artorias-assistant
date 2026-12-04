@@ -67,7 +67,11 @@ class DeepAgentRuntime:
                 })
             messages.insert(1, {'role':'system', 'name':'artorias_task_snapshot',
                                 'content':json.dumps(run['task_context'], ensure_ascii=False)})
-        messages.insert(0,{'role':'system','content':'文件默认位置由程序固定。相对路径使用本次 Task 空间；明确的本机绝对路径或 workspace://ID/path 可指定其他位置；缺少文件权限时工具会申请授权；拒绝后停止对该目标重复申请。工作空间数据：'+json.dumps(ws.describe(),ensure_ascii=False)})
+        messages.insert(0,{'role':'system','content':'相对路径使用本次 Task 空间，绑定工作区内可直接读写。'
+                         '本步确认的交互位置可直接读取，写入或删除时由工具检查权限。'
+                         '拒绝后停止对该目标重复申请。工作空间数据：'
+                         + json.dumps(ws.describe(), ensure_ascii=False)
+                         + '本步交互位置：' + json.dumps(run.get('interaction_locations', []), ensure_ascii=False)})
         tools=list(self.tool_factory(ws,emit))
         from artorias_server.tools.policy import step_tools
         tools = step_tools(tools, run.get('allowed_tool_groups'))
@@ -188,7 +192,7 @@ class DeepAgentRuntime:
                      '用户给出本机绝对路径时保留它。拒绝授权后不得重复申请。'
                      '用 project_move 移动或改名本机文件，提供完整目标文件路径。'
                      '覆盖已有文件前先读取。批量替换或补丁先用 project_change_plan 预览，再用 project_change_apply 应用。'
-                     '执行 Python 用 run_python。就地读取用 workspace_ro，直接修改用 workspace_rw；可用时用 run_command 执行受限命令，等待审批。')
+                     '执行 Python 用 run_python，执行 shell 命令用 run_command。两者只支持就地 workspace_ro 和 workspace_rw，默认只读；命令由 macOS Seatbelt 沙箱限制文件影响，并需要命令授权。')
                     + '不要声称未实际执行的操作成功。不要自行拆分业务 Task。'
                     + submission_guidance
                 ),

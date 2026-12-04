@@ -1,5 +1,6 @@
 import { api, bootstrap, headers } from './api.js';
 import { watch } from './events.js';
+import { showReplyMarkdown } from './reply-markdown.js';
 import { setupWorkspace, showWorkspace } from './workspace.js';
 
 const $ = id => document.getElementById(id);
@@ -52,6 +53,7 @@ const EVENT_LABELS = {
   'run.cancelled': '运行取消', 'run.interrupted': '运行中断',
   'task.plan': '任务计划', 'task.started': '任务开始', 'task.resumed': '任务恢复',
   'task.delivered': '任务交付', 'task.failed': '任务失败', 'task.interrupted': '任务中断',
+  'task.submission_repair.failed': '补交失败',
   'work.plan.created': '工作计划', 'work.plan.updated': '工作计划已更新', 'work.unit.started': '步骤开始',
   'work.unit.completed': '步骤完成', 'work.unit.suspended': '步骤暂停', 'work.source.changed': '来源已变更', 'work.plan.waiting': '工作计划已暂停',
   'work.plan.resumed': '继续工作计划', 'work.idle': '等待继续',
@@ -181,7 +183,9 @@ function userBubble(run, text) {
 
 function assistantBubble(run, text) {
   const entry = bubble('assistant', 'Artorias', '最终回复', run, 'reply');
-  entry.article.append(element('div', text, 'message-text'));
+  const content = element('div', undefined, 'message-text');
+  entry.article.append(content);
+  showReplyMarkdown(content, text);
   return entry.article;
 }
 
@@ -228,12 +232,12 @@ function promoteStream(run, text) {
     stream.article.classList.add('entry-assistant');
     stream.label.textContent = 'Artorias';
     stream.sub.textContent = '最终回复';
-    stream.content.textContent = text ?? stream.text;
     if (run) {
       const turn = turnFor(run);
       turn.reply.append(stream.article);
       turn.activity.hidden = !turn.steps.childElementCount;
     }
+    showReplyMarkdown(stream.content, text ?? stream.text);
     return;
   }
   if (text) assistantBubble(run, text);
@@ -458,15 +462,25 @@ function approvalEvent(event) {
     const action = element('div', undefined, 'approval-controls');
     if (request.tool && request.kind === 'code_execution') {
       action.append(element('p', [request.execution_location, request.working_directory,
-        request.mode, request.notice].filter(Boolean).join(' · ')));
-      if (request.read_roots?.length || request.write_roots?.length) {
-        const scopes = [
-          ...(request.read_roots || []).map(path => '只读 · ' + path),
-          ...(request.write_roots || []).map(path => '读写 · ' + path),
-        ];
-        action.append(element('pre', scopes.join('\n')));
-      }
+        request.mode, request.sandbox?.backend, request.notice].filter(Boolean).join(' · ')));
       action.append(element('pre', request.argv ? JSON.stringify(request.argv) : request.code || request.path));
+      if (request.script_sha256) action.append(element('pre', 'sha256 ' + request.script_sha256));
+      if (request.dependencies?.length) action.append(element('p', '依赖 · ' + request.dependencies.join(', ')));
+    }
+    if (request.kind === 'command_authorization') {
+      action.append(element('p', [request.mode, request.working_directory,
+        request.sandbox?.backend, request.sandbox?.enforcement].filter(Boolean).join(' · ')));
+      action.append(element('pre', request.command || ''));
+      action.append(element('pre', [request.executable,
+        request.executable_sha256 && 'sha256 ' + request.executable_sha256].filter(Boolean).join('\n')));
+    }
+    if (request.kind === 'code_execution' || request.kind === 'command_authorization') {
+      const writes = new Set(request.write_roots || []);
+      const scopes = [
+        ...(request.read_roots || []).filter(path => !writes.has(path)).map(path => '只读 · ' + path),
+        ...Array.from(writes, path => '读写 · ' + path),
+      ];
+      if (scopes.length) action.append(element('pre', scopes.join('\n')));
     }
     if (request.kind === 'file_access' && request.directory_access?.length) {
       action.append(element('pre', request.path));
