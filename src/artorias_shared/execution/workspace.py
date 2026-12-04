@@ -12,6 +12,16 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def execution_result(exit_code=None, stdout='', stderr='', truncated=False, *, timed_out=False,
+                     sandbox=None, phase='execute', status=None):
+    return dict(
+        execution_status=status or ('timed_out' if timed_out else 'succeeded' if exit_code == 0 else 'failed'),
+        exit_code=exit_code, signal=-exit_code if exit_code is not None and exit_code < 0 else None,
+        timed_out=timed_out, stdout_tail=stdout, stderr_tail=stderr, logs_truncated=truncated,
+        sandbox=sandbox, effects='none', phase=phase,
+    )
+
+
 class WorkspaceJob(BaseModel):
     model_config = ConfigDict(extra='forbid')
     execution_id: str = Field(pattern=r'^exec_[a-f0-9]{40}$')
@@ -25,13 +35,6 @@ class WorkspaceJob(BaseModel):
         req = self.request
         if self.kind != 'device_fs' and (req.read_roots or req.write_roots):
             raise ValueError('额外绝对目录需要任务绑定的本机设备；云工作空间请使用工作空间路径')
-        if isinstance(req, PythonRequest):
-            if req.mode in ('workspace_ro','workspace_rw') and (
-                    req.inputs or req.code_directory or req.allow_delete or req.output.model_fields_set):
-                raise ValueError('就地执行不能使用副本或产物参数')
-            location = 'device' if self.kind == 'device_fs' else 'cloud'
-            if req.execution_hint not in ('auto', location):
-                raise ValueError('执行位置与 workspace 不符')
         for value in (req.working_directory, getattr(req, 'path', None)):
             if value is not None and (not value or PurePosixPath(value).is_absolute()
                                       or '..' in PurePosixPath(value).parts or '\\' in value or '\x00' in value):

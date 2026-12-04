@@ -462,15 +462,25 @@ function approvalEvent(event) {
     const action = element('div', undefined, 'approval-controls');
     if (request.tool && request.kind === 'code_execution') {
       action.append(element('p', [request.execution_location, request.working_directory,
-        request.mode, request.notice].filter(Boolean).join(' · ')));
-      if (request.read_roots?.length || request.write_roots?.length) {
-        const scopes = [
-          ...(request.read_roots || []).map(path => '只读 · ' + path),
-          ...(request.write_roots || []).map(path => '读写 · ' + path),
-        ];
-        action.append(element('pre', scopes.join('\n')));
-      }
+        request.mode, request.sandbox?.backend, request.notice].filter(Boolean).join(' · ')));
       action.append(element('pre', request.argv ? JSON.stringify(request.argv) : request.code || request.path));
+      if (request.script_sha256) action.append(element('pre', 'sha256 ' + request.script_sha256));
+      if (request.dependencies?.length) action.append(element('p', '依赖 · ' + request.dependencies.join(', ')));
+    }
+    if (request.kind === 'command_authorization') {
+      action.append(element('p', [request.mode, request.working_directory,
+        request.sandbox?.backend, request.sandbox?.enforcement].filter(Boolean).join(' · ')));
+      action.append(element('pre', request.command || ''));
+      action.append(element('pre', [request.executable,
+        request.executable_sha256 && 'sha256 ' + request.executable_sha256].filter(Boolean).join('\n')));
+    }
+    if (request.kind === 'code_execution' || request.kind === 'command_authorization') {
+      const writes = new Set(request.write_roots || []);
+      const scopes = [
+        ...(request.read_roots || []).filter(path => !writes.has(path)).map(path => '只读 · ' + path),
+        ...Array.from(writes, path => '读写 · ' + path),
+      ];
+      if (scopes.length) action.append(element('pre', scopes.join('\n')));
     }
     if (request.kind === 'file_access' && request.directory_access?.length) {
       action.append(element('pre', request.path));

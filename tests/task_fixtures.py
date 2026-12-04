@@ -96,7 +96,13 @@ class InPlaceRunner:
 
     async def prepare(self, job):
         self.jobs[job.execution_id] = job
-        return {'directory': str(self.root), 'plan_hash': 'test-plan'}
+        directory = str(self.root)
+        return {
+            'directory': directory, 'plan_hash': 'test-plan', 'mode': job.request.mode,
+            'read_roots': [directory],
+            'write_roots': [directory] if job.request.mode == 'workspace_rw' else [],
+            'sandbox': {'backend': 'test'}, 'script_sha256': 'test-script-hash',
+        }
 
     async def start(self, execution_id, plan_hash):
         assert plan_hash == 'test-plan'

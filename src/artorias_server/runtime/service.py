@@ -192,7 +192,7 @@ class DeepAgentRuntime:
                      '用户给出本机绝对路径时保留它。拒绝授权后不得重复申请。'
                      '用 project_move 移动或改名本机文件，提供完整目标文件路径。'
                      '覆盖已有文件前先读取。批量替换或补丁先用 project_change_plan 预览，再用 project_change_apply 应用。'
-                     '执行 Python 用 run_python，受限命令用 run_command。两者只支持就地 workspace_ro 和 workspace_rw，默认只读，执行仍需审批。')
+                     '执行 Python 用 run_python，执行 shell 命令用 run_command。两者只支持就地 workspace_ro 和 workspace_rw，默认只读；命令由 macOS Seatbelt 沙箱限制文件影响，并需要命令授权。')
                     + '不要声称未实际执行的操作成功。不要自行拆分业务 Task。'
                     + submission_guidance
                 ),

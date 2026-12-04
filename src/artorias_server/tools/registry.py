@@ -208,7 +208,7 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=CommandArguments)
     async def run_command(**kwargs) -> dict:
-        """在绑定的工作区执行受支持的非交互命令。使用 workspace_ro 查看，使用 workspace_rw 修改。执行需要审批。"""
+        """在绑定的工作区执行 bash 命令；workspace_ro 只读，workspace_rw 可写。命令由沙箱限制并经授权。"""
         return await run_bound(CommandArguments.model_validate(kwargs), 'run_command')
 
     tools = [project_inventory, project_search, project_read_many,

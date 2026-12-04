@@ -1,5 +1,8 @@
 # macOS 本地 Python 执行
 
+> 实现状态：当前只支持 `workspace_ro` / `workspace_rw` 就地执行；`isolated` / `workspace_copy` 与暂存路径已移除。下文的输入/输出映射属于历史设计。
+
+
 本地启动器默认在 macOS 选择 uv + venv + Seatbelt，在其他系统选择现有 Docker 后端。设置 `ARTORIAS_PYTHON_BACKEND=docker` 可继续使用镜像。云端执行由服务启动时注入的后端承担。原生执行依赖可用的 `uv`、本机 Python 和 `/usr/bin/sandbox-exec`。
 
 ## 执行与依赖

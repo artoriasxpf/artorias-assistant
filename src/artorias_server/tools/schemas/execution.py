@@ -60,9 +60,11 @@ class RunPythonArguments(WorkspaceExecutionArguments):
 
 
 class CommandArguments(WorkspaceExecutionArguments):
-    argv: list[str] = Field(
-        min_length=1, max_length=100,
-        description='命令名及各参数组成的列表，例如 ["rg", "-n", "TODO", "."]。使用工具列出的命令，每个参数独立一项。',
+    command: str = Field(
+        min_length=1, description='要执行的 bash 命令文本；执行端使用 bash -c 运行，沙箱限制文件影响。',
+    )
+    justification: str = Field(
+        default='', max_length=2000, description='向用户说明为什么需要这条命令以及它准备读写哪些目录。',
     )
 
     @model_validator(mode='after')

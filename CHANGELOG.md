@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布
+
+- `run_command` 改为 `bash -c` + macOS Seatbelt + 目录/命令/读写三层授权；默认关闭，通过 `ARTORIAS_COMMAND_SHELL=1` 启用。
+- 删除 `isolated` / `workspace_copy` 兼容层，`run_python` 与 `run_command` 只保留就地 `workspace_ro` / `workspace_rw`。
+- 新增 [run_command 与授权设计](docs/design/run_command_authorization.md)。
+
 ## 0.8.0
 
 - 本机 `run_python`：隔离/工作副本、声明式输入输出、产物发布与下载、覆盖冲突保留、启动核对未知执行。

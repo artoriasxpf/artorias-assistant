@@ -2,6 +2,9 @@
 
 状态为设计提案，调研日期为 2026-11-28。目标是在本地 workspace 中支持两类日常工作：扫描整个项目并分析，以及运行工具直接修改选定目录。执行环境始终施加沙箱策略。是否复制项目、是否允许改原文件，是独立的文件访问决策。
 
+> 实现状态（当前工作树）：`PythonRequest` 与 `CommandRequest` 只保留 `workspace_ro` / `workspace_rw`；`isolated`、`workspace_copy` 及其暂存/发布路径已从模型、服务和 Runner 移除。下文涉及这两者的段落属于设计历史。
+
+
 ## 一、调研与方案选择
 
 | 编程 agent | 官方实现或行为 | Artorias 可采用的设计 |
@@ -16,9 +19,9 @@
 
 | 现有位置 | 当前行为 | 需要扩展的边界 |
 | --- | --- | --- |
-| `src/artorias_shared/execution/models.py` | `PythonRequest` 支持 path/code 二选一、64 KiB 内联源码、isolated/workspace_copy、输入、产物、依赖和超时 | 扩展 mode，增加独立 CommandRequest 和跨字段校验 |
+| `src/artorias_shared/execution/models.py` | 当前 `PythonRequest` 支持 path/code、args、依赖和超时；`CommandRequest` 支持 command、读写根和超时；两者仅 `workspace_ro` / `workspace_rw` | 已收敛；历史设计曾包含 isolated/workspace_copy |
 | `src/artorias_server/tools/{registry,policy,executor}.py` | execution 组目前只注册 run_python。WorkspaceToolExecutor 处理审批和结果，另有只接受脚本路径的兼容入口 | 按连接设备能力注册新工具并校验 step 授权。新增能力只走 ExecutionService |
-| `src/artorias_server/tools/execution_service.py` | prepare 暂存入口与输入，workspace_copy 枚举文件并建立基线。execute 校验后运行，publish 条件写回，recover 处理未完成执行 | 在枚举、默认输出目标及发布前按 mode 分流。就地执行仅解析目录及入口 |
+| `src/artorias_server/tools/execution_service.py` | 只保留执行记录与 Runner 状态核对；暂存/发布路径已移除 | 由 CommandDispatcher/WorkspaceRunner 执行就地任务 |
 | `src/artorias_device/tools/{macos_python,python_backend}.py` | macOS 分离 uv 环境准备与脚本执行，限制网络、进程和可执行路径。Docker Python 后端使用暂存数据 | 提取受限进程启动与取消逻辑，分别实现 Seatbelt 目录规则和容器挂载 |
 | `src/artorias_server/storage/executions.py` | python_executions 保存调用身份、计划、状态和结果，execution_publications 对发布操作去重 | 复用执行身份及状态转换，直接写入走独立终态 |
 
@@ -43,8 +46,8 @@ runtime 可部署在云端，负责 agent loop、审批和执行记录。每次�
 
 | mode | 进程看到的项目 | 对真实文件的影响 | 工具与典型用途 |
 | --- | --- | --- | --- |
-| isolated | 只暂存声明输入，临时目录可写 | Python 可按现有 output 策略发布产物 | Python 默认；命令可在临时目录处理声明输入 |
-| workspace_copy | 指定目录的合格文件副本 | 执行后按基线发布，可报告冲突及 change_id | 保留现有 Python 批量变更及撤回能力 |
+| isolated | 历史/内部模式，工具已不暴露 | 旧请求可暂存输入并按旧 output 策略发布 | 仅兼容旧记录；模型工具不可选 |
+| workspace_copy | 历史/内部模式，工具已不暴露 | 旧请求可预览、条件发布和撤回 | 仅兼容旧记录；模型工具不可选 |
 | workspace_ro | 选定真实目录只读，临时目录可写 | 原文件受操作系统写保护 | Python 统计、rg 搜索、git status |
 | workspace_rw | 选定真实目录允许直接写，保护路径除外 | 创建、覆盖、移动、删除立即生效 | Python 批量改名、就地运行格式化器 |
 
@@ -55,9 +58,9 @@ runtime 可部署在云端，负责 agent loop、审批和执行记录。每次�
 | 字段 | 约定 |
 | --- | --- |
 | argv | 必填非空字符串数组。首项为设备公布的命令名，后续元素逐个传递。最多 100 项、合计 16 KiB UTF-8，拒绝 NUL |
-| mode | isolated、workspace_ro、workspace_rw，默认 workspace_ro |
-| working_directory | 就地模式同 Python；isolated 使用执行专属临时 cwd |
-| inputs | 仅 isolated 支持，复用 InputResource，只读暂存到 inputs 目录。首期命令结果仅返回 stdout/stderr 及退出状态 |
+| mode | 当前工具仅 workspace_ro、workspace_rw，默认 workspace_ro |
+| working_directory | 工作区内的相对工作目录；省略时从授权根执行 |
+| inputs | 当前工具不接受；仅历史 isolated 路径使用 |
 | timeout_seconds | 与 Python 一致，默认 120，范围 1–300 |
 
 首期设备工具清单支持 rg 搜索、git status，以及管理员配置的格式化器（例如 ruff format）。按可执行文件及允许的子命令/选项模板声明能力，使用设备固定路径或容器镜像内已验证的二进制。支持清单写入工具说明。模型可以传带空格的文件名；管道、重定向、变量和通配符不会经 shell 展开。禁止把 sh -c 或通用解释器作为清单捷径。需要多步过滤时可调用 run_python(code=...)。后续如确需 shell 语法，应独立公布 shell 能力、固定解释器、禁用启动文件并覆盖整个子进程树的策略和测试。

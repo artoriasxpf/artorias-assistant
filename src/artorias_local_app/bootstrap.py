@@ -33,27 +33,13 @@ def create_workspace(store, session, run=None, task=None, *, registry=None):
     return WorkspaceService(store, session, run, task, registry=registry or build_registry(store))
 
 
-def create_engine(data, store, *, cloud_python_backend=None, **kwargs):
+def create_engine(data, store, **kwargs):
     from artorias_server.runtime.service import DeepAgentRuntime
     from artorias_server.tools.registry import build_tools
     kwargs.setdefault('workspace_factory', WorkspaceFactory(store, build_registry(store)))
     if 'tool_factory' not in kwargs:
-        from artorias_device.tools.python_backend import DockerPythonBackend
         from artorias_server.tools.execution_service import ExecutionService
-        from artorias_device.tools.macos_python import MacOSVenvPythonBackend
-
-        selection = os.getenv('ARTORIAS_PYTHON_BACKEND', 'auto')
-        if selection not in ('auto', 'macos-venv', 'docker'):
-            raise ValueError('ARTORIAS_PYTHON_BACKEND 必须为 auto、macos-venv 或 docker')
-        docker = DockerPythonBackend()
-        native = selection == 'macos-venv' or (selection == 'auto' and sys.platform == 'darwin')
-        backend = MacOSVenvPythonBackend(Path(data) / 'python-envs') if native else docker
-        if cloud_python_backend is None:
-            # The desktop development cloud connector stores its volume on this host.
-            cloud_python_backend = (MacOSVenvPythonBackend(Path(data)/'python-envs',location='cloud')
-                                    if native else DockerPythonBackend(location='cloud'))
-        service = ExecutionService(data, store, backend, cloud_backend=cloud_python_backend,
-                                   docker_backend=docker)
+        service = ExecutionService(data, store)
         from artorias_device.tools.workspace_runner import WorkspaceRunner
         catalog = WorkspaceCatalog(store)
         def resolve_workspace(job):
