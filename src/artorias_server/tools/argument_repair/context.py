@@ -15,6 +15,20 @@ def normalized_context(history):
         else:
             conversation.append(message)
 
+    if isinstance(system_content, list):
+        # merge_content may mix bare strings and content blocks. Chat
+        # Completions expects an array of objects or a single string.
+        blocks = [
+            {"type": "text", "text": item} if isinstance(item, str) else item
+            for item in system_content
+        ]
+        if all(
+            block.keys() == {"type", "text"} and block["type"] == "text"
+            and isinstance(block["text"], str) for block in blocks
+        ):
+            system_content = "".join(block["text"] for block in blocks)
+        else:
+            system_content = blocks
     normalized = [] if system_content is None else [SystemMessage(content=system_content)]
     cursor = 0
     while cursor < len(conversation):

@@ -32,27 +32,27 @@ class Arguments(BaseModel):
 
 
 class InventoryArguments(Arguments):
-    snapshot_page: bool = Field(default=False, description="Replayable inventory page with exact entries and stable cursor. Use default filters.")
-    root: PathArgument = '.'
-    include: list[Glob] = Field(default_factory=list, max_length=20)
-    exclude: list[Glob] = Field(default_factory=list, max_length=20)
-    include_hidden: bool = False
-    max_depth: int = Field(default=12, ge=1, le=32)
-    max_entries: int = Field(default=PAGE_ENTRIES, ge=1, le=PAGE_ENTRIES)
-    cursor: str | None = Field(default=None, max_length=80)
+    snapshot_page: bool = Field(default=False, description='Default false. Enable replayable entry pages. Only root, cursor, and include_hidden may also be set.')
+    root: PathArgument = Field(default='.', description='Authorized scan root. Defaults to the workspace root.')
+    include: list[Glob] = Field(default_factory=list, max_length=20, description='Optional glob filters on relative paths or basenames. Empty includes all. Standard mode only.')
+    exclude: list[Glob] = Field(default_factory=list, max_length=20, description='Optional glob exclusions. Take precedence over include. Standard mode only.')
+    include_hidden: bool = Field(default=False, description='Default false. Enable to enumerate dotfiles and dot directories.')
+    max_depth: int = Field(default=12, ge=1, le=32, description='Default 12. Maximum scan depth in standard mode.')
+    max_entries: int = Field(default=PAGE_ENTRIES, ge=1, le=PAGE_ENTRIES, description='Default 2000. Enumeration cap per standard page, including filtered entries.')
+    cursor: str | None = Field(default=None, max_length=80, description='Omit on the first page. Copy next_cursor and repeat the other arguments.')
 
 
 class SearchArguments(Arguments):
-    snapshot_page: bool = Field(default=False, description="Replayable page of literal matches. Use root and query with default filters.")
-    root: PathArgument | None = None
-    inventory_id: str | None = Field(default=None, max_length=80)
-    query: str = Field(min_length=1, max_length=256)
-    mode: Literal['name', 'literal', 'regex'] = 'literal'
-    include_hidden: bool | None = None
-    include: list[Glob] = Field(default_factory=list, max_length=20)
-    context_lines: int = Field(default=2, ge=0, le=2)
-    max_hits: int = Field(default=50, ge=1, le=100)
-    cursor: str | None = Field(default=None, max_length=80)
+    snapshot_page: bool = Field(default=False, description='Default false. Enable replayable literal search. Only query, root, cursor, and include_hidden may also be set.')
+    root: PathArgument | None = Field(default=None, description='Authorized search root. Defaults to the workspace root if inventory_id is also omitted.')
+    inventory_id: str | None = Field(default=None, max_length=80, description='Optional inventory_id from project_inventory in this execution. Reuses its scope and filters. Omit root.')
+    query: str = Field(min_length=1, max_length=256, description='Required single-line expression interpreted according to mode.')
+    mode: Literal['name', 'literal', 'regex'] = Field(default='literal', description='Default literal. name matches names, literal matches exact text, and regex applies a valid pattern per line.')
+    include_hidden: bool | None = Field(default=None, description='Optional. Inherits the inventory setting when available, otherwise excludes hidden entries.')
+    include: list[Glob] = Field(default_factory=list, max_length=20, description='Optional glob filters on relative paths or basenames in standard mode.')
+    context_lines: int = Field(default=2, ge=0, le=2, description='Default 2. Lines before and after each text hit. Use 0 for the hit alone.')
+    max_hits: int = Field(default=50, ge=1, le=100, description='Default 50. Maximum hits per standard page.')
+    cursor: str | None = Field(default=None, max_length=80, description="Omit on the first page. Copy this search's next_cursor and repeat the other arguments.")
 
     @model_validator(mode='after')
     def validate_search(self):
@@ -69,12 +69,12 @@ class SearchArguments(Arguments):
 
 
 class ReadItem(Arguments):
-    path: PathArgument
-    expected_version: str | None = Field(default=None, max_length=256)
-    line_start: int | None = Field(default=None, ge=1)
-    line_count: int | None = Field(default=None, ge=1, le=400)
-    offset: int | None = Field(default=None, ge=0)
-    limit: int | None = Field(default=None, ge=1, le=8000)
+    path: PathArgument = Field(description='Required authorized text file path. Prefer workspace-relative paths.')
+    expected_version: str | None = Field(default=None, max_length=256, description='Optional. Copy the previous version to verify continuity. A mismatch returns stale.')
+    line_start: int | None = Field(default=None, ge=1, description='Optional 1-based line start. Defaults to 1 in line mode. Resume at next_start.')
+    line_count: int | None = Field(default=None, ge=1, le=400, description='Optional line count. Defaults to 80 in line mode. Do not combine line fields with offset or limit.')
+    offset: int | None = Field(default=None, ge=0, description='Optional 0-based Unicode character start. Defaults to 0. Resume at next_start.')
+    limit: int | None = Field(default=None, ge=1, le=8000, description='Optional Unicode character count. Defaults to 2000. The batch byte budget may shorten the page.')
 
     @model_validator(mode='after')
     def validate_range(self):
@@ -86,8 +86,8 @@ class ReadItem(Arguments):
 
 
 class ReadArguments(Arguments):
-    items: list[ReadItem] = Field(min_length=1, max_length=8)
-    max_output_bytes: int = Field(default=OUTPUT_BYTES, ge=1024, le=OUTPUT_BYTES)
+    items: list[ReadItem] = Field(min_length=1, max_length=8, description='Required. One to eight text ranges, including multiple ranges of the same file if needed.')
+    max_output_bytes: int = Field(default=OUTPUT_BYTES, ge=1024, le=OUTPUT_BYTES, description='Default 24576. Byte cap for the entire JSON result, including metadata.')
 
 
 class CursorCache:

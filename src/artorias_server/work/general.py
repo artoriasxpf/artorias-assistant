@@ -1,6 +1,9 @@
 """Model controls and budgets for an already claimed work unit."""
 import json
 import os
+from typing import Annotated
+
+from pydantic import Field
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.tools import tool
@@ -11,7 +14,7 @@ from artorias_server.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS
 from artorias_server.tools.schemas.work import FinishWorkUnit, WorkProposal
 from artorias_server.runtime.budget import ModelBudgetBoundary
 from .plan_review import PlanReview
-from .prompts import WORK_PLAN_GUIDANCE, WORK_PLAN_REVIEW
+from .prompts import WORK_PLAN_REVIEW
 from .repository import begin_side_effect, owned, save_submission
 
 
@@ -115,8 +118,11 @@ class Execution(AgentMiddleware):
 
     def control_tools(self):
         @tool
-        def read_work_unit_result(key: str, offset: int = 0) -> dict:
-            """Read a direct dependency result by key. Offset 0 also returns its outcome and any saved handoff details."""
+        def read_work_unit_result(
+            key: Annotated[str, Field(description='Required direct dependency key from dependency_results.')],
+            offset: Annotated[int, Field(description='Default 0. Character offset. Use 0 for outcome and handoff details, then resume at next_offset.')] = 0,
+        ) -> dict:
+            """Read the result of a completed direct dependency when its preview omits text or handoff details."""
             if key not in self.results or offset < 0:
                 raise ValueError('只能读取直接依赖的结果，请使用有效 key 和 offset')
             value = self.results[key]
@@ -128,8 +134,9 @@ class Execution(AgentMiddleware):
             return page
 
         @tool(args_schema=WorkProposal, description=(
-            '根据已经确认的输入和边界提交工作计划。边界不清时先探索，探索后仍适合直接执行时继续当前单元。'
-            '需要拆分时单独调用本工具。\n' + WORK_PLAN_GUIDANCE
+            'Submit a work plan for the current root unit. Explore until the input scope is known. '
+            'Call on its own when splitting permits independent delivery or retries. '
+            'Keep simple sequential work in one unit.'
         ))
         def propose_work_plan(**kwargs):
             proposal = WorkProposal.model_validate(kwargs, strict=True)
@@ -138,12 +145,7 @@ class Execution(AgentMiddleware):
 
         @tool(args_schema=FinishWorkUnit)
         def finish_work_unit(**kwargs):
-            """Submit the current child unit's result for its dependents and the final synthesis.
-
-            Use this when the child unit has finished its assigned work or has reached a point where
-            it cannot make further progress. You must call this tool on its own before ending the
-            child unit, even when the result is partial or blocked.
-            """
+            """Record a child unit handoff for dependents and final synthesis. Call on its own when the child is done or cannot proceed, including partial or blocked results."""
             submission = FinishWorkUnit.model_validate(kwargs)
             save_submission(self.store, self.run, 'complete', submission.model_dump(exclude_defaults=True))
             return '已记录单元结果'

@@ -5,24 +5,21 @@ from pydantic import Field, field_validator
 from .common import SchemaObject, Text
 
 EVIDENCE_DESCRIPTION = (
-    "引用正文时用 response，省略时默认引用正文。引用外部结果时，从实际工具回执原样复制 "
-    "change_id（已提交的写入）、artifact_id（已发布的产物）或 execution_id（本步已结束的执行）。"
-    "文件只作证据时可省略 deliveries。不要填文件路径、调用 ID 或自然语言，说明写入 text。"
+    "Optional. Defaults to response for final_text. For tool evidence, copy a committed change_id, "
+    "published artifact_id, or completed execution_id from this step. File evidence alone needs no delivery entry."
 )
 
 
 class Delivery(SchemaObject):
     artifact_id: Text = Field(
-        description="从本次发布回执复制已发布的 artifact_id，或从写入工具结果复制已提交的 change_id。"
-                    "文件路径、执行 ID 和仅暂存的产物 ID 均不能代替。",
+        description='Required ID from the tool result. Use a published artifact_id or a committed change_id.',
     )
-    role: Text = Field(description="为文件填写本次交付内唯一的用途标识，例如 order_report。"
-                                  "response 专用于引用 final_text 正文，禁止填入 deliveries[].role。")
+    role: Text = Field(description='Required stable file role, unique within the submission. Reuse it for updates. Match wait_for.artifact_role when review is required. response is reserved for final_text.')
 
 
 class Milestone(SchemaObject):
-    key: Text = Field(description="标识该阶段成果的稳定 key。")
-    text: Text = Field(description="当前步骤实际取得的阶段成果。")
+    key: Text = Field(description='Required stable milestone key. Reuse it when updating the same milestone.')
+    text: Text = Field(description='Required milestone actually reached in this step.')
     evidence_refs: list[Text] = Field(
         default_factory=lambda: ["response"], min_length=1,
         description=EVIDENCE_DESCRIPTION,
@@ -30,9 +27,9 @@ class Milestone(SchemaObject):
 
 
 class Blocker(SchemaObject):
-    op: Literal["open", "resolve"] = Field(description="open 记录阻塞，resolve 关闭已有阻塞。")
-    id: Text = Field(description="阻塞事项的稳定 ID，关闭时引用已有 ID。")
-    text: Text = Field(description="阻塞原因或解除说明。")
+    op: Literal["open", "resolve"] = Field(description='Required action. Use open to record a blocker and resolve to close it.')
+    id: Text = Field(description='Required stable blocker ID. To resolve, use the existing ID.')
+    text: Text = Field(description='Required reason the work is blocked or explanation of how it was resolved.')
     evidence_refs: list[Text] = Field(
         default_factory=lambda: ["response"], min_length=1,
         description=EVIDENCE_DESCRIPTION,
@@ -40,45 +37,39 @@ class Blocker(SchemaObject):
 
 
 class Claim(SchemaObject):
-    id: Text = Field(description="本 step 适用的 criterion ID，使用执行上下文给出的标识。")
+    id: Text = Field(description='Required criterion ID from the execution context.')
     claim: Literal["met", "partial", "unmet"] = Field(
-        description="独立评估本项标准，依据不足时选 partial 或 unmet，并说明原因。"
-                    "整个步骤仅部分交付时，已满足的单项仍可填 met。用户审阅项仍须用户确认。",
+        description='Required assessment of this criterion alone. Use partial or unmet when evidence is insufficient. User review still requires confirmation.',
     )
-    reason: Text = Field(description="基于实际交付和已知工具结果说明自评理由。")
+    reason: Text = Field(description='Required rationale grounded in actual results.')
     artifact_id: Text | None = Field(
-        default=None, description="需要用户审阅文件时引用已在 deliveries 中声明的交付 ID。",
+        default=None, description='Optional ID from deliveries for user review of a file. Omit for review of final_text.',
     )
 
 
 class FinishStep(SchemaObject):
-    schema_version: Literal[2] = Field(default=2, description="当前交付契约版本，可省略。")
+    schema_version: Literal[2] = Field(default=2, description='Default 2. Delivery contract version.')
     step_outcome: Literal["completed", "partial", "blocked", "failed"] = Field(
-        description="必填。达到本步目标填 completed。有可用交付但目标未全部达到时填 partial。"
-                    "缺少权限、输入或其他继续条件时填 blocked。执行失败且没有可用交付时填 failed。"
-                    "已恢复的工具报错不决定本步状态。此处使用 step_outcome，子单元的 outcome 属于 finish_work_unit。",
+        description='Required. completed meets the goal; partial has an incomplete delivery; blocked needs a prerequisite; failed has no usable delivery. Ignore recovered errors when choosing the outcome.',
     )
     final_text: str = Field(
         min_length=1, max_length=100000,
-        description="所有 step_outcome 均须填写非空白正文。用面向用户的自然语言说明实际成果、结论及仍需关注的缺口或阻塞。"
-                    "内部标准编号、约束编号和步骤 key 留在结构化字段中。正文交付无需额外声明文件。"
-                    "使用 final_text 提交正文，子单元的 result 不适用于此处。",
+        description='Required nonblank user-facing result for every outcome. Include findings and unresolved gaps. Omit internal criterion, constraint, and step IDs.',
     )
-    delivery_summary: Text | None = Field(default=None, description="可选。本次交付要点，供任务进度引用。")
+    delivery_summary: Text | None = Field(default=None, description='Optional short result summary for task progress.')
     deliveries: list[Delivery] = Field(
         default_factory=list, max_length=30,
-        description="可选。仅列出需要交付或提交用户审阅的文件 ID 和角色。",
+        description='Optional file deliveries to hand off or submit for user review.',
     )
     milestones: list[Milestone] = Field(
-        default_factory=list, max_length=30, description="可选。记录本步取得的阶段成果及其来源。",
+        default_factory=list, max_length=30, description='Optional milestones reached and their evidence references.',
     )
     blocker_changes: list[Blocker] = Field(
-        default_factory=list, max_length=30, description="可选。记录本步遇到或解除的阻塞及其来源。",
+        default_factory=list, max_length=30, description='Optional blocker updates and their evidence references.',
     )
     criterion_claims: list[Claim] = Field(
         default_factory=list, max_length=60,
-        description="按任务快照 claim_scope 中的 required_ids 提交全部必选自评，"
-                    "每个 ID 仅出现一次，且须在 allowed_ids 中。根据本步目标、相关历史和实际工具结果填写。",
+        description='Required if claim_scope.required_ids is nonempty. Include every required ID once. Other claims must be in allowed_ids.',
     )
 
     @field_validator("final_text")

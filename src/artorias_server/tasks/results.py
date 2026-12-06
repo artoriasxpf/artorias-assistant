@@ -1,14 +1,19 @@
 """Paginated retrieval of current Task and direct source Task deliveries."""
+from typing import Annotated
+
 from langchain_core.tools import tool
+from pydantic import Field
 
 
 def result_tool(store, session_id, task_id, consumer_run=None, consumer_key=None):
     @tool
-    def task_result_read(run_id: str, step_key: str, offset: int = 0, limit: int = 4000) -> dict:
-        """Read a delivered result_ref from this Task or its direct source in this
-        session. For a partial preview in source_results, read the exact result
-        before saving or reusing it. Pass next_offset as offset to continue.
-        """
+    def task_result_read(
+        run_id: Annotated[str, Field(description='Required run_id from result_ref.')],
+        step_key: Annotated[str, Field(description='Required step_key from the same result_ref.')],
+        offset: Annotated[int, Field(description='Default 0. Character offset in the delivery. Resume at next_offset.')] = 0,
+        limit: Annotated[int, Field(description='Default 4000. Maximum characters to return (1-8000).')] = 4000,
+    ) -> dict:
+        """Read a delivered result from this task, its direct source in this session, or a declared same-run dependency. Use when a preview is incomplete and the text is needed for reuse."""
         if offset < 0 or not 1 <= limit <= 8000:
             raise ValueError('Invalid result page')
         import json
