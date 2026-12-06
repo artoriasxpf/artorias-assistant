@@ -1,5 +1,8 @@
 # Task 产品与工程设计：v0.6 实现基线与长期召回架构
 
+当前实现请阅读[《Task 如何从用户意图变成可追溯的交付》](task_runtime.md)。本文保留 v0.6 的设计背景。
+
+
 日期：2026-11-19。项目：artorias-assistant / ai_agent_project。
 
 本文整合历次 Task、Workspace、Runtime Worker 和云端拆分讨论，作为截至本日的统一 Task 设计文档，替代旧文档中“历史实现 + 后补章节”并存的结构。源码基线为 v0.6.0，Git 提交 `0acaf90`。本次交付仅更新设计文档，不宣称已实现下文的混合检索、异步索引或云端调度。
