@@ -1,5 +1,6 @@
 """SQLite catalog of limits and capabilities for selectable provider models."""
 import json
+import os
 from dataclasses import dataclass, field
 
 
@@ -10,6 +11,15 @@ class ModelMetadata:
     context_window_tokens: int | None = None
     max_output_tokens: int | None = None
     capabilities: dict = field(default_factory=dict)
+
+
+def ensure_provider(db, provider):
+    urls = {'deepseek': 'https://api.deepseek.com', 'openai': 'https://api.openai.com/v1',
+            'anthropic': 'https://api.anthropic.com'}
+    db.execute("""INSERT INTO model_provider(id,name,base_url,api_key) VALUES(?,?,?,?)
+                  ON CONFLICT(id) DO NOTHING""", (
+        provider, provider, os.getenv(provider.upper()+'_BASE_URL') or urls.get(provider, ''),
+        os.getenv(provider.upper()+'_API_KEY', '')))
 
 
 def initialize_model_metadata(db):
@@ -26,6 +36,8 @@ def initialize_model_metadata(db):
             CHECK (json_valid(capabilities_json) AND json_type(capabilities_json) = 'object')
         )
     """)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='model_provider'").fetchone():
+        return
     # Sources: DeepSeek Models API, Thinking Mode and Context Caching docs.
     for model, version, alias_for in (
         ('deepseek-v4-pro', 'DeepSeek-V4-Pro-0813', None),
@@ -48,6 +60,25 @@ def initialize_model_metadata(db):
             VALUES ('deepseek', ?, 1048576, 393216, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         """, (model, json.dumps(capabilities)))
 
+    db.execute("""CREATE TABLE model_provider(
+        id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, base_url TEXT NOT NULL, api_key TEXT NOT NULL)""")
+    for column in ("provider_id TEXT", "model_id TEXT", "protocol TEXT", "body_mode TEXT",
+                   "tool_mode TEXT DEFAULT 'none'", "reasoning_levels TEXT DEFAULT '[]'",
+                   "supports_reasoning INTEGER DEFAULT 0"):
+        db.execute('ALTER TABLE model_metadata ADD COLUMN ' + column)
+    for provider, in db.execute('SELECT DISTINCT provider FROM model_metadata').fetchall():
+        ensure_provider(db, provider)
+    db.execute("""UPDATE model_metadata SET provider_id=provider, model_id=lower(hex(randomblob(16))),
+        protocol=CASE provider WHEN 'anthropic' THEN 'anthropic_messages' ELSE 'chat_completions' END,
+        body_mode=CASE provider WHEN 'deepseek' THEN 'json_object' ELSE 'json_schema' END,
+        supports_reasoning=coalesce(json_extract(capabilities_json,'$.reasoning.supported'),0),
+        reasoning_levels=coalesce(json_extract(capabilities_json,'$.reasoning.levels'),'[]')""")
+    db.execute("""UPDATE model_metadata SET reasoning_levels=json_insert(reasoning_levels,'$[#]','none')
+        WHERE json_extract(capabilities_json,'$.reasoning.can_disable')=1""")
+    db.execute('CREATE UNIQUE INDEX metadata_identity ON model_metadata(model_id)')
+    db.execute("ALTER TABLE sessions ADD COLUMN selected_model TEXT")
+    db.execute("ALTER TABLE sessions ADD COLUMN reasoning_level TEXT")
+
 
 class ModelMetadataRepository:
     def __init__(self, store):
@@ -67,12 +98,14 @@ class ModelMetadataRepository:
         )
 
     def upsert(self, metadata: ModelMetadata):
+        provider = metadata.provider.strip().lower()
         with self.store.tx() as db:
+            ensure_provider(db, provider)
             db.execute("""
                 INSERT INTO model_metadata
                     (provider, model, context_window_tokens, max_output_tokens, capabilities_json,
-                     created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                     provider_id,model_id,protocol,body_mode,created_at,updated_at)
+                VALUES (?, ?, ?, ?, ?, ?,lower(hex(randomblob(16))),?,?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                 ON CONFLICT(provider, model) DO UPDATE SET
                     context_window_tokens=excluded.context_window_tokens,
                     max_output_tokens=excluded.max_output_tokens,
@@ -80,7 +113,9 @@ class ModelMetadataRepository:
                     updated_at=CURRENT_TIMESTAMP
             """, (metadata.provider.strip().lower(), metadata.model.strip(),
                   metadata.context_window_tokens, metadata.max_output_tokens,
-                  json.dumps(metadata.capabilities, ensure_ascii=False)))
+                  json.dumps(metadata.capabilities, ensure_ascii=False), provider,
+                  "anthropic_messages" if provider=="anthropic" else "chat_completions",
+                  "json_object" if provider=="deepseek" else "json_schema"))
 
 
 class ModelMetadataError(ValueError):

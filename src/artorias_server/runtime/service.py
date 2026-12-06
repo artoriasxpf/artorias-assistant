@@ -30,7 +30,7 @@ class DeepAgentRuntime:
                  checkpoint_provider=None, tool_factory=None):
         self.data, self.store = data, store
         self.workspace_factory = workspace_factory if workspace_factory is not None else WorkspaceFactory(store)
-        self.model_factory = model_factory if model_factory is not None else lambda: create_model(store=store)
+        self.model_factory = model_factory
         self.checkpoint_provider = checkpoint_provider if checkpoint_provider is not None else SQLiteCheckpointProvider(data/'checkpoints.sqlite')
         if tool_factory is None and os.getenv('ARTORIAS_RUNNER_ROUTES'):
             from functools import partial
@@ -38,6 +38,9 @@ class DeepAgentRuntime:
             self.execution_service = ExecutionService(data,store)
             tool_factory = partial(build_tools, execution_service=self.execution_service)
         self.tool_factory = tool_factory if tool_factory is not None else build_tools
+    def session_model(self, session):
+        return self.model_factory() if self.model_factory else create_model(store=self.store, session=session)
+
     async def execute(self,run):
         ws=self.workspace_factory(run)
         if hasattr(ws, 'session'):
@@ -50,7 +53,7 @@ class DeepAgentRuntime:
             if run.get('unit_id'):
                 payload = dict(payload, unit_id=run['unit_id'], attempt_id=run['attempt_id'])
             self.store.emit(run['session'],run['id'],kind,{**payload,'task_id':run.get('task_id')})
-        model=self.model_factory()
+        model=self.session_model(run["session"])
         # Run-specific graph thread: context is deliberately assembled from completed semantic messages.
         # No implicit task splitting; the original user request is authoritative.
         history=self.store.query("SELECT role,content FROM messages WHERE session=? AND (run=? OR run IN (SELECT id FROM runs WHERE status='completed')) ORDER BY rowid",(run['session'],run['id']))

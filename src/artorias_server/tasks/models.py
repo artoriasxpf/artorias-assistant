@@ -1,5 +1,5 @@
 from typing import Literal
-from pydantic import Field, ValidationError, model_validator
+from pydantic import field_validator, Field, ValidationError, model_validator
 
 from artorias_server.tools.schemas.common import SchemaObject as PlanObject, Text
 from artorias_server.tools.schemas.step import (
@@ -77,14 +77,37 @@ class Wait(PlanObject):
     )
 
 
+class LocalReview(Criterion):
+    key: Text
+
+
+def stored_review_rules(spec):
+    reviews = spec['local_reviews']
+    if isinstance(reviews, dict):
+        return reviews
+    return {rule['key']: rule for rule in reviews}
+
+
 class StepSpec(PlanObject):
     goal: Text = Field(description="本步骤具体可交付目标，包含本步操作范围。")
     constraints: list[Text] = Field(default_factory=list, description="仅适用于本步骤的临时约束。")
     criteria: list[Text] = Field(default_factory=list, description="本步文字验收条件，用于执行指导。用户确认规则写在 local_reviews。")
-    local_reviews: dict[str, Criterion] = Field(
-        default_factory=dict, max_length=30,
-        description="本步骤独有的验收规则。键为本步唯一标识。如果某个验收规则是需要用户确认，填 user 验证方式。",
-    )
+    local_reviews: list[LocalReview] = Field(default_factory=list, max_length=30,
+        description="本步骤独有的验收规则列表。每项以唯一 key 供后续步骤引用。用户确认时填写 user 和 question。")
+    @field_validator('local_reviews', mode='before')
+    @classmethod
+    def legacy_reviews(cls, value):
+        if isinstance(value, dict):
+            return [dict(rule, key=key) for key, rule in value.items()]
+        return value
+
+    @field_validator('local_reviews')
+    @classmethod
+    def unique_reviews(cls, value):
+        if len({rule.key for rule in value}) != len(value):
+            raise ValueError('本地验收规则 key 必须唯一')
+        return value
+
     criterion_refs: list[str] = Field(
         default_factory=list, description="适用于本步的任务标准 ID，或本步骤新增标准的 client_ref。空列表使用任务必选标准。本地验收键留在 local_reviews。",
     )
@@ -172,7 +195,7 @@ class Plan(PlanObject):
                         available = ', '.join(criteria) or '无'
                         issue((*base, 'step_spec', 'criterion_refs', ref_index),
                               f'标准 {ref} 不存在。可选任务标准 ID 为 {available}。')
-                for key in item.step_spec.local_reviews.keys() & criteria.keys():
+                for key in {rule.key for rule in item.step_spec.local_reviews} & criteria.keys():
                     issue((*base, 'step_spec', 'local_reviews', key), '本地验收键与任务标准 ID 重复。')
 
             for wait_index, wait in enumerate(item.step_spec.wait_for):
@@ -181,7 +204,7 @@ class Plan(PlanObject):
                 if producer is None or producer is item:
                     issue((*path, 'step_key'), f'引用 {wait.step_key} 无效。可选步骤键为 {allowed_keys}。')
                     continue
-                known = dict(producer.step_spec.local_reviews)
+                known = {rule.key: rule for rule in producer.step_spec.local_reviews}
                 known.update(_initial_criteria(producer))
                 criterion = known.get(wait.criterion_ref)
                 if criterion is None and producer.initial_requirements is None:

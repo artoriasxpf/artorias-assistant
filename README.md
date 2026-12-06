@@ -63,7 +63,8 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 | `ARTORIAS_MODEL` | 必填。填写账号可用且支持工具调用的模型 ID |
 | `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY` | 只需填写所选供应商的密钥 |
 | `DEEPSEEK_BASE_URL`、`OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL` | 可选。对应默认地址为 `https://api.deepseek.com`、`https://api.openai.com/v1`、`https://api.anthropic.com` |
-| `ARTORIAS_STRUCTURED_OUTPUT_MODE` | 默认 `auto`。也可按适配器能力指定 `tool`、`json_object`、`openai_schema` 或 `anthropic_schema` |
+
+打开侧栏齿轮的「模型设置」可管理 Provider、接口地址、API Key 及模型能力。密钥保存在本地运行服务的 SQLite 数据库中，管理 API 只返回掩码。会话顶部可选择模型和推理档位，下一次 agent loop 启动时生效。模型的正文结构化能力用于规划和参数修复，工具 strict 能力用于三个提交工具。
 
 模型的上下文窗口和输出上限从 `app.sqlite` 的 `model_metadata` 读取。DeepSeek Flash、V4 Pro 和旧 Flash 别名已内置。选择其他模型前，按实际 API 模型 ID 登记 `context_window_tokens` 和 `max_output_tokens`。[模型元数据与上下文预算](docs/design/context_compaction.md) · [结构化输出](docs/design/structured_model_output.md)
 

@@ -18,13 +18,13 @@ def test_validation_atomic(tmp_path):
 
 def test_invalid_criterion_references_are_logged_after_rollback(tmp_path, caplog):
     from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.models import Criterion
+    from artorias_server.tasks.models import LocalReview
 
     db, run = setup(tmp_path)
     item = plan_item(key='read-docs', goal='读取文档', criteria=['完成目录摘要'])
     plan = Plan(kind='tasks', items=[item])
     item.step_spec.criterion_refs = ['C1', 'C99']
-    item.step_spec.local_reviews = {'C1': Criterion(text='另一个标准')}
+    item.step_spec.local_reviews = [LocalReview(key='C1',text='另一个标准')]
 
     async def planner(_):
         return plan

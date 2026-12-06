@@ -1,3 +1,5 @@
+import { setupInlineSelects } from './inline-select.js';
+import { loadSessionModels } from './model-settings.js';
 import { api, bootstrap, headers } from './api.js';
 import { watch } from './events.js';
 import { showReplyMarkdown } from './reply-markdown.js';
@@ -529,8 +531,7 @@ function toolEventCard(event) {
 
   const isResult = kind === 'tool.result';
   const section = element('section', undefined, 'event-block');
-  section.append(element('h4', EVENT_LABELS[kind] + ' · seq ' + seq, 'event-block-title'));
-  addJson(section, event, '完整事件 JSON');
+  addJson(section, event, EVENT_LABELS[kind] + ' · seq ' + seq + ' · 完整事件');
   card.details.append(section);
 
   card.label.textContent = payload.name || card.name || '工具执行';
@@ -737,9 +738,10 @@ function updateComposer() {
 }
 
 function renderEvent(event, replay = false) {
+  const { kind, run, payload } = event;
+  if (kind === 'task.plan' && payload.kind === 'chat') return;
   const timeline = $('timeline');
   const follow = !replay && timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 80;
-  const { kind, run, payload } = event;
   if (!run) {
     if (sessionEventSeqs.has(event.seq)) return;
     sessionEventSeqs.add(event.seq);
@@ -961,6 +963,7 @@ async function selectSession(id) {
   if (id === sessionId) return;
   controller?.abort();
   sessionId = id;
+  loadSessionModels(id).catch(report);
   input.value = drafts.get(id) || '';
   localStorage.artoriasSession = id;
   streams.clear();
@@ -1084,6 +1087,7 @@ $('cancel').onclick = handle(async () => {
   if (run) await api(`runs/${run}/cancel`, {});
 });
 (async () => {
+  setupInlineSelects();
   const settings = await bootstrap();
   setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
   sessions = await api('sessions');

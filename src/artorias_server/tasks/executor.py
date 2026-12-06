@@ -133,6 +133,8 @@ class TaskRuntime:
             yield 'task.awaiting_review',{}
             return
         model_factory = getattr(self.engine, 'model_factory', None)
+        if hasattr(self.engine, 'session_model'):
+            model_factory = lambda: self.engine.session_model(run['session'])
         if model_factory and needs_composition(run['input'], results):
             def emit(kind, payload):
                 self.store.emit(run['session'], run['id'], kind, payload)
