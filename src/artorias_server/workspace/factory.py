@@ -8,5 +8,5 @@ class WorkspaceFactory:
     def __call__(self, run):
         return WorkspaceService(
             self.store, run['session'], run['id'], run.get('task_id'), registry=self.registry,
-            interaction_locations=run.get('interaction_locations', ()),
+            step_key=run.get('task_step_id'), interaction_locations=run.get('interaction_locations', ()),
         )

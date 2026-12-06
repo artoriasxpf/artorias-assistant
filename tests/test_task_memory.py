@@ -21,6 +21,8 @@ def review_run(tmp_path):
     preview = plan_item("preview", "版式预览")
     preview.step_spec.local_reviews = [LocalReview(key="layout", **user_rule("确认此预览？").model_dump())]
     final = plan_item("final", "全量结果", depends_on=["preview"])
+    preview.task_group = final.task_group = 0
+    final.initial_requirements = preview.initial_requirements
     final.step_spec.wait_for = [Wait(step_key="preview", criterion_ref="layout")]
     independent = plan_item("other", "其他工作", criteria=["明确签收"])
     calls = []
@@ -228,10 +230,11 @@ def test_finish_step_can_cite_file_evidence_without_deliveries(tmp_path):
     version = sha256(report).hexdigest()
     (tmp_path / version).write_bytes(report)
     with store.tx() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS task_steps(run TEXT, task TEXT)")
         db.execute("CREATE TABLE workspace_operations(id TEXT, run TEXT, session TEXT, status TEXT, path TEXT, after_hash TEXT)")
-        db.execute("CREATE TABLE resource_changes(change_id TEXT, task_id TEXT, blob_root TEXT)")
+        db.execute("CREATE TABLE resource_changes(change_id TEXT, task_id TEXT, blob_root TEXT, step_key TEXT)")
         db.execute("INSERT INTO workspace_operations VALUES('change','run','session','committed','report.md',?)", (version,))
-        db.execute("INSERT INTO resource_changes VALUES('change','task',?)", (str(tmp_path),))
+        db.execute("INSERT INTO resource_changes VALUES('change','task',?,'step')", (str(tmp_path),))
 
     eid, aid = "exec_current", "exec_current_0"
     executions.install({"id": eid, "context": {
@@ -251,6 +254,9 @@ def test_finish_step_can_cite_file_evidence_without_deliveries(tmp_path):
     evidence, _, _ = resolve(store, run, step, submission)
     assert not submission.deliveries
     assert evidence["change"]["version"] == evidence[aid]["version"] == version
+    from artorias_server.tasks.verification import available_evidence
+    assert available_evidence(store, run, "task", "sibling") == [{"ref": "response", "type": "response"}]
+
     assert evidence[aid]["change_id"] == "change"
     assert evidence[eid]["execution_status"] == "succeeded"
 

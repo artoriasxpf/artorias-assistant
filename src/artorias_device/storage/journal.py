@@ -28,6 +28,8 @@ class SQLiteWorkspaceJournal:
                     root TEXT NOT NULL, blob_root TEXT NOT NULL)''',
             ):
                 c.execute(statement)
+            if 'step_key' not in {row[1] for row in c.execute('PRAGMA table_info(resource_changes)')}:
+                c.execute('ALTER TABLE resource_changes ADD COLUMN step_key TEXT')
             columns = {r[1] for r in c.execute('PRAGMA table_info(workspace_operations)')}
             if 'move_data' not in columns:
                 c.execute('ALTER TABLE workspace_operations ADD COLUMN move_data TEXT')
@@ -85,8 +87,8 @@ class SQLiteWorkspaceJournal:
     def prepare(self, op, resource):
         with self.tx() as c:
             if resource:
-                c.execute('INSERT INTO resource_changes(change_id,backend,location_id,root,blob_root,task_id,workspace_id) VALUES(?,?,?,?,?,?,?)',
-                          (op['id'],resource['backend'],resource['location_id'],op['root'],resource['blob_root'],resource.get('task_id'),resource.get('workspace_id')))
+                c.execute('INSERT INTO resource_changes(change_id,backend,location_id,root,blob_root,task_id,workspace_id,step_key) VALUES(?,?,?,?,?,?,?,?)',
+                          (op['id'],resource['backend'],resource['location_id'],op['root'],resource['blob_root'],resource.get('task_id'),resource.get('workspace_id'),resource.get('step_key')))
             keys = ('id','root','session','run','path','before_hash','after_hash','before_mode','after_mode','reverts','kind','status')
             c.execute('INSERT INTO workspace_operations('+','.join(keys)+') VALUES('+','.join('?' for _ in keys)+')', tuple(op[k] for k in keys))
             if op.get('move_data'):

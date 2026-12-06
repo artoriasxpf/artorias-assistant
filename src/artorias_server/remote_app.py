@@ -34,7 +34,7 @@ def create_app(*, workspace_registry=None):
     @asynccontextmanager
     async def lifespan(app):
         await service.recover(lambda ctx:WorkspaceService(store,ctx['session'],ctx['run'],ctx['task'],
-                                                          registry=workspace_registry))
+                                                          registry=workspace_registry, step_key=ctx.get('step')))
         workers = [asyncio.create_task(scheduler.loop())]
         index = tasks.repo.search.index
         if getattr(index,'remote',False):

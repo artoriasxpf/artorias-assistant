@@ -3,7 +3,6 @@
 No device filesystem is imported here. Device gateway/RPC implementation is a
 separate deployment feature, not simulated by reading the server's disk.
 """
-from dataclasses import asdict
 
 
 class RemoteDeviceConnector:
@@ -13,4 +12,4 @@ class RemoteDeviceConnector:
     def open(self, workspace, context):
         if workspace['kind'] != 'device_fs' or workspace['location_id'] != self.device_id:
             raise ValueError('Device identity mismatch')
-        return self.client.open_workspace(dict(workspace), asdict(context))
+        return self.client.open_workspace(dict(workspace), context.to_wire())

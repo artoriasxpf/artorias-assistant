@@ -5,7 +5,7 @@ from artorias_shared.ids import uid
 from artorias_server.integrations.search.tasks.indexing import TaskSearch
 from .errors import CriterionReferenceError, PlanInstallError
 from .requirements import requirements_for, initial_requirements, apply_patch
-from .models import Plan, stored_review_rules
+from .models import Plan, TaskDefinition, stored_review_rules
 from pathlib import Path
 from .memory import refresh, deliver_result
 
@@ -37,13 +37,22 @@ class TaskRepository:
         keys = [i.key for i in plan.items]
         if len(keys)!=len(set(keys)) or (plan.kind=='tasks') != bool(keys):
             raise ValueError('Invalid task count/keys')
+        owners = {i.key: i.task_group if i.task_group is not None else i.key for i in plan.items}
+        definitions = {}
+        for item in plan.items:
+            group = owners[item.key]
+            definition = item.model_dump(include=set(TaskDefinition.model_fields))
+            if definitions.setdefault(group, definition) != definition:
+                raise PlanInstallError('同组步骤的任务定义不一致', {'code': 'inconsistent_task_group'})
+            refs = [*item.depends_on, *(w.step_key for w in item.step_spec.wait_for)]
+            if any(owners.get(key) != group for key in refs):
+                raise PlanInstallError('依赖步骤必须属于同一个任务', {'code': 'cross_task_dependency'})
         ordered, remaining = [], list(plan.items)
         while remaining:
             ready = [i for i in remaining if (set(i.depends_on) | {w.step_key for w in i.step_spec.wait_for})<=set(x.key for x in ordered)]
             if not ready: raise ValueError('Invalid or cyclic dependencies')
             ordered.extend(ready)
             remaining = [i for i in remaining if i not in ready]
-        reused = set()
         for item in ordered:
             if item.relation == 'new':
                 if item.task_id: raise ValueError('New task cannot reference an existing ID')
@@ -52,14 +61,10 @@ class TaskRepository:
                     'code': 'invalid_task_reference', 'step_key': item.key,
                     'field': 'task_id', 'available_ids': list(allowed),
                 })
-            if item.relation in ('continue','refine'):
-                if item.task_id in reused: raise ValueError('Duplicate task execution')
-                reused.add(item.task_id)
         plan.items = ordered
         default = self.workspaces.snapshot_run(run['id'],run['session'])
-        for item in ordered:
-            if item.relation in ('continue','refine'):
-                self.workspaces.task_binding(item.task_id,run['session'])
+        for tid in dict.fromkeys(i.task_id for i in ordered if i.relation in ('continue', 'refine')):
+            self.workspaces.task_binding(tid, run['session'])
         with self.store.tx() as c:
             saved = c.execute('SELECT plan FROM task_plans WHERE run=?',(run['id'],)).fetchone()
             if saved:
@@ -67,27 +72,15 @@ class TaskRepository:
             source = c.execute("SELECT id FROM messages WHERE run=? AND role='user' ORDER BY rowid LIMIT 1", (run['id'],)).fetchone()
             if not source: raise ValueError('Missing source message')
             c.execute('INSERT INTO task_plans(run,plan) VALUES(?,?)',(run['id'],plan.model_dump_json()))
+            groups = {}
             plan_aliases = {}
             for item in ordered:
-                reused = item.relation in ('continue', 'refine')
-                tid = item.task_id if reused else uid()
-                if reused:
-                    row = c.execute('SELECT * FROM tasks WHERE id=? AND session=?', (tid, run['session'])).fetchone()
-                    if row is None: raise ValueError('Task outside session')
-                    task = dict(row)
-                    baseline = requirements_for(task)
-                    revision = task['revision']
-                    # Detect stale planner state even when it proposed no patch.
-                    if revision != allowed[tid]['revision']: raise ValueError('Task revision conflict; replan required')
-                else:
-                    baseline = initial_requirements(item)
-                    revision = 0
-                patch = item.task_patch
-                if reused and patch.expected_revision != revision:
-                    raise ValueError('Task patch revision conflict')
-                effective, aliases = apply_patch(baseline, patch, run['input'])
+                group = owners[item.key]
+                first = group not in groups
+                if first:
+                    groups[group] = self._install_task(c, run, item, allowed, default)
+                tid, revision, applied, baseline, effective, aliases = groups[group]
                 plan_aliases[item.key] = aliases
-                permanent = effective
                 spec = item.step_spec
                 for wait in spec.wait_for:
                     wait.criterion_ref = plan_aliases[wait.step_key].get(wait.criterion_ref, wait.criterion_ref)
@@ -102,26 +95,12 @@ class TaskRepository:
                     issues.append(dict(field='step_spec.local_reviews', reason='conflicting_criterion_id', ids=sorted(collisions)))
                 if issues:
                     raise CriterionReferenceError(item.key, criterion_ids, issues)
-                goal, constraints, criteria = (
-                    permanent['goal'], json.dumps(permanent['constraints'],ensure_ascii=False),
-                    json.dumps(permanent['criteria'],ensure_ascii=False),
-                )
-                applied = revision + int(effective != baseline)
-                if reused:
-                    if applied != revision:
-                        changed = c.execute("UPDATE tasks SET status='open',goal=?,constraints=?,criteria=?,revision=? WHERE id=? AND revision=?",
-                            (goal,constraints,criteria,applied,tid,revision))
-                        if changed.rowcount != 1: raise ValueError('Task revision conflict')
-                else:
-                    c.execute("INSERT INTO tasks(id,session,source_task,goal,constraints,criteria,status,revision) VALUES(?,?,?,?,?,?,'open',?)",
-                        (tid,run['session'],item.task_id,goal,constraints,criteria,applied))
-                    c.execute('INSERT INTO task_workspaces(task,workspace_id) VALUES(?,?)',(tid,default['id']))
-                if not reused or applied != revision:
-                    from .reviews import supersede
-                    supersede(c, tid, effective["criteria"])
-                    refresh(c, tid, self.search)
+                step_revision = revision if first else applied
+                step_patch = item.task_patch.model_dump_json() if first else '{}'
+                step_baseline = baseline if first else effective
                 c.execute("INSERT INTO task_steps(run,key,task,scope,status,result,source_message_id,base_revision,applied_revision,task_patch,effective_requirements,baseline_requirements) VALUES(?,?,?,?,'pending','',?,?,?,?,?,?)",
-                    (run['id'],item.key,tid,item.model_dump_json(),source[0],revision,applied,patch.model_dump_json(),json.dumps(effective,ensure_ascii=False),json.dumps(baseline,ensure_ascii=False)))
+                    (run['id'],item.key,tid,item.model_dump_json(),source[0],step_revision,applied,step_patch,
+                     json.dumps(effective,ensure_ascii=False),json.dumps(step_baseline,ensure_ascii=False)))
                 for wait in spec.wait_for:
                     producer = c.execute('SELECT scope,effective_requirements FROM task_steps WHERE run=? AND key=?',
                                          (run['id'],wait.step_key)).fetchone()
@@ -142,8 +121,47 @@ class TaskRepository:
                     version = rules.get(wait.criterion_ref,{}).get('v',1)
                     c.execute("INSERT INTO task_step_waits(run,consumer,producer,criterion_id,criterion_version,artifact_role,state) VALUES(?,?,?,?,?,?,'pending')",
                               (run['id'],item.key,wait.step_key,wait.criterion_ref,version,wait.artifact_role))
+            for tid, *_ in groups.values():
+                refresh(c, tid, self.search)
             c.execute('UPDATE task_plans SET plan=? WHERE run=?',(plan.model_dump_json(),run['id']))
         return plan
+
+    def _install_task(self, c, run, item, allowed, default):
+        reused = item.relation in ('continue', 'refine')
+        tid = item.task_id if reused else uid()
+        if reused:
+            row = c.execute('SELECT * FROM tasks WHERE id=? AND session=?', (tid, run['session'])).fetchone()
+            if row is None: raise ValueError('Task outside session')
+            task = dict(row)
+            baseline = requirements_for(task)
+            revision = task['revision']
+            # Detect stale planner state even when it proposed no patch.
+            if revision != allowed[tid]['revision']: raise ValueError('Task revision conflict; replan required')
+        else:
+            baseline = initial_requirements(item)
+            revision = 0
+        patch = item.task_patch
+        if reused and patch.expected_revision != revision:
+            raise ValueError('Task patch revision conflict')
+        effective, aliases = apply_patch(baseline, patch, run['input'])
+        goal, constraints, criteria = (
+            effective['goal'], json.dumps(effective['constraints'],ensure_ascii=False),
+            json.dumps(effective['criteria'],ensure_ascii=False),
+        )
+        applied = revision + int(effective != baseline)
+        if reused:
+            if applied != revision:
+                changed = c.execute("UPDATE tasks SET status='open',goal=?,constraints=?,criteria=?,revision=? WHERE id=? AND revision=?",
+                    (goal,constraints,criteria,applied,tid,revision))
+                if changed.rowcount != 1: raise ValueError('Task revision conflict')
+        else:
+            c.execute("INSERT INTO tasks(id,session,source_task,goal,constraints,criteria,status,revision) VALUES(?,?,?,?,?,?,'open',?)",
+                (tid,run['session'],item.task_id,goal,constraints,criteria,applied))
+            c.execute('INSERT INTO task_workspaces(task,workspace_id) VALUES(?,?)',(tid,default['id']))
+        if not reused or applied != revision:
+            from .reviews import supersede
+            supersede(c, tid, effective["criteria"])
+        return tid, revision, applied, baseline, effective, aliases
 
     def deliver(self, run, step, result, evidence, verdicts):
         from artorias_server.work import repository as work

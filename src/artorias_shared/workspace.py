@@ -1,6 +1,6 @@
 """Resource contracts. No filesystem, database or agent-framework dependencies."""
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Literal, NotRequired, Protocol, TypedDict
 
 UNSET_VERSION = object()
@@ -11,6 +11,13 @@ class WorkspaceContext:
     session_id: str
     run_id: str | None = None
     task_id: str | None = None
+    step_key: str | None = None
+
+    def to_wire(self):
+        data = asdict(self)
+        if self.step_key is None:
+            del data['step_key']
+        return data
 
 
 @dataclass(frozen=True)

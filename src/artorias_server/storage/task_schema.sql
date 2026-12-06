@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS task_steps (
     updated_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(run,key)
 );
+CREATE INDEX IF NOT EXISTS task_steps_task ON task_steps(task);
 CREATE TABLE IF NOT EXISTS context_snapshots (
     run TEXT,
     key TEXT,

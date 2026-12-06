@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS run_workspace_bindings(run TEXT NOT NULL, task TEXT N
 CREATE TABLE IF NOT EXISTS workspace_grants(id TEXT PRIMARY KEY, location_id TEXT NOT NULL, scope_run TEXT NOT NULL DEFAULT '', root TEXT NOT NULL, access TEXT NOT NULL CHECK(access IN ('read','write')));
 CREATE TABLE IF NOT EXISTS resource_changes(change_id TEXT PRIMARY KEY, task_id TEXT, workspace_id TEXT, location_id TEXT NOT NULL, backend TEXT NOT NULL, root TEXT NOT NULL, blob_root TEXT NOT NULL);
 ''')
+            if 'step_key' not in {row[1] for row in c.execute('PRAGMA table_info(resource_changes)')}:
+                c.execute('ALTER TABLE resource_changes ADD COLUMN step_key TEXT')
             # Stable device identity survives process restarts; use explicit configuration for deployments.
             device=c.execute("SELECT id FROM workspace_locations WHERE kind='device_fs' LIMIT 1").fetchone()
             self.device_id=device[0] if device else os.getenv('ARTORIAS_DEVICE_ID') or 'device_'+uid()

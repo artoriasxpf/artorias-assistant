@@ -9,8 +9,9 @@ from artorias_shared.workspace import ConnectorUnavailable, WorkspaceContext, UN
 _UNSET = UNSET_VERSION
 
 class WorkspaceService:
-    def __init__(self, store, session, run=None, task=None, registry=None, *, interaction_locations=()):
+    def __init__(self, store, session, run=None, task=None, registry=None, *, interaction_locations=(), step_key=None):
         self.store,self.session,self.run,self.task=store,session,run,task
+        self.step = step_key
         self.catalog=WorkspaceCatalog(store)
         self.permissions = Permissions(store)
         self.once = ContextVar("operation_file_permission", default=None)
@@ -111,7 +112,7 @@ class WorkspaceService:
         routed=dict(w,root=str(boundary),execution_root=w['root'])
         if directory:routed['create_root']=create_default
         connector=self.registry.get(w['kind'],w['location_id'])
-        ws=connector.open(routed,WorkspaceContext(self.session,self.run,self.task))
+        ws=connector.open(routed,WorkspaceContext(self.session,self.run,self.task,self.step))
         relative=target.relative_to(boundary).as_posix()
         if not directory:
             if relative=='.':raise ValueError('需要文件路径而不是授权目录')
@@ -214,7 +215,7 @@ class WorkspaceService:
     def files(self):
         w=self.workspace
         self._authorize(w, Path(w['root']), 'read', True)
-        return self.registry.get(w['kind'],w['location_id']).open(w,WorkspaceContext(self.session,self.run,self.task)).files()
+        return self.registry.get(w['kind'],w['location_id']).open(w,WorkspaceContext(self.session,self.run,self.task,self.step)).files()
     def revert(self,cid):
         record=self.registry.find_change(cid,self.session)
         if not record:raise ValueError('变更不存在')
@@ -239,7 +240,7 @@ class WorkspaceService:
         connector=self.registry.get(backend,location)
         if backend=='cloud_storage':
             w['location_root']=loc['root'];w['root']=str(Path(record['root']).relative_to(Path(loc['root'])))
-        ws=connector.open(w,WorkspaceContext(self.session,self.run,record['task_id']))
+        ws=connector.open(w,WorkspaceContext(self.session,self.run,record['task_id'],self.step))
         return ws.revert(cid)
     def grant_access(self, path, access):
         """Persist a grant after the caller has obtained approval.

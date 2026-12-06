@@ -45,6 +45,10 @@ def refresh(c, task_id, search):
         (task_id,),
     ).fetchone():
         status = "needs_review"
+    elif c.execute("""SELECT 1 FROM task_steps WHERE task=? AND status!='delivered'
+            AND run=(SELECT run FROM task_steps WHERE task=? ORDER BY rowid DESC LIMIT 1)
+            LIMIT 1""", (task_id, task_id)).fetchone():
+        status = "open"
     elif required and all(x == "met" for x in required):
         status = "done"
     elif task["execution_count"] and progress.get("last_delivery", {}).get("outcome") == "completed" and (

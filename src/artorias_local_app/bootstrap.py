@@ -29,8 +29,8 @@ def build_registry(store):
     return registry
 
 
-def create_workspace(store, session, run=None, task=None, *, registry=None):
-    return WorkspaceService(store, session, run, task, registry=registry or build_registry(store))
+def create_workspace(store, session, run=None, task=None, *, registry=None, step_key=None):
+    return WorkspaceService(store, session, run, task, step_key=step_key, registry=registry or build_registry(store))
 
 
 def create_engine(data, store, **kwargs):
@@ -90,7 +90,7 @@ def create_app(data=None, runtime_factory=None):
     @asynccontextmanager
     async def lifespan(app):
         if execution_service is not None:
-            await execution_service.recover(lambda ctx:create_workspace(store,ctx['session'],ctx['run'],ctx['task'],registry=registry))
+            await execution_service.recover(lambda ctx:create_workspace(store,ctx['session'],ctx['run'],ctx['task'],registry=registry,step_key=ctx.get('step')))
         worker = asyncio.create_task(scheduler.loop())
         sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
         try:

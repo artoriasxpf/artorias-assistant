@@ -97,9 +97,12 @@ def test_model_plan_binds_revision_from_candidates(tmp_path, monkeypatch, patch)
         structured_output_mode = "json_object"
 
         async def ainvoke(self, messages, **kwargs):
-            return AIMessage(content=json.dumps({'kind': 'tasks', 'items': [{
-                'key': 'next', 'relation': 'refine', 'task_id': first['task'],
-                'task_patch': patch, 'step_spec': {'goal': '更新报告'},
+            return AIMessage(content=json.dumps({'kind': 'tasks', 'tasks': [{
+                'relation': 'refine', 'task_id': first['task'],
+                'task_patch': patch, 'steps': [
+                    {'key': 'next', 'step_spec': {'goal': '更新报告'}},
+                    {'key': 'verify', 'step_spec': {'goal': '检查报告'}, 'depends_on': ['next']},
+                ],
             }]}))
 
     monkeypatch.setattr(planner, 'create_model', lambda **_: Model())
@@ -108,6 +111,11 @@ def test_model_plan_binds_revision_from_candidates(tmp_path, monkeypatch, patch)
     assert saved.items[0].task_patch.expected_revision == 1
     step = store.query('SELECT base_revision,applied_revision FROM task_steps WHERE run=?', (run['id'],))[0]
     assert step == {'base_revision': 1, 'applied_revision': 2 if patch.get('operations') else 1}
+    check, = store.query("SELECT task,base_revision,applied_revision,task_patch FROM task_steps WHERE run=? AND key='verify'", (run['id'],))
+    assert check['task'] == first['task']
+    assert check['base_revision'] == check['applied_revision'] == step['applied_revision']
+    assert not json.loads(check['task_patch']).get('operations')
+
 
 
 def test_remove_preserves_unmentioned(tmp_path):

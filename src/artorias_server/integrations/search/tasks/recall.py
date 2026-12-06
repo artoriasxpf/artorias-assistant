@@ -25,8 +25,14 @@ def recall_candidates(store, index, session, text):
         hits = remote_hits if remote else _keyword_hits(index, conn, session, text)
         recent = conn.execute('''SELECT id FROM tasks WHERE session=?
             ORDER BY updated_at DESC,rowid DESC LIMIT 8''', (session,)).fetchall()
+        unfinished = conn.execute("""SELECT DISTINCT s.task FROM task_steps s
+            WHERE s.run=(SELECT p.run FROM task_steps p JOIN runs r ON r.id=p.run
+                         WHERE r.session=? ORDER BY p.rowid DESC LIMIT 1)
+              AND s.status!='delivered' AND EXISTS (
+                  SELECT 1 FROM runs r WHERE r.id=s.run AND r.status='failed')
+            ORDER BY s.rowid""", (session,)).fetchall()
         sources = {}
-        for source, ids in (('explicit', explicit), ('keyword', [hit.id for hit in hits]),
+        for source, ids in (('explicit', explicit), ('unfinished', [row[0] for row in unfinished]), ('keyword', [hit.id for hit in hits]),
                             ('recent', [row[0] for row in recent])):
             for task_id in ids:
                 labels = sources.setdefault(task_id, [])
