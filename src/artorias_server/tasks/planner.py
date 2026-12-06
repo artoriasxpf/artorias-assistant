@@ -52,11 +52,11 @@ PLAN_EXAMPLES = {
                 'initial_requirements': {'goal': '提供整理方案'},
                 'step_spec': {
                     'goal': '展示方案并请用户确认',
-                    'local_reviews': {
-                        'approved': {'text': '用户确认整理方案', 'verification': {
+                    'local_reviews': [
+                        {'key': 'approved', 'text': '用户确认整理方案', 'verification': {
                             'method': 'user', 'question': '是否同意这份整理方案？',
                         }},
-                    },
+                    ],
                 },
             },
             {
@@ -104,7 +104,7 @@ class TaskPlanner:
         def emit(kind, data):
             self.store.emit(run['session'],run['id'],kind,data)
 
-        model = create_model(store=self.store)
+        model = create_model(store=self.store, session=run["session"])
 
         for attempt in range(2):
             system = schema_prompt

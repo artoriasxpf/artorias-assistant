@@ -7,7 +7,7 @@ import pytest
 from artorias_server.scheduler.service import Scheduler
 from artorias_server.storage.sqlite import Store
 from artorias_server.tasks.executor import TaskRuntime
-from artorias_server.tasks.models import Claim, Wait
+from artorias_server.tasks.models import Claim, Wait, LocalReview
 from artorias_server.tasks.reviews import Decision, decide
 from task_fixtures import plan_item, submission, user_rule
 from artorias_server.tasks.models import Plan
@@ -19,7 +19,7 @@ def review_run(tmp_path):
     store.submit(session, "预览确认后再继续", "start")
     run = store.claim()
     preview = plan_item("preview", "版式预览")
-    preview.step_spec.local_reviews["layout"] = user_rule("确认此预览？")
+    preview.step_spec.local_reviews = [LocalReview(key="layout", **user_rule("确认此预览？").model_dump())]
     final = plan_item("final", "全量结果", depends_on=["preview"])
     final.step_spec.wait_for = [Wait(step_key="preview", criterion_ref="layout")]
     independent = plan_item("other", "其他工作", criteria=["明确签收"])

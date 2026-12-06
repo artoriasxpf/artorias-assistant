@@ -64,9 +64,8 @@ def finish_message(text):
 
 
 def structured_reply(args):
-    return AIMessage(content="", tool_calls=[{
-        "id": "structured-response", "name": "submit_structured_output", "args": args,
-    }])
+    import json
+    return AIMessage(content=json.dumps(args, ensure_ascii=False))
 
 
 async def drive_scheduler(scheduler, first):

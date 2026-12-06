@@ -10,7 +10,7 @@ from langgraph.config import get_stream_writer
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
+from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured, restore_defaults
 from artorias_server.runtime.budget import RequestTooLarge
 from artorias_server.runtime.compaction import fit_structured
 from artorias_server.runtime.model_activity import track_model_request
@@ -98,6 +98,12 @@ class ToolArgumentRepair(AgentMiddleware):
         if contract is None or request.tool is None:
             return await handler(request)
 
+        if getattr(self.model, '_strict_submissions', False):
+            schema = contract.schema.model_json_schema()
+            args = restore_defaults(call["args"], schema, schema)
+            call = {**call, "args": args}
+            request = request.override(tool_call=call)
+
         snapshot = request.state.get("tool_repair_context") or {}
         malformed = snapshot.get("malformed", {})
         original = malformed.get(call["id"], call["args"])
@@ -132,6 +138,7 @@ class ToolArgumentRepair(AgentMiddleware):
         def emit(kind, payload):
             writer({"kind": kind, "payload": {**payload, **details}})
 
+        provider_error = {}
         try:
             structured = prepare_structured(
                 self.model, messages=messages, schema=contract.schema.model_json_schema(),
@@ -154,6 +161,7 @@ class ToolArgumentRepair(AgentMiddleware):
             code, detail = "repair_context_too_large", "原模型上下文与修复指令超过请求预算"
         except StructuredOutputError as exc:
             code, detail = exc.code, submission_error(exc)
+            provider_error = exc.provider_error
         except (ValidationError, InvalidToolArguments) as exc:
             code, detail = REPAIR_ERROR, submission_error(exc)
         else:
@@ -162,7 +170,7 @@ class ToolArgumentRepair(AgentMiddleware):
                 **call, "args": validated.model_dump(mode="python", exclude_unset=True),
             }))
 
-        emit("tool.argument_repair", {"status": "failed", "error_code": code})
+        emit("tool.argument_repair", {"status": "failed", "error_code": code, **provider_error})
         return self._failure(call, code, f"原参数：{problem}\n修复结果：{detail}")
 
     @staticmethod

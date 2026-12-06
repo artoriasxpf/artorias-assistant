@@ -9,10 +9,11 @@ from pydantic import ValidationError
 from artorias_server.tools.schemas.issues import field_issue
 
 from .memory import digest
+from .models import stored_review_rules
 
 
 def claim_scope(spec, rules):
-    local = spec["local_reviews"]
+    local = stored_review_rules(spec)
     refs = set(spec["criterion_refs"])
     required = refs or {key for key, rule in rules.items() if rule["required"]}
     return {
@@ -124,7 +125,7 @@ def resolve(store, run, step, result):
             evidence[aid]["role"] = role
     spec = json.loads(step["scope"])["step_spec"]
     rules = json.loads(step["effective_requirements"])["criteria"]
-    local = spec["local_reviews"]
+    local = stored_review_rules(spec)
     for group in ("milestones", "blocker_changes"):
         for i, entry in enumerate(getattr(result, group)):
             for j, ref in enumerate(entry.evidence_refs):

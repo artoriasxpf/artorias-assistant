@@ -33,8 +33,7 @@ def _structured_diagnostics(error):
             "offset": cause.pos, "near": cause.doc[max(0, cause.pos - 100):cause.pos + 100],
         }
     elif error.code == "provider_request_failed":
-        diagnostic.update(http_status=getattr(cause, "status_code", None),
-                          provider_request_id=getattr(cause, "request_id", None))
+        diagnostic.update(error.provider_error)
     return diagnostic
 
 

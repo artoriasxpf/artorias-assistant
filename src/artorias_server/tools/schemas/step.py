@@ -16,7 +16,8 @@ class Delivery(SchemaObject):
         description="从本次发布回执复制已发布的 artifact_id，或从写入工具结果复制已提交的 change_id。"
                     "文件路径、执行 ID 和仅暂存的产物 ID 均不能代替。",
     )
-    role: Text = Field(description="本次交付内唯一的产物角色，response 为保留角色。")
+    role: Text = Field(description="为文件填写本次交付内唯一的用途标识，例如 order_report。"
+                                  "response 专用于引用 final_text 正文，禁止填入 deliveries[].role。")
 
 
 class Milestone(SchemaObject):

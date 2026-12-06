@@ -48,6 +48,8 @@ def create_http_app(data,store,scheduler=None, *, workspace_registry=None, web_r
     service=AssistantService(store,scheduler)
     catalog=WorkspaceCatalog(store)
     app=FastAPI(title='Artorias Assistant',lifespan=lifespan)
+    from artorias_server.model_provider.catalog_api import catalog_router
+    app.include_router(catalog_router(store))
     if web_root is not None:
         app.mount('/static', StaticFiles(directory=web_root), name='static')
         @app.get('/dev/web-revision')

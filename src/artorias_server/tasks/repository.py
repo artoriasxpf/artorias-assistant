@@ -5,7 +5,7 @@ from artorias_shared.ids import uid
 from artorias_server.integrations.search.tasks.indexing import TaskSearch
 from .errors import CriterionReferenceError, PlanInstallError
 from .requirements import requirements_for, initial_requirements, apply_patch
-from .models import Plan
+from .models import Plan, stored_review_rules
 from pathlib import Path
 from .memory import refresh, deliver_result
 
@@ -94,7 +94,7 @@ class TaskRepository:
                 spec.criterion_refs = [aliases.get(k,k) for k in spec.criterion_refs]
                 criterion_ids = effective['criteria'].keys()
                 unknown = set(spec.criterion_refs) - criterion_ids
-                collisions = spec.local_reviews.keys() & criterion_ids
+                collisions = {rule.key for rule in spec.local_reviews} & criterion_ids
                 issues = []
                 if unknown:
                     issues.append(dict(field='step_spec.criterion_refs', reason='unknown_id', ids=sorted(unknown)))
@@ -126,7 +126,7 @@ class TaskRepository:
                     producer = c.execute('SELECT scope,effective_requirements FROM task_steps WHERE run=? AND key=?',
                                          (run['id'],wait.step_key)).fetchone()
                     rules = json.loads(producer['effective_requirements'])['criteria']
-                    local = json.loads(producer['scope'])['step_spec']['local_reviews']
+                    local = stored_review_rules(json.loads(producer['scope'])['step_spec'])
                     criteria = {**rules, **local}
                     criterion = criteria.get(wait.criterion_ref)
                     if criterion is None or criterion['verification']['method'] != 'user':

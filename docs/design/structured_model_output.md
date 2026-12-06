@@ -1,6 +1,6 @@
 # 结构化输出与工具参数修复
 
-`task_plan` 直接向 `model_provider.generate_structured` 请求 `Plan`。响应通过严格 Pydantic 校验后，Planner 根据本轮候选绑定任务版本，业务仓库再检查引用、依赖和并发版本。如果响应格式不合法，Planner 携带原请求、前一次输出和字段错误，重新请求一次。
+`task_plan` 直接向 `model_provider.prepare_structured` 请求 `Plan`。响应通过严格 Pydantic 校验后，Planner 根据本轮候选绑定任务版本，业务仓库再检查引用、依赖和并发版本。如果响应格式不合法，Planner 携带原请求、前一次输出和字段错误，重新请求一次。
 
 ## 工具契约与调度
 
@@ -28,12 +28,6 @@ flowchart TD
 
 ## Provider 选择
 
-| Provider | 默认方式 |
-| --- | --- |
-| OpenAI | 官方端点和支持结构化输出的模型使用严格 JSON Schema。包含动态键对象的 `Plan` 改用 JSON 模式 |
-| Anthropic | 官方端点和模型 profile 支持时使用 `output_config.format`。`Plan` 的动态键对象和不支持原生 schema 的端点用单个指定的输出函数 |
-| DeepSeek | 官方端点使用 JSON 模式。兼容网关按工具调用能力使用单个输出函数，支持 JSON 模式时可通过配置指定 |
+会话选定的模型决定接口协议、推理档位、正文格式和工具参数约束。设置保存在模型目录中，每次启动 agent loop 时读取一次。规划与参数修复都使用独立的正文结构化请求。模型选择 JSON Object 时，调用端将目标 schema 放入系统消息。选择 JSON Schema 时，OpenAI 使用原生格式，Anthropic 使用 `output_config.format`。关闭正文结构化的模型会在需要结构化输出时报告能力不足。
 
-所有模式都使用原始 Pydantic schema 严格校验响应。原生 schema 的传输格式可以不同，例如 OpenAI 使用 `null` 表示省略有默认值的字段。适配器恢复这些字段的默认值后再校验。输出函数只用于返回数据，不进入业务工具注册表。
-
-`ARTORIAS_STRUCTURED_OUTPUT_MODE` 默认 `auto`。兼容端点可按实际能力配置 `tool`、`json_object`、`openai_schema` 或 `anthropic_schema`。包含动态键的 schema 仍会自动使用相应兼容协议。
+支持 strict 的模型在普通循环中只给三个提交工具启用 strict。所有提交仍执行 Pydantic 和业务校验。`local_reviews` 在线路上使用包含 key 的规则数组，执行验证时按 key 索引规则，已有步骤中的字典格式也可读取。

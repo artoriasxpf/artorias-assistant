@@ -141,9 +141,9 @@ def test_request_budget_preserves_pending_batch_with_newer_tool_result():
 
 @pytest.mark.parametrize(('provider', 'name', 'model_name', 'expected_mode'), [
     ('openai', 'step', 'gpt-4o-mini', 'openai_schema'),
-    ('openai', 'plan', 'gpt-4o-mini', 'json_object'),
+    ('openai', 'plan', 'gpt-4o-mini', 'openai_schema'),
     ('anthropic', 'step', 'claude-sonnet-4-6', 'anthropic_schema'),
-    ('anthropic', 'plan', 'claude-sonnet-4-6', 'tool'),
+    ('anthropic', 'plan', 'claude-sonnet-4-6', 'anthropic_schema'),
     ('deepseek', 'step', 'deepseek-v4-pro', 'json_object'),
     ('deepseek', 'plan', 'deepseek-v4-pro', 'json_object'),
 ])
@@ -152,7 +152,6 @@ def test_structured_provider_wire_payload(monkeypatch, tmp_path, provider, name,
     from artorias_server.model_provider.structured import prepare_structured
     from artorias_server.tasks.models import Plan
     from artorias_server.tools.schemas.step import FinishStep
-    from task_fixtures import structured_reply
 
     monkeypatch.delenv('ARTORIAS_STRUCTURED_OUTPUT_MODE', raising=False)
     endpoints = {'openai': 'https://api.openai.com/v1', 'anthropic': 'https://api.anthropic.com',
@@ -166,8 +165,6 @@ def test_structured_provider_wire_payload(monkeypatch, tmp_path, provider, name,
 
     async def invoke(self, messages, config=None, **kwargs):
         captured.append(self._get_request_payload(messages, **kwargs))
-        if expected_mode == 'tool':
-            return structured_reply(args)
         return AIMessage(content=json.dumps(args), usage_metadata={
             'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15,
         })
@@ -189,13 +186,12 @@ def test_structured_provider_wire_payload(monkeypatch, tmp_path, provider, name,
         native = payload['response_format']['json_schema']
         assert native['strict'] is True
         assert native['schema']['required'] == list(schema.model_fields)
-        assert value.criterion_claims == [] and value.schema_version == 2
+        if name == 'step':
+            assert value.criterion_claims == [] and value.schema_version == 2
     elif expected_mode == 'anthropic_schema':
         assert payload['output_config']['format']['type'] == 'json_schema'
-        assert 'final_text' in payload['output_config']['format']['schema']['properties']
-    else:
-        assert [tool['name'] for tool in payload['tools']] == ['submit_structured_output']
-        assert payload['tool_choice']['name'] == 'submit_structured_output'
+        assert set(schema.model_fields) == set(payload['output_config']['format']['schema']['properties'])
+
 
 
 def test_structured_provider_returns_decoded_data_for_caller_validation():
@@ -243,3 +239,39 @@ def test_output_budget_matches_anthropic_request_and_reserves_input(tmp_path):
         metrics = usage(messages, {}, model)
         assert payload['max_tokens'] == metrics['output_reserve_tokens'] == expected_output
         assert metrics['token_cap'] == expected_input
+
+
+def test_structured_provider_records_redacted_error_message(caplog):
+    from openai import UnprocessableEntityError
+    from pydantic import SecretStr
+
+    from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
+
+    class Model:
+        openai_api_key = SecretStr('configured-secret')
+
+        async def ainvoke(self, messages, **kwargs):
+            response = httpx.Response(
+                422, request=httpx.Request('POST', 'https://example.com'),
+                headers={'x-request-id': 'vendor-422'},
+            )
+            raise UnprocessableEntityError(
+                'Invalid request', response=response,
+                body={'error': {'code': 'invalid_request', 'message': (
+                    'Invalid response_format. Key: configured-secret. '
+                    'Authorization: Bearer echoed-token'
+                )}},
+            )
+
+    request = prepare_structured(Model(), messages=[], schema={'type': 'object'}, schema_name='Example')
+    with pytest.raises(StructuredOutputError) as raised:
+        asyncio.run(request.invoke())
+
+    assert raised.value.provider_error == {
+        'http_status': 422,
+        'provider_request_id': 'vendor-422',
+        'provider_error_code': 'invalid_request',
+        'provider_error_message': 'Invalid response_format. Key: [redacted]. Authorization: Bearer [redacted]',
+    }
+    assert 'Invalid response_format' in caplog.text and 'vendor-422' in caplog.text
+    assert 'configured-secret' not in caplog.text and 'echoed-token' not in caplog.text

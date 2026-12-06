@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { syncInlineSelects } from './inline-select.js';
 
 const $ = id => document.getElementById(id);
 
@@ -31,6 +32,7 @@ export function setupWorkspace(current, handle, nativePicker) {
     $('workspaceHint').textContent = isLocal
       ? (nativePicker ? '选择或新建本机文件夹。' : '输入本机文件夹的绝对路径。')
       : '输入云端逻辑目录，例如 personal/reports。';
+    syncInlineSelects();
     $('saveWorkspace').disabled = busy || !(isLocal ? localInput.value.trim() : cloud.value.trim());
   }
 

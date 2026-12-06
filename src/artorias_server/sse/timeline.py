@@ -30,21 +30,18 @@ def latest_event(db, session, run, kind):
 
 
 def historical_work(db, session, run):
-    """Show persisted state for older runs whose events predate step snapshots."""
-    from artorias_server.work.progress import analysis_steps, general_steps
+    """Show the last known state for plans whose events predate step snapshots."""
+    from artorias_server.work.progress import general_steps
 
+    snapshots = [event_row(row) for row in db.execute(
+        "SELECT * FROM events WHERE session=? AND run=? AND kind='work.plan.snapshot' ORDER BY seq",
+        (session, run),
+    )]
     plans = db.execute(
-        """SELECT s.id,s.step_key,1 AS general FROM execution_steps s
+        """SELECT s.id,s.step_key FROM execution_steps s
            JOIN execution_plans p ON p.step_id=s.id WHERE s.origin_run=?""",
         (run,),
     ).fetchall()
-    if db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
-                     AND name IN ('work_plans','work_units')""").fetchone()[0] == 2:
-        plans.extend(db.execute(
-            'SELECT id,step_key,0 AS general FROM work_plans WHERE run=? AND session=?',
-            (run, session),
-        ))
-    snapshots = []
     for plan in plans:
         if db.execute(
             """SELECT 1 FROM events WHERE session=? AND run=? AND json_extract(payload,'$.plan_id')=?
@@ -54,10 +51,7 @@ def historical_work(db, session, run):
             (session, run, plan['id']),
         ).fetchone():
             continue
-        if plan['general']:
-            steps = general_steps(db, plan['id'])
-        else:
-            steps = analysis_steps(db, plan['id'])
+        steps = general_steps(db, plan['id'])
         if steps:
             snapshots.append(dict(run=run, kind='work.plan.snapshot',
                                   payload=dict(plan_id=plan['id'], step_key=plan['step_key'], steps=steps)))
@@ -184,7 +178,7 @@ def process_page(store, session, run, after, through, limit):
             raise KeyError(run)
         rows = db.execute(
             """SELECT * FROM events WHERE session=? AND run=? AND seq>? AND seq<=?
-              AND kind NOT LIKE 'runtime.%' AND kind NOT IN ('analysis.result')
+              AND kind NOT LIKE 'runtime.%' AND kind NOT IN ('analysis.result','work.plan.snapshot')
               ORDER BY seq LIMIT ?""", (session, run, after, through, limit + 1),
         ).fetchall()
     return dict(events=compact_events(rows[:limit]), after=rows[limit-1]['seq'] if len(rows)>limit else None)
