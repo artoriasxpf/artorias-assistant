@@ -8,6 +8,7 @@ from artorias_server.model_provider.factory import create_model
 from .budget import RequestTooLarge
 from .compaction import ContextCompaction, DisableFrameworkSummary, compaction_mode, history_tool
 from .model_activity import ModelActivity
+from .evidence import FinishStepEvidence
 from .checkpoints import SQLiteCheckpointProvider
 from .tool_errors import ToolErrorBoundary
 from .step_repair import repair_submission
@@ -108,11 +109,10 @@ class DeepAgentRuntime:
 
             @tool(args_schema=FinishStep, return_direct=True, response_format="content_and_artifact")
             def finish_step(**kwargs):
-                """Submit the final delivery for the current task step.
-
-                Use this when a root unit is ready to end the step, either after doing the work directly
-                or after combining child results. You must call this tool on its own to close the step,
-                even when the step ends partially complete, blocked, or failed.
+                """Submit the final delivery for the current task step. Call on its own when the root
+                finishes direct work or synthesis, including partial, blocked, or failed steps.
+                File delivery example: deliveries=[{"artifact_id":"<change_id>","role":"order_report"}].
+                Do not substitute a path or call ID. For a text-only delivery, omit deliveries.
                 """
                 submission = FinishStep.model_validate(kwargs, strict=True)
                 check_submission(submission)
@@ -170,6 +170,7 @@ class DeepAgentRuntime:
             compaction.allow_history = False
         middleware.extend([
             DisableFrameworkSummary(),
+            FinishStepEvidence(self.store, run),
             compaction,
             ToolArgumentRepair(repair_registry, model, reserve=general.reserve if general else None),
         ])

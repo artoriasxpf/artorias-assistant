@@ -20,38 +20,38 @@ class Arguments(BaseModel):
 
 
 class ReplaceFile(Arguments):
-    path: PathArgument
-    expected_version: Version | None = None
-    expected_matches: int = Field(ge=1, le=1000)
+    path: PathArgument = Field(description='Required path to an existing authorized UTF-8 file.')
+    expected_version: Version | None = Field(default=None, description='Optional version from the read result. Omit to preview the current version.')
+    expected_matches: int = Field(ge=1, le=1000, description='Required exact match count for this file. A mismatch prevents replacement.')
 
 
 class TextEdit(Arguments):
-    start: int = Field(ge=0)
-    end: int = Field(ge=0)
-    text: str = Field(max_length=100_000)
+    start: int = Field(ge=0, description='Required 0-based Unicode character start in the original version. For insertion, set start equal to end.')
+    end: int = Field(ge=0, description='Required exclusive end in the original version. Must be at or after start. Ranges cannot overlap.')
+    text: str = Field(max_length=100_000, description='Required replacement text. Use an empty string to delete the range.')
 
 
 class PatchFile(Arguments):
-    path: PathArgument
-    expected_version: Version
-    edits: list[TextEdit] = Field(min_length=1, max_length=100)
+    path: PathArgument = Field(description='Required path to an existing authorized UTF-8 file.')
+    expected_version: Version = Field(description='Required version from the read used to compute the offsets.')
+    edits: list[TextEdit] = Field(min_length=1, max_length=100, description='Required non-overlapping edits against the same original version.')
 
 
 class ReplacePlan(Arguments):
-    kind: Literal['replace']
-    files: list[ReplaceFile] = Field(min_length=1, max_length=8)
-    mode: Literal['literal', 'regex'] = 'literal'
-    pattern: str = Field(min_length=1, max_length=500)
-    replacement: str = Field(max_length=10_000)
+    kind: Literal['replace'] = Field(description='Required discriminator. Use replace to match text across files.')
+    files: list[ReplaceFile] = Field(min_length=1, max_length=8, description='Required files and expected match counts.')
+    mode: Literal['literal', 'regex'] = Field(default='literal', description='Default literal. Use regex for patterns or capture groups.')
+    pattern: str = Field(min_length=1, max_length=500, description='Required nonempty literal or valid regex, depending on mode.')
+    replacement: str = Field(max_length=10_000, description='Required replacement. Empty deletes matches. Capture references expand only in regex mode.')
 
 
 class PatchPlan(Arguments):
-    kind: Literal['patch']
-    files: list[PatchFile] = Field(min_length=1, max_length=8)
+    kind: Literal['patch'] = Field(description='Required discriminator. Use patch for edits at known offsets.')
+    files: list[PatchFile] = Field(min_length=1, max_length=8, description='Required files, versions, and edit ranges.')
 
 
 class PlanArguments(Arguments):
-    request: Annotated[ReplacePlan | PatchPlan, Field(discriminator='kind')]
+    request: Annotated[ReplacePlan | PatchPlan, Field(discriminator='kind', description='Required preview specification. Select the shape with kind.')]
 
 
 def replace_text(text, request, item):

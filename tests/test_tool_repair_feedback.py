@@ -96,3 +96,39 @@ def test_corrupt_artifact_is_an_execution_error(tmp_path):
     with pytest.raises(ValueError, match="Workspace blob changed") as exc:
         resolve(store, {"id": "r", "session": "s"}, {"task": "t", "key": "step"}, args)
     assert not isinstance(exc.value, ValidationError)
+
+
+def test_repair_sends_mixed_system_text_as_one_string():
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    from artorias_server.model_provider.deepseek import DeepSeekChatModel
+    from artorias_server.model_provider.structured import prepare_structured
+    from artorias_server.tools.argument_repair.context import repair_messages
+
+    history = [
+        SystemMessage(content=[{"type": "text", "text": "Agent instructions"}]),
+        SystemMessage(content='Work unit: {"unit":"root"}'),
+        HumanMessage(content="Inspect the workspace."),
+    ]
+    messages = repair_messages(history, SimpleNamespace(name="finish_step", description="Submit"), "Invalid evidence")
+    model = DeepSeekChatModel(model="deepseek-flash", api_key="test-key")
+    request = prepare_structured(model, messages=messages, schema={"type": "object"}, schema_name="FinishStep")
+    payload = model._get_request_payload(request.messages, **request.options)
+    assert payload["messages"][0]["role"] == "system"
+    assert payload["messages"][0]["content"].startswith('Agent instructions\n\nWork unit: {"unit":"root"}')
+    assert 'JSON Schema' in payload["messages"][0]["content"]
+
+
+def test_repair_system_blocks_keep_provider_metadata():
+    from langchain_core.messages import SystemMessage
+
+    from artorias_server.tools.argument_repair.context import normalized_context
+
+    cached = {"type": "text", "text": "Instructions", "cache_control": {"type": "ephemeral"}}
+    (system,) = normalized_context([
+        SystemMessage(content=[cached]),
+        SystemMessage(content="Work unit"),
+    ])
+    assert system.content[0] == cached
+    assert all(isinstance(block, dict) for block in system.content)
+    assert "".join(block["text"] for block in system.content) == "Instructions\n\nWork unit"

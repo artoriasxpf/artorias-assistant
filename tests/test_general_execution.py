@@ -220,13 +220,14 @@ def test_finish_step_repair_can_resume_in_its_own_attempt(tmp_path, monkeypatch)
 @pytest.mark.parametrize('scope_tool, path_arg', [('project_inventory', 'root'), ('project_list', 'path')])
 def test_root_plan_review_uses_file_size_once_across_attempts(tmp_path, monkeypatch, external, scope_tool, path_arg):
     monkeypatch.setenv('ARTORIAS_WORK_ATTEMPT_CALLS', '2')
-    monkeypatch.setenv('ARTORIAS_REQUEST_MAX_BYTES', '32000')
-    monkeypatch.setenv('ARTORIAS_CONTEXT_TRANSPORT_MAX_BYTES', '32000')
+    # Leave room for the model-visible tool schemas while keeping the file above the review threshold.
+    monkeypatch.setenv('ARTORIAS_REQUEST_MAX_BYTES', '48000')
+    monkeypatch.setenv('ARTORIAS_CONTEXT_TRANSPORT_MAX_BYTES', '48000')
     data = tmp_path / 'app'
     data.mkdir()
     root = tmp_path / 'external' if external else data / 'workspaces' / 'default'
     root.mkdir(parents=True)
-    (root / 'a.txt').write_text('a' * 65000)
+    (root / 'a.txt').write_text('a' * 97000)
     if external:
         from artorias_server.workspace.catalog import WorkspaceCatalog
 
@@ -447,3 +448,38 @@ def test_missing_child_handoff_preserves_previous_reply_across_attempts(tmp_path
     ], model_type=InspectRepair)
     assert store.query("SELECT result FROM execution_units WHERE name='a'") == [{'result': '原始报价 300'}]
     assert not store.query("SELECT * FROM unit_submission_repair")
+
+
+def test_finish_step_receives_fresh_persisted_evidence(tmp_path, monkeypatch):
+    from langchain_core.messages import ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from task_fixtures import submission
+
+    monkeypatch.setenv('ARTORIAS_CONTEXT_COMPACTION', 'deterministic')
+    monkeypatch.setenv('ARTORIAS_CONTEXT_HIGH_WATER', '0.05')
+    monkeypatch.setenv('ARTORIAS_CONTEXT_TARGET', '0.025')
+    seen = []
+
+    class EvidenceModel(Model):
+        def _generate(self, messages, *args, **kwargs):
+            system = next(message.text for message in messages if message.type == 'system')
+            assert system.count('"available_evidence"') == 1
+            data, _ = json.JSONDecoder().raw_decode(system[system.index('{"available_evidence"'):])
+            items = data['available_evidence']
+            seen.append(items)
+
+            if len(seen) == 1:
+                return super()._generate(messages, *args, **kwargs)
+
+            write = next(message for message in messages if isinstance(message, ToolMessage)
+                         and message.tool_call_id == 'written')
+            change_id = json.loads(write.content)['change_id']
+            assert {'ref': change_id, 'type': 'change_id', 'path': 'output.txt'} in items
+            delivery = submission('已生成文件').model_dump()
+            delivery['deliveries'] = [{'artifact_id': change_id, 'role': 'output'}]
+            return ChatResult(generations=[ChatGeneration(message=call('finish_step', delivery, 'delivered'))])
+
+    exercise(tmp_path, [call('project_write', {'path': 'output.txt', 'content': 'hello'}, 'written')],
+             model_type=EvidenceModel)
+    assert seen[0] == [{'ref': 'response', 'type': 'response'}]
+    assert len(seen) == 2

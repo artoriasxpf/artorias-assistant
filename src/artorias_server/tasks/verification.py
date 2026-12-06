@@ -22,43 +22,68 @@ def claim_scope(spec, rules):
     }
 
 
-def _file_evidence(store, run, step, requested, tables, executions):
-    candidates = set()
-    evidence = {}
+def _evidence_candidates(store, run, task_id, step_key):
+    """Enumerate eligible receipts without opening file blobs."""
+    tables = {row["name"] for row in store.query("SELECT name FROM sqlite_master WHERE type='table'")}
     if {"resource_changes", "workspace_operations"} <= tables:
         changes = store.query(
             """SELECT o.id,o.path,o.after_hash,r.blob_root FROM workspace_operations o
                JOIN resource_changes r ON r.change_id=o.id
                WHERE o.run=? AND o.session=? AND r.task_id=? AND o.status='committed'
-               AND o.after_hash IS NOT NULL""", (run["id"], run["session"], step["task"]))
+               AND o.after_hash IS NOT NULL ORDER BY o.rowid""", (run["id"], run["session"], task_id))
         for change in changes:
-            cid = change["id"]
-            candidates.add(cid)
-            if cid in requested:
-                blob = Path(change["blob_root"]) / change["after_hash"]
-                if hashlib.sha256(blob.read_bytes()).hexdigest() != change["after_hash"]:
-                    raise ValueError("Workspace blob changed")
-                evidence[cid] = dict(artifact_id=cid, change_id=cid,
-                                     version=change["after_hash"], path=change["path"])
+            yield change["id"], "change_id", change
 
-    for row, execution in executions:
-        if row["status"] != "completed":
-            continue
-        published = {p["artifact_id"]: p for p in execution.get("published", [])}
-        for item in execution.get("artifacts", []):
-            aid = item["id"]
-            if aid not in published or item["action"] != "write":
-                continue
-            candidates.add(aid)
-            if aid in requested:
-                path = Path(store.path).parent / "executions" / row["id"] / "artifacts" / aid
-                if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
-                    raise ValueError("Artifact content changed")
-                evidence[aid] = dict(
-                    artifact_id=aid, version=item["sha256"], path=item["path"],
-                    execution_id=row["id"], change_id=published[aid]["change_id"],
-                )
-    return evidence, candidates
+    if "python_executions" not in tables:
+        return
+    executions = store.query(
+        """SELECT id,status,result FROM python_executions WHERE session_id=? AND run_id=?
+           AND task_id=? AND task_step_id=? ORDER BY rowid""",
+        (run["session"], run["id"], task_id, step_key),
+    )
+    for row in executions:
+        result = json.loads(row["result"]) if row["result"] else {}
+        if row["status"] == "completed":
+            published = {item["artifact_id"]: item for item in result.get("published", [])}
+            for item in result.get("artifacts", []):
+                aid = item["id"]
+                if aid in published and item["action"] == "write":
+                    yield aid, "artifact_id", {
+                        "path": item["path"], "version": item["sha256"], "execution_id": row["id"],
+                        "change_id": published[aid]["change_id"],
+                    }
+        status = result.get("execution_status")
+        if status in ("succeeded", "failed", "timed_out"):
+            yield row["id"], "execution_id", {
+                "execution_status": status, "exit_code": result.get("exit_code"), "result": row["result"],
+            }
+
+
+def available_evidence(store, run, task_id, step_key):
+    items = [{"ref": "response", "type": "response"}]
+    for ref, kind, receipt in _evidence_candidates(store, run, task_id, step_key):
+        item = {"ref": ref, "type": kind}
+        if kind == "execution_id":
+            item["status"] = receipt["execution_status"]
+        else:
+            item["path"] = receipt["path"]
+        items.append(item)
+    return items
+
+
+def _verified_file(store, ref, kind, receipt):
+    if kind == "change_id":
+        version = receipt["after_hash"]
+        path = Path(receipt["blob_root"]) / version
+        evidence = dict(artifact_id=ref, change_id=ref, version=version, path=receipt["path"])
+        error = "Workspace blob changed"
+    else:
+        path = Path(store.path).parent / "executions" / receipt["execution_id"] / "artifacts" / ref
+        evidence = dict(artifact_id=ref, **receipt)
+        error = "Artifact content changed"
+    if hashlib.sha256(path.read_bytes()).hexdigest() != evidence["version"]:
+        raise ValueError(error)
+    return evidence
 
 
 def resolve(store, run, step, result):
@@ -79,31 +104,20 @@ def resolve(store, run, step, result):
     allowed_refs = set(evidence)
     requested = (delivery_ids | references) - evidence.keys()
     if requested:
-        tables = {row["name"] for row in store.query("SELECT name FROM sqlite_master WHERE type='table'")}
-        executions = []
-        if "python_executions" in tables:
-            rows = store.query(
-                """SELECT id,status,result FROM python_executions WHERE session_id=? AND run_id=?
-                   AND task_id=? AND task_step_id=?""",
-                (run["session"], run["id"], step["task"], step["key"]),
-            )
-            executions = [(row, json.loads(row["result"]) if row["result"] else {}) for row in rows]
-        files, published_ids = _file_evidence(store, run, step, requested, tables, executions)
-        evidence.update(files)
-        allowed_refs.update(published_ids)
-        for row, receipt in executions:
-            status = receipt.get("execution_status")
-            if status in ("succeeded", "failed", "timed_out"):
-                eid = row["id"]
-                allowed_refs.add(eid)
-                if eid in references and eid not in evidence:
-                    evidence[eid] = {
-                        "role": "execution",
-                        "execution_id": eid,
-                        "execution_status": status,
-                        "exit_code": receipt.get("exit_code"),
-                        "version": digest(row["result"]),
-                    }
+        for ref, kind, receipt in _evidence_candidates(store, run, step["task"], step["key"]):
+            allowed_refs.add(ref)
+            if kind != "execution_id":
+                published_ids.add(ref)
+                if ref in requested:
+                    evidence[ref] = _verified_file(store, ref, kind, receipt)
+            elif ref in references and ref not in evidence:
+                evidence[ref] = {
+                    "role": "execution",
+                    "execution_id": ref,
+                    "execution_status": receipt["execution_status"],
+                    "exit_code": receipt["exit_code"],
+                    "version": digest(receipt["result"]),
+                }
 
     issues = []
     roles, delivery_refs = set(), set()

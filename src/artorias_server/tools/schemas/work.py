@@ -8,21 +8,21 @@ from .issues import field_issue
 
 
 class UnitSpec(SchemaObject):
-    key: str = Field(min_length=1, max_length=64, description='本计划内唯一的子单元标识。root 为保留名称。')
-    goal: str = Field(min_length=1, max_length=2000, description='该单元独立解决的子问题，以及需要保留的约束。')
-    output: str = Field(min_length=1, max_length=1000, description='该单元需要交付给下游的具体结论或产物。')
-    depends_on: list[str] = Field(default_factory=list, description='填写本单元需要消费其交付的其他 unit key，可向后引用。独立单元省略或填 []。不能填 step key、产物名或 root。')
+    key: str = Field(min_length=1, max_length=64, description='Required unique key within this plan. root is reserved.')
+    goal: str = Field(min_length=1, max_length=2000, description='Required independent goal. Specify known inputs, scope, and constraints.')
+    output: str = Field(min_length=1, max_length=1000, description='Required verifiable result or artifact for downstream work.')
+    depends_on: list[str] = Field(default_factory=list, description='Optional unit keys whose results are needed. Forward references are allowed. Do not use step keys, artifact names, or root.')
     tool_groups: list[Literal['project_read', 'project_write', 'execution']] | None = Field(
-        default=None, description='默认只读。填写工具组名（如 project_write），不要填 project_edit 等工具名。声明写入或执行会触发独占调度；权限仍受 step 限制。',
+        default=None, description='Optional tool groups. Defaults to read-only. Write or execution groups trigger exclusive scheduling and remain limited by step permissions.',
     )
 
 
 class WorkProposal(SchemaObject):
     units: list[UnitSpec] = Field(
-        min_length=2, max_length=16, description='必填。列出可独立调度的子单元。数组顺序不决定调度。例如 compare 可依赖排在后面的 collect。',
+        min_length=2, max_length=16, description='Required independent work units. Dependencies, not array order, determine scheduling.',
     )
     combine: str = Field(
-        min_length=1, max_length=2000, description='必填。作为 root 恢复执行时的目标，写清如何使用各交付、处理冲突或覆盖缺口，以及最终交付什么。',
+        min_length=1, max_length=2000, description='Required root synthesis goal. Describe how to use child results, resolve conflicts or gaps, and deliver the final result.',
     )
 
     @model_validator(mode="after")
@@ -67,15 +67,12 @@ class EvidenceRef(BaseModel):
 
     kind: Literal[
         'file', 'tool_result', 'execution', 'artifact', 'change', 'message', 'external', 'other',
-    ] = Field(default='other', description='按实际来源选择引用类型，其他可定位来源用 other。')
+    ] = Field(default='other', description='Defaults to other. Select the actual source type when known.')
     ref: str = Field(
         min_length=1, max_length=500,
-        description='按 kind 填可定位的引用。file 用文件路径和可用行号，tool_result 用对应工具调用的 call_id。'
-                    'execution 从执行回执复制 execution_id，artifact 从产物记录复制 artifact_id，'
-                    'change 从变更回执复制 change_id。message 用消息标识或上下文中的历史任务结果引用，'
-                    'external 用实际来源 URL。不要混用 ID 或用自然语言代替引用，说明写入 note。',
+        description='Required source reference. Use a path with optional line for file, call_id for tool_result, execution_id for execution, artifact_id for artifact, change_id for change, a message or delivery reference for message, and a URL for external.',
     )
-    note: str = Field(default='', max_length=240, description='说明该引用支持的结论或供下游复用的用途。')
+    note: str = Field(default='', max_length=240, description='Optional explanation of what this source supports or how to reuse it.')
 
 
 WorkUnitDetail = Annotated[str, Field(min_length=1, max_length=240)]
@@ -88,29 +85,25 @@ class FinishWorkUnit(BaseModel):
 
     result: str = Field(
         min_length=1, max_length=16000,
-        description='必填。提供独立可用的交接内容，回应本单元的 goal 和 output。'
-                    '下游默认只预览前 1200 字符，把主要结论、产物位置和关键缺口放在开头，不能只写“见 evidence”。'
-                    '受阻时说明已尝试什么、原因和后续所需条件。使用 result 交接，final_text 属于 finish_step。',
+        description='Required usable handoff that addresses goal and output. Put findings, artifact locations, and gaps in the first 1200 characters. If blocked, explain what was tried and what is needed.',
     )
     outcome: Literal['completed', 'partial', 'blocked'] = Field(
         default='completed',
-        description='建议显式选择。completed 已达到交付目标，partial 有有效结果但未全部完成，'
-                    'blocked 缺少继续执行的条件。三种状态均结束本单元并允许下游继续；blocked 不会自动等待或重试。'
-                    '省略时为 completed。部分完成或受阻时应显式填写。step_outcome 属于 finish_step。',
+        description='Default completed. Use partial for incomplete results or blocked when progress cannot continue. All outcomes end the child and allow downstream work.',
     )
     evidence: list[EvidenceRef] = Field(
         default_factory=list, max_length=8,
-        description='可选。提供下游需要核对结论或复用产出的来源引用，按每项实际来源填写 kind 和 ref。',
+        description='Optional references for verifying or reusing the result.',
     )
     covered: list[WorkUnitDetail] = Field(
-        default_factory=list, max_length=8, description='本单元实际检查、读取、执行、修改或比较的范围。',
+        default_factory=list, max_length=8, description='Optional scope actually inspected, processed, changed, or verified.',
     )
     not_covered: list[WorkUnitDetail] = Field(
-        default_factory=list, max_length=8, description='尚未完成或未验证、且可能影响下游结论的范围。',
+        default_factory=list, max_length=8, description='Optional gaps that may affect downstream conclusions.',
     )
     assumptions: list[WorkUnitDetail] = Field(
-        default_factory=list, max_length=8, description='影响结论的前提，包含从用户或上游采用的假设。',
+        default_factory=list, max_length=8, description='Optional assumptions behind the result, including inherited assumptions.',
     )
     blockers: list[WorkUnitDetail] = Field(
-        default_factory=list, max_length=8, description='阻碍继续执行的原因。partial 或 blocked 时建议填写。',
+        default_factory=list, max_length=8, description='Optional obstacles. Include them for partial or blocked outcomes when known.',
     )

@@ -16,9 +16,14 @@ from .project_analysis import (
 from .files import json_bytes
 
 
+READ_PATH = "Required authorized file path: workspace-relative, local absolute, or workspace://ID/path."
+WRITE_PATH = "Required file path with write access. Prefer workspace-relative paths."
+DIRECTORY_PATH = "Defaults to workspace root. Accepts an authorized relative path, local absolute path, or workspace://ID/path."
+
+
 class DirectoryArguments(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    path: str = Field(default='.', description='Workspace relative directory, authorized local absolute directory, or workspace://ID/path.')
+    path: str = Field(default='.', description=DIRECTORY_PATH)
 
 
 def build_tools(ws, emit, *, execution_service=None):
@@ -49,10 +54,7 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=InventoryArguments)
     def project_inventory(**kwargs) -> dict:
-        """Summarize directory contents using metadata only. Paths in samples are
-        relative to root. For the next page, repeat the options with next_cursor.
-        Set include_hidden=true for dotfiles. Report coverage and exclusions.
-        """
+        """Summarize authorized directory metadata before planning or reading. Paths are relative to root and counts cover one page. Example: {"root":"docs","max_depth":2}. Do not use inventory_id as cursor."""
         args = InventoryArguments(**kwargs)
         if args.snapshot_page:
             return file_operation(args.root, 'read', True, lambda: analysis.snapshot_page(args))
@@ -62,11 +64,7 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=SearchArguments)
     def project_search(**kwargs) -> dict:
-        """Search authorized paths by name, literal text, or line-oriented regex.
-        Return matching locations and short excerpts. Set include_hidden=true for dotfiles.
-        Read source ranges to verify.
-        If next_cursor is present, repeat the original options to continue.
-        """
+        """Find candidate files or text lines in an authorized scope before reading the source. For literal punctuation, use {"query":".md)","mode":"literal"} to avoid regex errors."""
         args = SearchArguments(**kwargs)
         if args.snapshot_page:
             return file_operation(args.root or '.', 'read', True, lambda: analysis.snapshot_page(args))
@@ -77,11 +75,7 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=ReadArguments)
     def project_read_many(**kwargs) -> dict:
-        """Read up to eight authorized text ranges. Use 1-based lines or 0-based
-        Unicode character offsets. Resume with next_start and expected_version.
-        Inspect each item's status and the overall coverage. If one line exceeds the
-        byte budget, switch to character offsets.
-        """
+        """Read known ranges from authorized text files, such as search hits. Example: {"items":[{"path":"orders.csv","line_start":1,"line_count":6}]}. Check each status. Do not send the response field unit. Use project_read for byte paging."""
         args = ReadArguments(**kwargs)
         paths = dict.fromkeys(item.path for item in args.items)
         return measure('project_read_many', lambda: analysis.read_many(
@@ -90,64 +84,67 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool
     def project_tree(
-        path: str = '.',
-        max_depth: Annotated[int, Field(ge=0)] = 2,
-        max_entries: Annotated[int, Field(ge=1, le=1000)] = 200,
-        include_hidden: bool = False,
+        path: Annotated[str, Field(description=DIRECTORY_PATH)] = '.',
+        max_depth: Annotated[int, Field(ge=0, description='Default 2. Tree depth. Use 0 for no entries or 1 for direct children.')] = 2,
+        max_entries: Annotated[int, Field(ge=1, le=1000, description='Default 200. Maximum returned entries. Reduce scope if truncated.')] = 200,
+        include_hidden: Annotated[bool, Field(description='Default false. Enable to include dotfiles and dot directories.')] = False,
     ) -> dict:
-        """Browse an authorized directory tree. Defaults to the linked workspace,
-        two levels and 200 entries. Hidden names are excluded by default.
-        If truncated is true, narrow the path or increase max_entries (up to 1000).
-        """
+        """Browse an authorized directory tree to learn its layout before targeted reads."""
         return file_operation(path, 'read', True, lambda: executor.tree(
             path, max_depth=max_depth, max_entries=max_entries, include_hidden=include_hidden,
         ))
 
     @tool(args_schema=DirectoryArguments)
     def project_list(path: str = '.') -> dict:
-        """List all direct files and folders in one authorized directory, including
-        hidden entries. File entries include size_bytes when available.
-        No recursion, pagination or truncation. Use project_tree first for large
-        directories. Both tools omit symlinks and special files.
-        """
+        """List all immediate entries in one authorized directory, including hidden entries and file sizes when available. Use project_tree if the directory may be large. Symlinks and special files are omitted."""
         return file_operation(path, 'read', True, lambda: executor.list_directory(path))
 
     @tool
-    def project_read(path: str, offset: int = 0, limit: int = 2000,
-                     expected_version: str | None = None, unit: Literal["unicode_character", "byte"] = "unicode_character") -> dict:
-        """Read one UTF-8 page from an authorized file. For the next page, pass
-        next_offset as offset and version as expected_version. For large files use byte pages
-        (limit 4–4096) and continue with next_start and the returned version.
+    def project_read(
+        path: Annotated[str, Field(description=READ_PATH)],
+        offset: Annotated[int, Field(description='Default 0. Zero-based start in unit. Resume at next_offset for characters or next_start for bytes.')] = 0,
+        limit: Annotated[int, Field(description='Default 2000. Max units per page. Character range 1-4000, byte range 4-4096.')] = 2000,
+        expected_version: Annotated[str | None, Field(description='Required when offset > 0. Copy version from the previous page of this file and unit.')] = None,
+        unit: Annotated[Literal["unicode_character", "byte"], Field(description='Default unicode_character. Use byte for large UTF-8 files. Keep the same unit across pages.')] = "unicode_character",
+    ) -> dict:
+        """Read one page of authorized UTF-8 text. Use for source checks or sequential reads. Inspect binary files through directory metadata.
+        First page: {"path":"guide.md"}. If it returns next_offset=1600 and version="v1", send {"path":"guide.md","offset":1600,"expected_version":"v1"}.
+        Common errors: omitting expected_version or computing offset+limit. Stop when the continuation is null. Restart at offset 0 if the version changes.
         """
         return file_operation(path, 'read', False,
                               lambda: analysis.byte_page(path, offset, limit, expected_version) if unit == 'byte'
                               else executor.read(path, offset, limit, expected_version))
 
     @tool
-    def project_write(path: str, content: str) -> dict:
-        """Create or replace an authorized UTF-8 file with version history.
-        Read an existing file before replacing it.
-        """
+    def project_write(
+        path: Annotated[str, Field(description=WRITE_PATH)],
+        content: Annotated[str, Field(description='Required complete replacement text. Empty creates an empty file.')],
+    ) -> dict:
+        """Create or replace an authorized UTF-8 file with version history. Read existing files before replacing them. Use project_edit for targeted changes."""
         return file_operation(path, 'write', False, lambda: executor.write(path, content))
 
     @tool
-    def project_edit(path: str, old: str, new: str, expected_version: str | None = None) -> dict:
-        """Replace one uniquely matching string in an authorized UTF-8 file."""
+    def project_edit(
+        path: Annotated[str, Field(description=WRITE_PATH)],
+        old: Annotated[str, Field(description='Required nonempty exact source text. Include enough context to match once.')],
+        new: Annotated[str, Field(description='Required replacement text. Empty removes the match.')],
+        expected_version: Annotated[str | None, Field(description='Optional version from the read result. A mismatch stops the edit.')] = None,
+    ) -> dict:
+        """Replace a single exact match in an authorized UTF-8 file. Read first. If there are zero or multiple matches, reread and choose a more specific source span."""
         return file_operation(path, 'write', False, lambda: executor.edit(path, old, new, expected_version))
 
     @tool
-    def project_delete(path: str) -> str | dict:
-        """Delete an authorized file while keeping its previous version."""
+    def project_delete(path: Annotated[str, Field(description=WRITE_PATH)]) -> str | dict:
+        """Delete one authorized file and retain its previous version. Use after confirming the exact file to remove."""
         return file_operation(path, 'write', False, lambda: executor.delete(path))
 
     @tool
-    def project_move(source: str, destination: str, expected_source_version: str | None = None) -> dict:
-        """Move or rename one regular file on the same client, including across
-        authorized local workspaces. Both paths require write access. Destination
-        is the full new file path, must not exist, and its parent must exist.
-        No file content is returned. Pass a known source version to check for edits.
-        The change_id identifies the move for undo.
-        """
+    def project_move(
+        source: Annotated[str, Field(description='Required existing regular file path with write access.')],
+        destination: Annotated[str, Field(description='Required full target file path. The parent must exist and the target must be absent. Requires write access.')],
+        expected_source_version: Annotated[str | None, Field(description='Optional source version from the read result. A mismatch stops the move.')] = None,
+    ) -> dict:
+        """Move or rename a regular file on the same client, including across authorized local workspaces. Use change_id from the result to undo the move."""
         return executor.group_operation(
             tool_call.get(), [source, destination], 'write',
             ['move', source, destination, expected_source_version],
@@ -155,18 +152,16 @@ def build_tools(ws, emit, *, execution_service=None):
         )
 
     @tool
-    def project_mkdir(path: str, parents: bool = False) -> dict:
-        """Create an authorized local directory. Set parents=true to create missing
-        ancestors inside the authorized directory scope. Existing directories are safe to retry.
-        """
+    def project_mkdir(
+        path: Annotated[str, Field(description='Required target directory path within the authorized write scope.')],
+        parents: Annotated[bool, Field(description='Default false. Enable to create missing ancestors within the authorized scope.')] = False,
+    ) -> dict:
+        """Create an authorized local directory before writing or moving into it. Safe to retry for an existing directory."""
         return file_operation(path, 'write', True, lambda: ws.mkdir(path, parents=parents))
 
     @tool(args_schema=PlanArguments)
     def project_change_plan(**kwargs) -> dict:
-        """Preview a versioned edit of existing UTF-8 files. Replace uses explicit
-        paths and match counts. Patch uses zero-based half-open Unicode character
-        offsets from the specified versions. Returns diffs and a plan_id without writing workspace files.
-        """
+        """Preview edits to existing authorized UTF-8 files. Use for multi-file or offset-based edits. Returns diffs and plan_id without writing files. Do not use byte or line offsets for patch edits."""
         request = PlanArguments.model_validate(kwargs).request
         return executor.group_operation(
             tool_call.get(), [item.path for item in request.files], 'read',
@@ -174,10 +169,8 @@ def build_tools(ws, emit, *, execution_service=None):
         )
 
     @tool
-    def project_change_apply(plan_id: str) -> dict:
-        """Apply a previously previewed plan in this Session and workspace.
-        Reports conflicts, partial writes and per-file change IDs for undo.
-        """
+    def project_change_apply(plan_id: Annotated[str, Field(description='Required plan_id from project_change_plan in this session and workspace.')]) -> dict:
+        """Apply a preview after reviewing its diffs and obtaining any required approval. On version conflict, reread and regenerate the plan."""
         items = changes.load(plan_id)
         return executor.group_operation(
             tool_call.get(), [item['path'] for item in items], 'write',
@@ -185,11 +178,11 @@ def build_tools(ws, emit, *, execution_service=None):
         )
 
     @tool
-    def project_authorize(path: str, access: Literal['read', 'write'] = 'write') -> dict:
-        """Ask for access to a local absolute directory and its descendants.
-        Request read for listing or reading, and write for changes. Retry the file
-        operation after approval. Do not repeat a denied authorization.
-        """
+    def project_authorize(
+        path: Annotated[str, Field(description='Required local absolute directory. Choose the smallest directory covering the needed files.')],
+        access: Annotated[Literal['read', 'write'], Field(description='Default write. Pass read for inspection. Request write only for changes.')] = 'write',
+    ) -> dict:
+        """Request access to a local directory and its descendants when existing grants do not cover it. Retry the file operation after approval. Do not repeat denied requests."""
         return executor.authorize(path, access, interrupt, tool_call.get())
 
     async def run_bound(arguments, name):
@@ -203,12 +196,12 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=RunPythonArguments)
     async def run_python(**kwargs) -> dict:
-        """在绑定的工作区就地运行 Python。使用 workspace_ro 查看，使用 workspace_rw 修改。执行代码需要审批。"""
+        """Run Python in a workspace sandbox after approval. Use for data processing or repeated computation. Example: {"code":"print(2+2)"}. A common error is passing both path and code."""
         return await run_bound(RunPythonArguments.model_validate(kwargs), 'run_python')
 
     @tool(args_schema=CommandArguments)
     async def run_command(**kwargs) -> dict:
-        """在绑定的工作区执行 bash 命令；workspace_ro 只读，workspace_rw 可写。命令由沙箱限制并经授权。"""
+        """Run Bash in a supported workspace sandbox after approval. Use for project commands and pipes. Example: {"command":"pwd"}. A write command such as touch is blocked in workspace_ro."""
         return await run_bound(CommandArguments.model_validate(kwargs), 'run_command')
 
     tools = [project_inventory, project_search, project_read_many,

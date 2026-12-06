@@ -226,8 +226,11 @@ def fit_structured(request, model):
 
 def history_tool():
     @tool
-    def context_history_read(ref: str, offset: int = 0) -> dict:
-        """Read a previous file-read receipt in this execution by its exact reference."""
+    def context_history_read(
+        ref: Annotated[str, Field(description='Required exact ref from the compaction notice.')],
+        offset: Annotated[int, Field(description='Default 0. Character offset in the serialized receipt. Resume at next_offset.')] = 0,
+    ) -> dict:
+        """Recover a compacted file-read receipt from this execution if the original paths are still readable. Use when the preview omits details. Use project_read to check current content."""
         # The wrapper handles the lookup using graph state.
         raise RuntimeError('history tool is missing its runtime middleware')
 
