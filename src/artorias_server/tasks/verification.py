@@ -30,7 +30,9 @@ def _evidence_candidates(store, run, task_id, step_key):
             """SELECT o.id,o.path,o.after_hash,r.blob_root FROM workspace_operations o
                JOIN resource_changes r ON r.change_id=o.id
                WHERE o.run=? AND o.session=? AND r.task_id=? AND o.status='committed'
-               AND o.after_hash IS NOT NULL ORDER BY o.rowid""", (run["id"], run["session"], task_id))
+               AND (r.step_key=? OR (r.step_key IS NULL AND
+                   (SELECT count(*) FROM task_steps s WHERE s.run=o.run AND s.task=r.task_id)=1))
+               AND o.after_hash IS NOT NULL ORDER BY o.rowid""", (run["id"], run["session"], task_id, step_key))
         for change in changes:
             yield change["id"], "change_id", change
 

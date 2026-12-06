@@ -1,3 +1,4 @@
+from artorias_server.tasks.models import GroupedPlan
 from task_fixtures import PlannerModelStub
 from task_fixtures import plan_item, submission, finish_message
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
@@ -52,7 +53,11 @@ def test_invalid_criterion_references_are_logged_after_rollback(tmp_path, caplog
 
 def test_resume_dependencies_and_original_input(tmp_path):
     db,r=setup(tmp_path);calls=[]
-    async def planner(payload):return Plan(kind='tasks',items=[plan_item(key='b',goal='说明',depends_on=['a']),plan_item(key='a',goal='框架')])
+    async def planner(payload):
+        return GroupedPlan(kind='tasks', tasks=[{'initial_requirements': {'goal': '创建框架并写说明'}, 'steps': [
+            {'key': 'b', 'step_spec': {'goal': '说明'}, 'depends_on': ['a']},
+            {'key': 'a', 'step_spec': {'goal': '框架'}},
+        ]}])
     class Engine:
         async def execute(self, run):
             calls.append(run)
@@ -102,7 +107,11 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
         AIMessage(content='已写入 a.txt 和 b.txt。')]))
     monkeypatch.setattr(module,'create_model',lambda **_: model)
     db,r=setup(tmp_path)
-    async def planner(payload):return Plan(kind='tasks',items=[plan_item(key='a',goal='写 A'),plan_item(key='b',goal='写 B',depends_on=['a'])])
+    async def planner(payload):
+        return GroupedPlan(kind='tasks', tasks=[{'initial_requirements': {'goal': '写两个文件'}, 'steps': [
+            {'key': 'a', 'step_spec': {'goal': '写 A'}},
+            {'key': 'b', 'step_spec': {'goal': '写 B'}, 'depends_on': ['a']},
+        ]}])
     from artorias_local_app.bootstrap import create_engine
     runtime=TaskRuntime(tmp_path,db,engine=create_engine(tmp_path,db),planner=planner)
     async def collect():return [event async for event in runtime.execute(r)]
@@ -132,8 +141,8 @@ def test_planner_retries_null_patch_with_field_feedback(tmp_path, monkeypatch):
     db,run=setup(tmp_path)
     calls=[]
     replies=iter([
-        '{"kind":"tasks","items":[{"key":"a","initial_requirements":{"goal":"example"},"step_spec":{"goal":"example"},"task_patch":null}]}',
-        '{"kind":"tasks","items":[{"key":"a","initial_requirements":{"goal":"example"},"step_spec":{"goal":"example"},"task_patch":{"operations":[]}}]}',
+        '{"kind":"tasks","tasks":[{"initial_requirements":{"goal":"example"},"steps":[{"key":"a","step_spec":{"goal":"example"}}],"task_patch":null}]}',
+        '{"kind":"tasks","tasks":[{"initial_requirements":{"goal":"example"},"steps":[{"key":"a","step_spec":{"goal":"example"}}],"task_patch":{"operations":[]}}]}',
     ])
 
     class Model(PlannerModelStub):
@@ -148,7 +157,7 @@ def test_planner_retries_null_patch_with_field_feedback(tmp_path, monkeypatch):
     assert plan.items[0].task_patch.operations==[]
     assert len(calls)==2
     assert calls[0][1]==calls[1][1]
-    assert 'items[0].task_patch' in calls[1][0]['content']
+    assert 'tasks[0].task_patch' in calls[1][0]['content']
     assert [event['kind'] for event in db.events(run['session'],0)][-4:]==[
         'model.started','model.finished','model.started','model.finished',
     ]
@@ -163,7 +172,7 @@ def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
     calls=[]
     replies=iter([
         'not-json',
-        '{"kind":"tasks","items":[{"key":"a","initial_requirements":{"goal":"example"},"step_spec":{"goal":"example"},'
+        '{"kind":"tasks","tasks":[{"initial_requirements":{"goal":"example"},"steps":[{"key":"a","step_spec":{"goal":"example"}}],'
         '"task_patch":{"expected_revision":"1","unexpected":true}}]}',
     ])
 
@@ -183,8 +192,8 @@ def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
     event=db.events(run['session'],0)[-1]
     assert event['kind']=='run.failed'
     error=json.loads(event['payload'])['error']
-    assert 'items[0].task_patch.expected_revision' in error
-    assert 'items[0].task_patch.unexpected' in error
+    assert 'tasks[0].task_patch.expected_revision' in error
+    assert 'tasks[0].task_patch.unexpected' in error
     failures = db.query('SELECT stage,raw_output,errors FROM task_plan_failures WHERE run=? ORDER BY id', (run['id'],))
     assert [failure['stage'] for failure in failures] == ['structured_output', 'plan_validation']
     assert failures[0]['raw_output'] == 'not-json'

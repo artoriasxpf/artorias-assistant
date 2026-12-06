@@ -1,4 +1,5 @@
 import json
+from .attempts import attempt_overview, previous_attempt
 from .requirements import requirements_for
 from .verification import claim_scope
 
@@ -30,6 +31,16 @@ class ContextBuilder:
         # A character budget, intentionally not advertised as a token budget.
         essential=len(json.dumps(body,ensure_ascii=False))+len(run['input'])
         if essential>self.budget: raise ValueError('Required context exceeds budget; refine the request')
+        attempt = previous_attempt(store, run['session'], step['task'], run['id'])
+        if not attempt and task['source_task']:
+            attempt = previous_attempt(store, run['session'], task['source_task'], run['id'])
+        if attempt:
+            for details in (attempt, attempt_overview(attempt)):
+                cost = len(json.dumps({'previous_attempt': details}, ensure_ascii=False)) + 2
+                if essential + cost <= self.budget:
+                    body['previous_attempt'] = details
+                    essential += cost
+                    break
         if task['source_task']:
             source_steps=store.query("""
                 SELECT s.run,s.key,s.result FROM task_steps s

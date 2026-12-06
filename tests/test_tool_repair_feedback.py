@@ -87,10 +87,11 @@ def test_delivery_and_evidence_errors_have_individual_locations(tmp_path):
 def test_corrupt_artifact_is_an_execution_error(tmp_path):
     store = Store(tmp_path / "store.sqlite")
     with store.tx() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS task_steps(run TEXT, task TEXT)")
         db.execute("CREATE TABLE workspace_operations(id TEXT, run TEXT, session TEXT, status TEXT, path TEXT, after_hash TEXT)")
-        db.execute("CREATE TABLE resource_changes(change_id TEXT, task_id TEXT, blob_root TEXT)")
+        db.execute("CREATE TABLE resource_changes(change_id TEXT, task_id TEXT, blob_root TEXT, step_key TEXT)")
         db.execute("INSERT INTO workspace_operations VALUES('a','r','s','committed','doc','bad-hash')")
-        db.execute("INSERT INTO resource_changes VALUES('a','t',?)", (str(tmp_path),))
+        db.execute("INSERT INTO resource_changes VALUES('a','t',?,'step')", (str(tmp_path),))
     (tmp_path / "bad-hash").write_text("different bytes")
     args = FinishStep(step_outcome="completed", final_text="正文", deliveries=[dict(role="doc", artifact_id="a")])
     with pytest.raises(ValueError, match="Workspace blob changed") as exc:

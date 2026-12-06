@@ -114,23 +114,26 @@ class StepSpec(PlanObject):
     wait_for: list[Wait] = Field(default_factory=list, description="如果当前Step需要依赖 前序Step的产物被用户确认 才能执行，则填写该字段；普通先后顺序依赖只填 depends_on。")
 
 
-class Item(PlanObject):
+class PlannedStep(PlanObject):
     work_proposal: WorkProposal | None = Field(default=None, description="已能明确拆分本步骤的执行单元时填写。需要探索后才能拆分时省略。")
     key: Text = Field(description="本计划内唯一的步骤键，供依赖字段引用。")
+    step_spec: StepSpec = Field(description="本步骤的目标、临时约束与验收规则。")
+    depends_on: list[str] = Field(
+        default_factory=list, description="普通执行顺序。仅引用本计划内必须先交付的其他 item key。禁止自引用和环。需要先获用户确认时使用 wait_for。",
+    )
+    input_locations: list[LocationIntent] = Field(default_factory=list, description="当前用户交互明确指定或可确定的输入文件或操作目录。")
+    output_target: LocationIntent | None = Field(default=None, description="当前用户交互明确指定或可确定的输出文件或目录。")
+    allowed_tool_groups: list[Literal["project_read", "project_write", "execution"]] | None = Field(default=None, description="仅允许本步所需的工具组。只读步骤可指定 project_read。")
+
+
+
+class TaskDefinition(PlanObject):
     relation: Literal["new", "continue", "refine", "followup"] = Field(default="new", description="new 新建，continue 延续同一目标，refine 调整已有目标或要求，followup 以已有任务为来源另建任务。")
     task_id: str | None = Field(
         default=None, description="continue、refine、followup 必须从本轮候选中选取 ID。new 省略。",
     )
     initial_requirements: Initial | None = Field(default=None, description="new 或 followup 必填。continue 或 refine 省略。")
-    step_spec: StepSpec = Field(description="本步骤的目标、临时约束与验收规则。")
-    depends_on: list[str] = Field(
-        default_factory=list, description="普通执行顺序。仅引用本计划内必须先交付的其他 item key。禁止自引用和环。需要先获用户确认时使用 wait_for。",
-    )
     task_patch: RequirementPatch = Field(default_factory=RequirementPatch, description="continue 或 refine 的永久需求变更。没有变更时省略。new 和 followup 使用 initial_requirements。")
-    input_locations: list[LocationIntent] = Field(default_factory=list, description="当前用户交互明确指定或可确定的输入文件或操作目录。")
-    output_target: LocationIntent | None = Field(default=None, description="当前用户交互明确指定或可确定的输出文件或目录。")
-    allowed_tool_groups: list[Literal["project_read", "project_write", "execution"]] | None = Field(default=None, description="仅允许本步所需的工具组。只读步骤可指定 project_read。")
-
     @model_validator(mode="after")
     def check_initial(self):
         fresh = self.relation in ("new", "followup")
@@ -145,6 +148,14 @@ class Item(PlanObject):
         if errors:
             raise ValidationError.from_exception_data(type(self).__name__, errors)
         return self
+
+
+class PlannedTask(TaskDefinition):
+    steps: list[PlannedStep] = Field(min_length=1, max_length=6, description="同一业务目标下的步骤，包括并行步骤；依赖和审核仅可引用本组。")
+
+
+class Item(PlannedStep, TaskDefinition):
+    task_group: int | None = None  # Internal group ordinal in a compiled plan.
 
 
 class Plan(PlanObject):
@@ -163,11 +174,11 @@ class Plan(PlanObject):
             errors.append(_plan_error(path, message))
 
         if (self.kind == 'tasks') != bool(self.items):
-            issue(('items',), 'tasks 需要至少一个步骤；chat 和 clarify 省略 items。')
+            issue(('items',), 'tasks 需要至少一个步骤；chat 和 clarify 请省略任务列表。')
 
         by_key = {}
         graph = {}
-        reused_tasks = set()
+        reused_tasks = {}
         for index, item in enumerate(self.items):
             base = ('items', index)
             if item.key in by_key:
@@ -177,9 +188,9 @@ class Plan(PlanObject):
             if (item.relation == 'new') == bool(item.task_id):
                 issue((*base, 'task_id'), 'new 省略 task_id；其他 relation 必须从候选中选择。')
             if item.relation in ('continue', 'refine') and item.task_id:
-                if item.task_id in reused_tasks:
+                if item.task_id in reused_tasks and (item.task_group is None or reused_tasks[item.task_id] != item.task_group):
                     issue((*base, 'task_id'), '同一已有任务在本计划中只能执行一次 continue 或 refine。')
-                reused_tasks.add(item.task_id)
+                reused_tasks[item.task_id] = item.task_group
 
         for index, item in enumerate(self.items):
             base = ('items', index)
@@ -242,3 +253,39 @@ def _initial_criteria(item):
 
 def _plan_error(path, message):
     return {'type': 'value_error', 'loc': path, 'ctx': {'error': ValueError(message)}}
+
+class GroupedPlan(PlanObject):
+    kind: Literal["chat", "tasks", "clarify"]
+    question: str = Field(default="", description="仅 clarify 时填写澄清问题。")
+    tasks: list[PlannedTask] = Field(default_factory=list, max_length=6, description="每个独立业务目标一个任务，全计划合计最多六步。")
+
+    def compile(self) -> Plan:
+        items = []
+        locations = []
+        for group, task in enumerate(self.tasks):
+            keys = {step.key for step in task.steps}
+            definition = task.model_dump(exclude={'steps'})
+            for ordinal, step in enumerate(task.steps):
+                location = ('tasks', group, 'steps', ordinal)
+                refs = set(step.depends_on) | {w.step_key for w in step.step_spec.wait_for}
+                if refs - keys:
+                    raise ValidationError.from_exception_data(type(self).__name__, [_plan_error(
+                        location, f'{step.key} 引用了组外或不存在的步骤 {sorted(refs - keys)}。依赖必须在同一 Task 内。',
+                    )])
+                items.append(Item(**definition, **step.model_dump(), task_group=group))
+                locations.append(location)
+        try:
+            return Plan(kind=self.kind, question=self.question, items=items)
+        except ValidationError as exc:
+            issues = []
+            for error in exc.errors():
+                path = error['loc']
+                if len(path) >= 2 and path[0] == 'items':
+                    location = locations[path[1]]
+                    if len(path) > 2 and path[2] in TaskDefinition.model_fields:
+                        location = location[:2]
+                    path = (*location, *path[2:])
+                elif path == ('items',):
+                    path = ('tasks',)
+                issues.append(_plan_error(path, error['msg']))
+            raise ValidationError.from_exception_data(type(self).__name__, issues) from exc

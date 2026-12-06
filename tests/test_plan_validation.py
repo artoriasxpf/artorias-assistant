@@ -8,25 +8,26 @@ from pydantic import ValidationError
 
 from artorias_server.storage.sqlite import Store
 from artorias_server.tasks import planner
-from artorias_server.tasks.models import Plan
+from artorias_server.tasks.models import GroupedPlan, Plan
 from artorias_server.tasks.repository import TaskRepository
 from task_fixtures import PlannerModelStub, plan_item
 
 
 def test_examples_validate_and_critical_schema_fields_have_descriptions():
-    schema = Plan.model_json_schema()['$defs']
+    schema = GroupedPlan.model_json_schema()['$defs']
     fields = {
         'StepSpec': ('criteria', 'wait_for', 'local_reviews', 'criterion_refs'),
         'Wait': ('step_key', 'criterion_ref', 'artifact_role'),
         'Criterion': ('verification',),
         'UserReview': ('question',),
-        'Item': ('relation', 'depends_on', 'initial_requirements', 'task_patch'),
+        'PlannedTask': ('relation', 'steps', 'initial_requirements', 'task_patch'),
+        'PlannedStep': ('depends_on',),
     }
     for model, names in fields.items():
         for name in names:
             assert schema[model]['properties'][name]['description'].strip()
     for example in planner.PLAN_EXAMPLES.values():
-        Plan.model_validate(example, strict=True)
+        GroupedPlan.model_validate(example, strict=True).compile()
 
 
 def gate_plan(producer=None, ref='C1'):
@@ -86,10 +87,16 @@ def test_repository_reference_retry_rolls_back_and_keeps_provider_output(tmp_pat
 
     store.submit(session, '继续准备并等待确认', 'request')
     run = store.claim()
-    producer = plan_item('produce', '续做报告', relation='continue', task_id=task_id)
-    invalid = gate_plan(producer.model_dump(), ref='C99')
+    invalid = {'kind': 'tasks', 'tasks': [{
+        'relation': 'continue', 'task_id': task_id, 'steps': [
+            {'key': 'produce', 'step_spec': {'goal': '续做报告'}},
+            {'key': 'consume', 'step_spec': {'goal': '处理报告', 'wait_for': [
+                {'step_key': 'produce', 'criterion_ref': 'C99'},
+            ]}},
+        ],
+    }]}
     corrected = copy.deepcopy(invalid)
-    corrected['items'][1]['step_spec']['wait_for'][0]['criterion_ref'] = 'C1'
+    corrected['tasks'][0]['steps'][1]['step_spec']['wait_for'][0]['criterion_ref'] = 'C1'
     raw_invalid = json.dumps(invalid, ensure_ascii=False, indent=2)
     replies = iter([raw_invalid, json.dumps(corrected, ensure_ascii=False)])
     sent = []
@@ -114,3 +121,65 @@ def test_repository_reference_retry_rolls_back_and_keeps_provider_output(tmp_pat
     details = json.loads(failure['errors'])
     assert details['effective_criterion_ids'] == ['C1']
     assert details['issues'][0]['ids'] == ['C99']
+
+
+def test_grouped_plan_recall_and_retry_context(tmp_path):
+    from artorias_server.tasks.context import ContextBuilder
+
+    store = Store(tmp_path / 'grouped.sqlite')
+    repo = TaskRepository(store)
+    session = store.session()
+    store.submit(session, '预检后删除，另写一份指南', 'first')
+    run = store.claim()
+    raw = {'kind': 'tasks', 'tasks': [
+        {'initial_requirements': {'goal': '清理冗余文件'}, 'steps': [
+            {'key': 'delete', 'depends_on': ['check'], 'step_spec': {'goal': '删除清单中的文件'}},
+            {'key': 'check', 'step_spec': {'goal': '完成只读预检'}},
+        ]},
+        {'initial_requirements': {'goal': '写指南'}, 'steps': [
+            {'key': 'guide', 'step_spec': {'goal': '写指南'}},
+        ]},
+    ]}
+    repo.install(run, GroupedPlan.model_validate(raw).compile(), [])
+    repo.install(run, GroupedPlan.model_validate(raw).compile(), [])
+    tasks = {r['key']: r['task'] for r in store.query('SELECT key,task FROM task_steps')}
+    assert tasks['check'] == tasks['delete'] != tasks['guide']
+    with store.tx() as db:
+        db.execute("UPDATE task_steps SET status='failed' WHERE key='check'")
+    store.emit(session, run['id'], 'work.unit.failed', {'step_key': 'check', 'reason': '无效交付证据'})
+    store.finish(run, 'failed')
+    store.submit(session, '重试刚才失败的交付', 'second')
+    retry = store.claim()
+
+    async def replan(payload):
+        candidate = next(c for c in payload['candidates'] if c['id'] == tasks['check'])
+        attempt = candidate['previous_attempt']
+        assert attempt['run'] == run['id']
+        first, second = attempt['steps']
+        assert (first['key'], first['status'], first['reason']) == ('check', 'failed', '无效交付证据')
+        assert (second['key'], second['status'], second['prerequisites']) == ('delete', 'pending', ['check'])
+        return GroupedPlan.model_validate({'kind': 'tasks', 'tasks': [{
+            'relation': 'continue', 'task_id': tasks['check'], 'steps': raw['tasks'][0]['steps'],
+        }]})
+
+    asyncio.run(planner.TaskPlanner(store, replan).plan(
+        retry, repo.candidates(session, retry['input']), install=repo.install,
+    ))
+    steps = store.query('SELECT * FROM task_steps WHERE run=? ORDER BY rowid', (retry['id'],))
+    assert [r['task'] for r in steps] == [tasks['check']] * 2
+    assert ContextBuilder(repo).build(retry, steps[0])['previous_attempt']['steps'][0]['status'] == 'failed'
+
+
+@pytest.mark.parametrize('edge', ['depends_on', 'wait_for'])
+def test_grouped_plan_forbids_cross_task_dependencies(edge):
+    child = {'key': 'save', 'step_spec': {'goal': '保存'}}
+    if edge == 'depends_on':
+        child[edge] = ['read']
+    else:
+        child['step_spec'][edge] = [{'step_key': 'read', 'criterion_ref': 'approved'}]
+    plan = GroupedPlan.model_validate({'kind': 'tasks', 'tasks': [
+        {'initial_requirements': {'goal': '分析'}, 'steps': [{'key': 'read', 'step_spec': {'goal': '读取'}}]},
+        {'initial_requirements': {'goal': '保存'}, 'steps': [child]},
+    ]})
+    with pytest.raises(ValidationError, match='同一 Task'):
+        plan.compile()
