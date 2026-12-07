@@ -1,6 +1,6 @@
 """Outbound device worker for a user machine or a cloud VM."""
 import asyncio
-from contextlib import closing
+from contextlib import closing, suppress
 import hashlib
 import json
 import os
@@ -10,7 +10,10 @@ import time
 from urllib.parse import urlsplit
 
 import httpx
-from artorias_shared.device_channel import READ, WRITE, pack, unpack
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from artorias_shared.device_channel import MAX_FRAME_BYTES, READ, WRITE, pack, unpack, websocket_url
 from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob
 from artorias_shared.workspace import UnsupportedCapability, WorkspaceContext
@@ -117,6 +120,97 @@ class Device:
             db.execute('UPDATE delivery_receipts SET receipt=? WHERE request_id=?',(json.dumps(result),key))
         return result
 
+    async def socket_session(self, socket):
+        caps = self.runner.capabilities()
+        send_lock = asyncio.Lock()
+        commands = asyncio.Queue(maxsize=32)
+        waits = {}
+
+        async def send(frame):
+            async with send_lock:
+                await socket.send(json.dumps(frame, ensure_ascii=False))
+
+        async def work(message):
+            result = await self.receive(message)
+            if result is not None:
+                await send({'type': 'receipt', 'id': message['id'], 'receipt': result})
+
+        async def wait_for_execution(message):
+            task = self.runner.active.get(message['payload']['execution_id'])
+            if task is not None:
+                # Waiting for a result may outlive the connection. Never cancel the process here.
+                await asyncio.wait({task}, timeout=max(0, message['deadline'] - time.time()))
+            await work(message)
+
+        async def execute_commands():
+            while (message := await commands.get()) is not None:
+                await work(message)
+
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(5)
+                await send({'type': 'heartbeat'})
+
+        async def receive_frames():
+            async for data in socket:
+                frame = json.loads(data)
+                key = frame['id']
+                if frame['type'] == 'ack':
+                    self.acknowledge(key)
+                elif frame['type'] == 'command':
+                    if frame['operation'] == 'wait_execution':
+                        if key not in waits:
+                            task = asyncio.create_task(wait_for_execution(frame))
+                            waits[key] = task
+                    else:
+                        commands.put_nowait(frame)
+                else:
+                    raise ValueError('Unknown Gateway device frame')
+
+        await send({'type': 'hello', 'bash': 'bash' in caps['commands'], 'live': bool(caps['live_modes'])})
+        async def replay_receipts():
+            with closing(sqlite3.connect(self.path)) as db:
+                pending = db.execute('SELECT request_id,receipt FROM delivery_receipts WHERE receipt IS NOT NULL AND acknowledged=0').fetchall()
+            for key, raw in pending:
+                await send({'type': 'receipt', 'id': key, 'receipt': json.loads(raw)})
+
+        replay = asyncio.create_task(replay_receipts())
+        worker, receiver, keepalive = [
+            asyncio.create_task(coro()) for coro in (execute_commands, receive_frames, heartbeat)
+        ]
+        tasks = [worker, receiver, keepalive]
+        try:
+            while True:
+                done, _ = await asyncio.wait(tasks, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+                if done:
+                    for task in done:
+                        task.result()
+                    return
+                if replay.done():
+                    replay.result()
+                for key, task in list(waits.items()):
+                    if task.done():
+                        del waits[key]
+                        task.result()
+        finally:
+            # Allow the current file operation to finish and persist its receipt.
+            # Socket loss cancels readers and waits, never the executing command.
+            receiver.cancel()
+            keepalive.cancel()
+            replay.cancel()
+            for task in waits.values():
+                task.cancel()
+            while not commands.empty():
+                commands.get_nowait()
+            commands.put_nowait(None)
+            with suppress(ConnectionClosed):
+                await worker
+            await asyncio.gather(receiver, keepalive, replay, *waits.values(), return_exceptions=True)
+
+    def acknowledge(self, key):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('UPDATE delivery_receipts SET acknowledged=1 WHERE request_id=?', (key,))
+
     async def sync(self, client):
         location = self.config['location_id']
         with closing(sqlite3.connect(self.path)) as db:
@@ -125,8 +219,7 @@ class Device:
             key,raw = pending
             response = await client.post(f'/devices/{location}/receipts/{key}', json=json.loads(raw))
             response.raise_for_status()
-            with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute('UPDATE delivery_receipts SET acknowledged=1 WHERE request_id=?',(key,))
+            self.acknowledge(key)
             return True
         caps = self.runner.capabilities()
         response = await client.get(f'/devices/{location}/next', params={
@@ -140,6 +233,9 @@ class Device:
 
 async def serve(config):
     url = config['gateway_url']
+    transport = config.get('transport', 'websocket')
+    if transport not in ('http', 'websocket'):
+        raise ValueError('Unknown device transport')
     endpoint = urlsplit(url)
     if endpoint.scheme!='https' and not (endpoint.scheme=='http' and endpoint.hostname in ('127.0.0.1','::1')):
         raise ValueError('设备连接需要 HTTPS 或本机回环地址')
@@ -151,20 +247,41 @@ async def serve(config):
         with closing(sqlite3.connect(device.path)) as db, db:
             db.execute('UPDATE delivery_receipts SET receipt=? WHERE receipt IS NULL',
                        (json.dumps({'status':409,'body':{'detail':'设备中断，操作结果需核对'}}),))
-        async with httpx.AsyncClient(base_url=url,trust_env=False,headers={
-            'Authorization':'Bearer '+os.environ[config['token_env']]}) as client:
+        headers = {'Authorization': 'Bearer '+os.environ[config['token_env']]}
+        if transport == 'http':
+            async with httpx.AsyncClient(base_url=url, trust_env=False, headers=headers) as client:
+                delay = 1
+                while True:
+                    try:
+                        busy = await device.sync(client)
+                        delay = 1
+                        if not busy:
+                            await asyncio.sleep(.5)
+                    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+                            raise
+                        await asyncio.sleep(delay)
+                        delay = min(15, 2*delay)
+        else:
+            address = websocket_url(url.rstrip('/') + f"/devices/{config['location_id']}/ws")
             delay = 1
             while True:
                 try:
-                    busy = await device.sync(client)
-                    delay = 1
-                    if not busy:
-                        await asyncio.sleep(.5)
-                except (httpx.TransportError,httpx.HTTPStatusError) as exc:
-                    if isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code<500:
+                    async with connect(address, additional_headers=headers, proxy=None,
+                                       max_size=MAX_FRAME_BYTES, open_timeout=10) as socket:
+                        started = time.monotonic()
+                        try:
+                            await device.socket_session(socket)
+                        finally:
+                            if time.monotonic() - started > 10:
+                                delay = 1
+                except InvalidStatus as exc:
+                    if exc.response.status_code in (401, 403, 404):
                         raise
-                    await asyncio.sleep(delay)
-                    delay = min(15,2*delay)
+                except (OSError, TimeoutError, ConnectionClosed):
+                    pass
+                await asyncio.sleep(delay)
+                delay = min(15, 2*delay)
 
 
 def main():

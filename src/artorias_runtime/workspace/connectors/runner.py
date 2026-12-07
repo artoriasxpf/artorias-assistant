@@ -1,4 +1,4 @@
-"""HTTP and durable mailbox transport for the workspace runner."""
+"""Gateway transport and durable mailbox access for the workspace runner."""
 import asyncio
 import json
 import os
@@ -9,10 +9,11 @@ import httpx
 from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob
 from artorias_shared.ports.execution import WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort
+from .socket import GatewaySocket
 
 
 class GatewayRunnerClient(WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort):
-    def __init__(self, url, token):
+    def __init__(self, url, token, *, transport=None):
         endpoint = urlsplit(url)
         if endpoint.scheme != 'https' and not (endpoint.scheme == 'http' and endpoint.hostname in ('127.0.0.1','::1')):
             raise ValueError('Runner 需要 HTTPS 或回环隧道')
@@ -22,6 +23,24 @@ class GatewayRunnerClient(WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort):
         self.location = None
         self.url = url.rstrip('/')
         self.headers = {'Authorization': 'Bearer ' + token}
+        transport = transport or ('websocket' if '/routes/' in endpoint.path else 'http')
+        if transport not in ('websocket', 'http'):
+            raise ValueError('Unknown runner transport')
+        self.socket = GatewaySocket(self.url, self.headers) if transport == 'websocket' else None
+
+    async def close(self):
+        if self.socket is not None:
+            await self.socket.close()
+
+    def workspace_rpc(self, body, request_id=None):
+        if self.socket is not None:
+            result = self.socket.rpc_sync('workspace', body, request_id)
+            return httpx.Response(result['status'], json=result['body'])
+        headers = dict(self.headers)
+        if request_id is not None:
+            headers['X-Request-ID'] = request_id
+        with httpx.Client(timeout=30, trust_env=False) as client:
+            return client.post(self.url + '/workspace', headers=headers, json=body)
 
     def capabilities(self):
         if self.mailbox:
@@ -39,6 +58,8 @@ class GatewayRunnerClient(WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort):
         if self.mailbox and method != 'cancel':
             from artorias_runtime.scheduler.device_wait import exchange
             receipt = exchange(self.mailbox, self.location, method, body)
+        if receipt is None and self.socket is not None:
+            receipt = await self.socket.rpc(method, body)
         if receipt is None:
             async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
                 response = await client.post(self.url + '/' + method, headers=self.headers, json=body)
@@ -93,6 +114,6 @@ def configured_runners() -> dict[tuple[str, str], GatewayRunnerClient]:
         return {}
     with open(config) as handle:
         entries = json.load(handle)
-    return {(e['kind'], e['location_id']): GatewayRunnerClient(e['url'], os.environ[e['token_env']]) for e in entries}
+    return {(e['kind'], e['location_id']): GatewayRunnerClient(e['url'], os.environ[e['token_env']], transport=e.get('transport')) for e in entries}
 
 

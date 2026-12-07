@@ -195,6 +195,8 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
                     result = await client.status(eid)
                 except (httpx.HTTPError,KeyError,PermissionError,ValueError):
                     return {'id':eid,'status':'unknown','result':{'error':'暂时无法联系执行器'}}
+                finally:
+                    await client.close()
                 if result['execution_status'] not in ('running','prepared','unknown'):
                     ExecutionRepository(store).save(eid,'completed',result)
                     return {'id':eid,'status':'completed','result':result}

@@ -79,7 +79,7 @@ def workspace(deployment, tmp_path, monkeypatch):
         thread = Thread(target=serve_device, daemon=True)
         thread.start()
         try:
-            yield mode, GatewayWorkspaceFiles(GatewayRunnerClient(f'{URL}/routes/{LOCATION}', 'runtime'),
+            yield mode, GatewayWorkspaceFiles(GatewayRunnerClient(f'{URL}/routes/{LOCATION}', 'runtime', transport='http'),
                                      binding, context, store)
         finally:
             stop.set()
@@ -232,7 +232,7 @@ def test_runner_lifecycle_contract(deployment, tmp_path, monkeypatch):
 
             worker = asyncio.create_task(poll())
             try:
-                await exercise(GatewayRunnerClient(f'{URL}/routes/{LOCATION}', 'runtime'))
+                await exercise(GatewayRunnerClient(f'{URL}/routes/{LOCATION}', 'runtime', transport='http'))
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)

@@ -61,3 +61,7 @@ docker compose --env-file .env -f compose.yaml -f postgres.yaml --profile demo-d
 数据库角色应能在专用数据库中创建 `artorias_runtime` schema 和对象。Runtime 启动时自动初始化业务仓储，LangGraph 首次执行时初始化 Checkpoint 表。旧版 `artorias-migrate-postgres` 命令生成的是早期独立迁移结构，实际 Runtime 使用自己的 schema。已有 SQLite 会话和待续跑 Checkpoint 不会自动导入。升级已有部署前先在旧后端完成待运行任务并备份。
 
 当前 PostgreSQL 事务通过事务级 advisory lock 串行化短业务写入，以维持调度、幂等和 SSE 事件顺序。多个 Runtime 可同时运行模型和工具。持久化文件与 Blob 继续保存在已配置的设备卷，使用相同位置身份的设备重连后提供访问。
+
+### Gateway WebSocket
+
+设备和 Runtime 的 Gateway 路由默认使用 WebSocket。代理需保留 Authorization 头并转发 `/devices/{location}/ws` 与 `/routes/{location}/ws` 的协议升级。先升级 Gateway，再升级设备与 Runtime。需要回滚传输时，在设备配置和相应 Runner 路由条目中分别设置 `"transport": "http"`。详见 [Gateway WebSocket 传输](../../docs/design/gateway_websocket.md)。

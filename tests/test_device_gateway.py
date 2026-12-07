@@ -122,6 +122,17 @@ def test_real_gateway_device_and_server_workspace(tmp_path):
             assert service.revert(changed['change_id'])
             assert (root/'a.txt').read_text()=='original'
             assert len(registry.list_changes(sid))==2
+            async def check_runtime_socket():
+                try:
+                    # Both correlated requests use the same persistent Runtime connection.
+                    results = await asyncio.gather(*(runner.status('exec_' + ch*40) for ch in 'ab'),
+                                                   return_exceptions=True)
+                    assert all(isinstance(result, KeyError) for result in results)
+                    assert runner.socket.connection is not None
+                finally:
+                    await runner.close()
+
+            asyncio.run(check_runtime_socket())
             assert client.get('/routes/'+location+'/presence',headers=runner.headers).json()['online']
         finally:
             child.terminate()
@@ -220,3 +231,105 @@ def test_gateway_restart_recovers_unconfirmed_command_and_receipt(tmp_path):
     reopened.confirm('device',key,receipt)
     assert reopened.result('device',key) == receipt.model_dump()
     assert reopened.poll('device') is None
+
+
+def test_websocket_push_request_correlation_and_receipt_replay(tmp_path):
+    from starlette.websockets import WebSocketDisconnect
+
+    mailbox = Mailbox(tmp_path/'mailbox.sqlite')
+    credentials = {'mac': {'device': 'device-secret', 'runtime': 'runtime-secret'}}
+    device_headers = {'Authorization': 'Bearer device-secret'}
+    runtime_headers = {'Authorization': 'Bearer runtime-secret'}
+    first, second = str(uuid4()), str(uuid4())
+    with TestClient(gateway_app(mailbox, credentials, timeout=4)) as client:
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect('/devices/mac/ws', headers=runtime_headers):
+                pytest.fail('Runtime credentials must not open a device socket')
+        with client.websocket_connect('/routes/mac/ws', headers=runtime_headers) as runtime:
+            with client.websocket_connect('/devices/mac/ws', headers=device_headers) as device:
+                device.send_json({'type': 'hello', 'bash': True, 'live': True})
+                with pytest.raises(WebSocketDisconnect) as busy:
+                    with client.websocket_connect('/devices/mac/ws', headers=device_headers) as peer:
+                        peer.receive_json()
+                assert busy.value.code == 1013
+                for key in (first, second):
+                    runtime.send_json({'type': 'request', 'id': key, 'operation': 'status',
+                                       'payload': {'execution_id': key}})
+                delivered = {device.receive_json()['id'], device.receive_json()['id']}
+                assert delivered == {first, second}
+                device.send_json({'type': 'receipt', 'id': second,
+                                  'receipt': {'status': 200, 'body': {'id': second}}})
+                assert runtime.receive_json()['id'] == second
+                # Simulate disconnect before the device consumes the ACK.
+            with client.websocket_connect('/devices/mac/ws', headers=device_headers) as device:
+                device.send_json({'type': 'hello'})
+                for key in (second, first):
+                    device.send_json({'type': 'receipt', 'id': key,
+                                      'receipt': {'status': 200, 'body': {'id': key}}})
+                    assert device.receive_json() == {'type': 'ack', 'id': key}
+                assert runtime.receive_json()['id'] == first
+            runtime.send_json({'type': 'request', 'id': first, 'operation': 'status',
+                               'payload': {'execution_id': 'different'}})
+            assert runtime.receive_json()['status'] == 409
+
+
+def test_device_socket_result_wait_does_not_block_cancel(tmp_path):
+    import time
+
+    async def scenario():
+        root = tmp_path/'project'
+        root.mkdir()
+        device = Device(dict(data=str(tmp_path/'device'), workspaces={'ws': str(root)},
+                             location_id='mac', kind='device_fs'))
+        eid = 'exec_' + 'a'*40
+        requests, replies = asyncio.Queue(), asyncio.Queue()
+
+        class Socket:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                value = await requests.get()
+                if value is None:
+                    raise StopAsyncIteration
+                return json.dumps(value)
+
+            async def send(self, value):
+                await replies.put(json.loads(value))
+
+        async def execute(msg):
+            if msg['operation'] == 'cancel':
+                device.runner.active[eid].cancel()
+                await asyncio.gather(device.runner.active[eid], return_exceptions=True)
+            return {'execution_status': 'cancelled'}
+
+        async def status(_):
+            active = not device.runner.active[eid].done()
+            return {'execution_status': 'running' if active else 'cancelled'}
+
+        device.execute = execute
+        device.runner.status = status
+        job = asyncio.create_task(asyncio.Event().wait())
+        device.runner.active[eid] = job
+        session = asyncio.create_task(device.socket_session(Socket()))
+        try:
+            async with asyncio.timeout(4):
+                assert (await replies.get())['type'] == 'hello'
+                keys = {op: str(uuid4()) for op in ('wait_execution', 'cancel')}
+                for op, key in keys.items():
+                    await requests.put({'type': 'command', 'id': key, 'operation': op,
+                                        'deadline': time.time()+10, 'payload': {'execution_id': eid}})
+                received = set()
+                for _ in keys:
+                    frame = await replies.get()
+                    assert frame['type'] == 'receipt'
+                    assert frame['receipt'] == {'status': 200, 'body': {'execution_status': 'cancelled'}}
+                    received.add(frame['id'])
+                assert received == set(keys.values())
+                assert job.cancelled()
+        finally:
+            job.cancel()
+            await requests.put(None)
+            await asyncio.gather(session, job, return_exceptions=True)
+
+    asyncio.run(scenario())

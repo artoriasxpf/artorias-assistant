@@ -1,6 +1,6 @@
 """Durable outbound device channel. Both peers authenticate for a single location."""
 import asyncio
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import hmac
 import json
 import os
@@ -10,9 +10,9 @@ import sqlite3
 import time
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 OPERATIONS = {'prepare', 'start', 'cancel', 'status', 'workspace'}
 
@@ -82,21 +82,32 @@ class Mailbox:
         if row['deadline'] <= time.time():
             return {'status':409,'body':{'detail':'设备等待已过期，请按请求 ID 核对','request_id':key}}
 
-    def poll(self, location, bash=False, live=False):
-        now = time.time()
+    def presence(self, location, bash, live):
         with self.transaction() as db:
             db.execute("""INSERT INTO gateway_devices(location,last_seen) VALUES(?,?)
-                ON CONFLICT(location) DO UPDATE SET last_seen=excluded.last_seen""", (location,now))
+                ON CONFLICT(location) DO UPDATE SET last_seen=excluded.last_seen""", (location,time.time()))
             db.execute('INSERT INTO gateway_capabilities(location,bash,live) VALUES(?,?,?) '
                        'ON CONFLICT(location) DO UPDATE SET bash=excluded.bash,live=excluded.live',
                        (location,int(bash),int(live)))
+
+    def poll(self, location, bash=False, live=False):
+        self.presence(location, bash, live)
+        return self.claim(location)
+
+    def claim(self, location, in_flight=(), *, allow_wait=True):
+        now = time.time()
+        excluded = (' AND id NOT IN (' + ','.join('?' for _ in in_flight) + ')') if in_flight else ''
+        waits = '' if allow_wait else " AND operation!='wait_execution'"
+        with self.transaction() as db:
             row = db.execute("""SELECT id,operation,payload,deadline FROM gateway_commands
-                WHERE location=? AND receipt IS NULL AND deadline>? AND next_delivery<=?
-                ORDER BY rowid LIMIT 1""",(location,now,now)).fetchone()
+                WHERE location=? AND receipt IS NULL AND deadline>? AND next_delivery<=?"""
+                + excluded + waits + ' ORDER BY rowid LIMIT 1', (location,now,now,*in_flight)).fetchone()
             if row:
-                db.execute('UPDATE gateway_commands SET next_delivery=? WHERE location=? AND id=?',
-                           (now+5,location,row['id']))
-                return dict(dict(row),payload=json.loads(row['payload']))
+                changed = db.execute("""UPDATE gateway_commands SET next_delivery=?
+                    WHERE location=? AND id=? AND receipt IS NULL AND deadline>? AND next_delivery<=?""",
+                    (now+5,location,row['id'],now,now))
+                if changed.rowcount:
+                    return dict(dict(row),payload=json.loads(row['payload']))
 
     def capabilities(self, location):
         # Advertise the last reported capabilities. A disconnected device may
@@ -126,27 +137,175 @@ class Mailbox:
 
 def gateway_app(mailbox, credentials, *, timeout=20):
     app = FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
-    def authorize(location, role, request):
+    devices: dict[str, asyncio.Event] = {}
+    requests: dict[tuple[str, str], set[asyncio.Event]] = {}
+
+    def signal(location, key=None):
+        if location in devices:
+            devices[location].set()
+        for waiter in requests.get((location, key), ()):
+            waiter.set()
+
+    def authenticated(location, role, request):
         token = credentials.get(location, {}).get(role)
-        if not token or not hmac.compare_digest(request.headers.get('authorization','').encode(),
-                                                ('Bearer '+token).encode()):
+        return token and hmac.compare_digest(request.headers.get('authorization', '').encode(),
+                                             ('Bearer ' + token).encode())
+
+    def authorize(location, role, request):
+        if not authenticated(location, role, request):
             raise HTTPException(401)
+
+    async def dispatch_command(location, operation, key, payload, *, allow_wait=False):
+        if operation not in OPERATIONS and not (allow_wait and operation == 'wait_execution'):
+            raise HTTPException(404)
+        deadline = time.time() + timeout
+        event = asyncio.Event()
+        waiters = requests.setdefault((location, key), set())
+        waiters.add(event)
+        try:
+            await asyncio.to_thread(mailbox.enqueue, location, key, operation, payload, deadline)
+            signal(location)
+            while True:
+                event.clear()
+                if result := await asyncio.to_thread(mailbox.result, location, key):
+                    return result
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise HTTPException(504, {'request_id': key, 'message': 'Device receipt pending; outcome unconfirmed'})
+                try:
+                    # Reconcile receipts written via another Gateway process.
+                    await asyncio.wait_for(event.wait(), min(remaining, 1))
+                except TimeoutError:
+                    pass
+        finally:
+            waiters.remove(event)
+            if not waiters:
+                requests.pop((location, key), None)
+
+    @app.websocket('/routes/{location}/ws')
+    async def runtime_socket(socket: WebSocket, location: str):
+        if not authenticated(location, 'runtime', socket):
+            await socket.close(code=1008)
+            return
+        await socket.accept()
+        jobs = set()
+        sending = asyncio.Lock()
+
+        async def reply(key, operation, payload):
+            try:
+                result = await dispatch_command(location, operation, key, payload, allow_wait=True)
+            except HTTPException as exc:
+                result = {'status': exc.status_code, 'body': {'detail': exc.detail}}
+            async with sending:
+                await socket.send_json({'type': 'response', 'id': key, **result})
+
+        try:
+            while True:
+                frame = await socket.receive_json()
+                key = str(UUID(frame['id']))
+                if (frame['type'] != 'request' or not isinstance(frame['operation'], str)
+                        or not isinstance(frame['payload'], dict)):
+                    raise ValueError('Invalid runtime frame')
+                if len(jobs) >= 32:
+                    async with sending:
+                        await socket.send_json({'type': 'response', 'id': key, 'status': 429,
+                                                'body': {'detail': 'Too many concurrent requests'}})
+                    continue
+                task = asyncio.create_task(reply(key, frame['operation'], frame['payload']))
+                jobs.add(task)
+                task.add_done_callback(jobs.discard)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        except (KeyError, TypeError, ValueError):
+            await socket.close(code=1008)
+        finally:
+            for job in jobs:
+                job.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.gather(*jobs, return_exceptions=True)
+
+    @app.websocket('/devices/{location}/ws')
+    async def device_socket(socket: WebSocket, location: str):
+        if not authenticated(location, 'device', socket):
+            await socket.close(code=1008)
+            return
+        if location in devices:
+            # The previous connection may still be timing out after a network break.
+            await socket.accept()
+            await socket.close(code=1013)
+            return
+        wake = devices[location] = asyncio.Event()
+        sending = asyncio.Lock()
+        in_flight = {}
+
+        async def send_commands():
+            while True:
+                wake.clear()
+                while len(in_flight) < 32:
+                    waiting = sum(op == 'wait_execution' for op in in_flight.values())
+                    command = await asyncio.to_thread(mailbox.claim, location, tuple(in_flight),
+                                                      allow_wait=waiting < 16)
+                    if not command:
+                        break
+                    in_flight[command['id']] = command['operation']
+                    async with sending:
+                        await socket.send_json({'type': 'command', **command})
+                try:
+                    # Runtime replicas can insert deferred commands directly in the shared DB.
+                    await asyncio.wait_for(wake.wait(), 1)
+                except TimeoutError:
+                    pass
+
+        async def receive_frames():
+            hello = await asyncio.wait_for(socket.receive_json(), 10)
+            if hello['type'] != 'hello':
+                raise ValueError('Expected device hello')
+            bash, live = hello.get('bash') is True, hello.get('live') is True
+            await asyncio.to_thread(mailbox.presence, location, bash, live)
+
+            async def receive_receipts():
+                while True:
+                    frame = await asyncio.wait_for(socket.receive_json(), 25)
+                    if frame['type'] == 'heartbeat':
+                        await asyncio.to_thread(mailbox.presence, location, bash, live)
+                        continue
+                    if frame['type'] != 'receipt':
+                        raise ValueError('Invalid device frame')
+                    key = str(UUID(frame['id']))
+                    receipt = Receipt.model_validate(frame['receipt'])
+                    await asyncio.to_thread(mailbox.confirm, location, key, receipt)
+                    in_flight.pop(key, None)
+                    signal(location, key)
+                    async with sending:
+                        await socket.send_json({'type': 'ack', 'id': key})
+
+            tasks = [asyncio.create_task(coro()) for coro in (send_commands, receive_receipts)]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        try:
+            await socket.accept()
+            await receive_frames()
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        except (KeyError, TypeError, ValueError, TimeoutError, ValidationError, HTTPException):
+            await socket.close(code=1008)
+        finally:
+            devices.pop(location, None)
 
     @app.post('/routes/{location}/{operation}')
     async def dispatch(location: str, operation: str, request: Request, payload: dict,
                        x_request_id: UUID | None = Header(None)):
         authorize(location,'runtime',request)
-        if operation not in OPERATIONS:
-            raise HTTPException(404)
         key = str(x_request_id or uuid4())
-        deadline = time.time()+timeout
-        mailbox.enqueue(location,key,operation,payload,deadline)
-        while time.time()<deadline:
-            result = mailbox.result(location,key)
-            if result is not None:
-                return JSONResponse(result['body'],result['status'],headers={'X-Request-ID':key})
-            await asyncio.sleep(.1)
-        raise HTTPException(504,{'request_id':key,'message':'Device receipt pending; outcome unconfirmed'})
+        result = await dispatch_command(location, operation, key, payload)
+        return JSONResponse(result['body'], result['status'], headers={'X-Request-ID': key})
 
     @app.get('/routes/{location}/receipts/{key}')
     def result(location: str,key: UUID,request: Request):
@@ -172,9 +331,10 @@ def gateway_app(mailbox, credentials, *, timeout=20):
         return mailbox.poll(location,bash,live)
 
     @app.post('/devices/{location}/receipts/{key}')
-    def confirm(location: str,key: UUID,receipt: Receipt,request: Request):
+    async def confirm(location: str,key: UUID,receipt: Receipt,request: Request):
         authorize(location,'device',request)
-        mailbox.confirm(location,str(key),receipt)
+        await asyncio.to_thread(mailbox.confirm, location, str(key), receipt)
+        signal(location, str(key))
         return {'accepted':True}
     return app
 

@@ -82,6 +82,7 @@ dependencies = [
     { name = "python-dotenv" },
     { name = "regex" },
     { name = "uvicorn" },
+    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -116,6 +117,7 @@ requires-dist = [
     { name = "python-dotenv", specifier = "==1.2.2" },
     { name = "regex" },
     { name = "uvicorn", specifier = "==0.52.1" },
+    { name = "websockets", specifier = ">=15,<18" },
 ]
 provides-extras = ["postgres", "dev", "search"]
 

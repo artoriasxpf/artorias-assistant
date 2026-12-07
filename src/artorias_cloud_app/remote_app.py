@@ -90,6 +90,7 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
                 finally:
                     maintenance.cancel()
                     scheduler_task.cancel()
+            await asyncio.gather(*(runner.close() for runner in runners.values()))
             if getattr(index,'remote',False):
                 index.client.close()
 

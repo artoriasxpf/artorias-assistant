@@ -25,3 +25,14 @@ def unpack(value):
     if isinstance(value,list):
         return [unpack(v) for v in value]
     return value
+
+
+# 32 MB binary files expand to approximately 43 MB on the JSON wire.
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+
+
+def websocket_url(http_url):
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(http_url)
+    return urlunsplit(parts._replace(scheme={'https': 'wss', 'http': 'ws'}[parts.scheme]))

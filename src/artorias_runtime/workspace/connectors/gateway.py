@@ -111,17 +111,16 @@ class GatewayWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, Workspace
             receipt = exchange(self.route.mailbox, self.route.location, 'workspace', body)
         else:
             receipt = None
-        headers = self.route.headers.copy()
+        request_id = None
         call_id = tool_call.get()
         if method in WRITE and (call_id or kwargs.get('operation_id')):
             stable = json.dumps([call_id,body],sort_keys=True)
-            headers['X-Request-ID'] = str(uuid5(NAMESPACE_URL,stable))
+            request_id = str(uuid5(NAMESPACE_URL,stable))
         if receipt is None:
-            with httpx.Client(timeout=30,trust_env=False) as client:
-                try:
-                    response = client.post(self.route.url+'/workspace',headers=headers,json=body)
-                except httpx.RequestError as exc:
-                    raise ConnectorUnavailable('设备操作未收到回执') from exc
+            try:
+                response = self.route.workspace_rpc(body, request_id)
+            except httpx.RequestError as exc:
+                raise ConnectorUnavailable('设备操作未收到回执') from exc
         else:
             response = httpx.Response(receipt['status'], json=receipt['body'])
         if response.status_code>=500:

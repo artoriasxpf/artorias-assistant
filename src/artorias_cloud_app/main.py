@@ -2,6 +2,7 @@
 import argparse
 import importlib
 import uvicorn
+from artorias_shared.device_channel import MAX_FRAME_BYTES
 
 def main():
     parser = argparse.ArgumentParser(description='Start a configured server application')
@@ -11,4 +12,4 @@ def main():
     args = parser.parse_args()
     module, name = args.factory.split(':', 1)
     app = getattr(importlib.import_module(module), name)()
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port, ws_max_size=MAX_FRAME_BYTES)
