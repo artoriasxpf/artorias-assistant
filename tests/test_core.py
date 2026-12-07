@@ -3,10 +3,10 @@ import sqlite3
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import pytest
 from artorias_runtime.storage.sqlite import Store
-from artorias_device.workspace.local_workspace import LocalWorkspace
+from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles
 
 def setup(tmp_path):
-    db=Store(tmp_path/'app.db');s=db.session();return db,s,LocalWorkspace(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),s,'r')
+    db=Store(tmp_path/'app.db');s=db.session();return db,s,DeviceWorkspaceFiles(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),s,'r')
 def test_dedup(tmp_path):
     db,s,ws=setup(tmp_path)
     a=db.submit(s,'hi','k');assert db.submit(s,'hi','k')['id']==a['id']
@@ -37,6 +37,6 @@ def test_store_queries_read_committed_state_without_taking_a_write_lock(tmp_path
 
 def test_session_isolation(tmp_path):
     db,s,ws=setup(tmp_path);ws.write('x','private')
-    other=LocalWorkspace(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),db.session(),'r2')
+    other=DeviceWorkspaceFiles(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),db.session(),'r2')
     assert other.files()==[]
     with pytest.raises(FileNotFoundError):other.read('x')

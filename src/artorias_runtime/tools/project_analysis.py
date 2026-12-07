@@ -14,7 +14,7 @@ import regex
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artorias_shared.ids import uid
-from artorias_shared.workspace import ConnectorUnavailable
+from artorias_shared.workspace import UnsupportedCapability, WorkspaceAnalysisEntriesPort, WorkspaceAnalysisPort
 from .files import json_bytes
 
 page_request = ContextVar("project_page_request", default=None)
@@ -135,7 +135,10 @@ def skip(stats, reason, *, error=False):
 
 
 def stopped(reason):
-    return {'coverage': coverage(), 'truncated': True, 'stop_reason': reason, 'next_cursor': None}
+    result = {'coverage': coverage(), 'truncated': True, 'stop_reason': reason, 'next_cursor': None}
+    if reason == 'unsupported':
+        result['error_code'] = 'unsupported_capability'
+    return result
 
 
 def matches(path, patterns):
@@ -178,14 +181,15 @@ class ProjectAnalysis:
             raise ValueError('快照分页支持 root、cursor、include_hidden 和搜索 query；其他选项请使用普通模式')
         endpoint, path, _ = self.workspace.analysis_root(args.root or '.')
         request_id = page_request.get() or uid()
+        if not isinstance(endpoint, WorkspaceAnalysisPort):
+            return {'status': 'unsupported', 'error_code': 'unsupported_capability'}
+        options: dict
         if isinstance(args, SearchArguments):
-            read = getattr(endpoint, 'analysis_search_page', None)
+            read = endpoint.analysis_search_page
             options = {'query': args.query}
         else:
-            read = getattr(endpoint, 'analysis_inventory_page', None)
+            read = endpoint.analysis_inventory_page
             options = {'limit': 8}
-        if read is None:
-            return {'status': 'unsupported'}
         if args.include_hidden:
             options['include_hidden'] = True
         result = read(path, request_id=request_id, cursor=args.cursor, **options)
@@ -194,14 +198,11 @@ class ProjectAnalysis:
     def byte_page(self, path, offset, limit, expected_version):
         if offset < 0 or not 4 <= limit <= 4096 or (offset and not expected_version):
             raise ValueError('字节分页需要有效的范围和续读版本')
-        endpoint, relative, _, _ = self.workspace._resolve(path, 'read')
-        read = getattr(endpoint, 'analysis_range', None)
-        if read is None:
-            return {'status': 'unsupported'}
-        options = dict(offset=offset, limit=limit, expected_version=expected_version)
-        if getattr(endpoint, 'analysis_range_async', False):
-            options['request_id'] = page_request.get() or uid()
-        return read(relative, **options)
+        try:
+            endpoint, relative = self.workspace.analysis_file(path)
+        except UnsupportedCapability:
+            return {'status': 'unsupported', 'error_code': 'unsupported_capability'}
+        return endpoint.analysis_range(relative, offset=offset, limit=limit, expected_version=expected_version)
 
     def inventory_options(self, token):
         return CACHED_SCANS.get(token, self.scope, 'inventory_id')
@@ -210,14 +211,13 @@ class ProjectAnalysis:
         if not hasattr(self.workspace, 'analysis_root'):
             return None, 'unsupported'
         endpoint, relative, identity = self.workspace.analysis_root(root)
-        entries = getattr(endpoint, 'analysis_entries', None)
-        if entries is None:
+        if not isinstance(endpoint, WorkspaceAnalysisEntriesPort):
             return None, 'unsupported'
         key = (identity, root, depth, hidden, json_bytes(options))
         if cursor:
             existing = CACHED_SCANS.get(cursor, (self.scope, key), kind, consume=True)
             return (existing, None) if existing else (None, 'cursor_expired')
-        return Scan(key, iter(entries(relative, max_depth=depth, include_hidden=hidden))), None
+        return Scan(key, iter(endpoint.analysis_entries(relative, max_depth=depth, include_hidden=hidden))), None
 
     def _page(self, scan, stats, limit, deadline):
         for _ in range(limit):
@@ -351,7 +351,7 @@ class ProjectAnalysis:
                         max_hits=args.max_hits - len(hits), start_line=start_line,
                         observation=observation, timeout_seconds=remaining, max_bytes=TEXT_BYTES,
                     )
-                except ConnectorUnavailable:
+                except UnsupportedCapability:
                     return stopped('unsupported')
                 except (OSError, ValueError, KeyError):
                     skip(stats, 'unreadable', error=True)
@@ -403,12 +403,12 @@ class ProjectAnalysis:
             if not allowed:
                 return {'status': 'permission_denied'}, None
             if not hasattr(self.workspace, 'analysis_text'):
-                return {'status': 'unsupported'}, None
+                return {'status': 'unsupported', 'error_code': 'unsupported_capability'}, None
             token = self.workspace.once.set(grant) if grant else None
             try:
                 return self.workspace.analysis_text(path, max_bytes=TEXT_BYTES, versioned=True)
-            except ConnectorUnavailable:
-                return {'status': 'unsupported'}, None
+            except UnsupportedCapability:
+                return {'status': 'unsupported', 'error_code': 'unsupported_capability'}, None
             except PermissionError:
                 return {'status': 'permission_denied'}, None
             except FileNotFoundError:

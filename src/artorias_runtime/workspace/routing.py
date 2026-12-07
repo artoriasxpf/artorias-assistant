@@ -3,15 +3,21 @@ import json
 from pathlib import Path
 from contextvars import ContextVar
 from artorias_runtime.permissions import MissingPermission, Permissions, covers
+from .authorization import WorkspaceAuthorizationPort
 from .catalog import WorkspaceCatalog
 from .connectors import ConnectorRegistry
-from artorias_shared.workspace import ConnectorUnavailable, WorkspaceContext, UNSET_VERSION
+from artorias_shared.workspace import (
+    ConnectorUnavailable, UnsupportedCapability, WorkspaceAnalysisPort, WorkspaceContext,
+    WorkspaceGrantPort, WorkspaceMkdirPort, WorkspaceMoveEndpoint, WorkspaceMovePort, WorkspaceFilesPort,
+    UNSET_VERSION,
+)
 _UNSET = UNSET_VERSION
 
-class WorkspaceService:
+class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, WorkspaceMkdirPort, WorkspaceMovePort):
     def __init__(self, store, session, run=None, task=None, registry=None, *, interaction_locations=(), step_key=None):
         self.store,self.session,self.run,self.task=store,session,run,task
         self.step = step_key
+        self.unit: str | None = None
         self.catalog=WorkspaceCatalog(store)
         self.permissions = Permissions(store)
         self.once = ContextVar("operation_file_permission", default=None)
@@ -38,9 +44,9 @@ class WorkspaceService:
         )
     def describe(self):
         return {k:self.workspace[k] for k in ('id','name','kind','location_id','root')}
-    def _target(self, path, *, directory=False):
+    def _target(self, path: str, *, directory: bool = False) -> tuple[dict, Path]:
         if not isinstance(path,str) or not path or '\x00' in path:raise ValueError('路径不能为空')
-        w=self.workspace
+        w: dict = self.workspace
         if path.startswith('workspace://'):
             wid,sep,path=path[len('workspace://'):].partition('/')
             if not sep:raise ValueError('必须指定空间内的文件路径')
@@ -125,7 +131,7 @@ class WorkspaceService:
         boundary = Path(grant['root'])
         if grant.get('resource_kind') == 'file':
             boundary = boundary.parent
-        routed=dict(w,root=str(boundary),execution_root=w['root'])
+        routed: dict = dict(w,root=str(boundary),execution_root=w['root'])
         if directory:routed['create_root']=create_default
         connector=self.registry.get(w['kind'],w['location_id'])
         ws=connector.open(routed,WorkspaceContext(self.session,self.run,self.task,self.step))
@@ -156,33 +162,27 @@ class WorkspaceService:
 
     def mkdir(self, path, *, parents=False):
         ws, relative, space, _ = self._resolve(path, 'write', directory=True)
-        operation = getattr(ws, 'mkdir', None)
-        if space['kind'] != 'device_fs' or operation is None:
-            raise ConnectorUnavailable('当前连接器不支持创建目录')
-        return dict(operation(relative, parents=parents), path=path)
+        if space['kind'] != 'device_fs' or not isinstance(ws, WorkspaceMkdirPort):
+            raise UnsupportedCapability('mkdir')
+        return dict(ws.mkdir(relative, parents=parents), path=path)
 
     def files_under(self, directory):
-        ws,relative,_,_=self._resolve(directory,'read',directory=True)
-        if hasattr(ws,'files_under'):
-            return ws.files_under(relative)
-        # Older injected connectors only support listing their root.
-        if relative=='.':return ws.files()
-        prefix=ws.path(relative).rstrip('/')+'/'
-        return [name[len(prefix):] for name in ws.files() if name.startswith(prefix)]
+        ws, relative, _, _ = self._resolve(directory, 'read', directory=True)
+        return ws.files_under(relative)
 
     def list_directory(self, directory):
-        endpoint, relative, _, _ = self._resolve(directory, 'read', directory=True, create_default=directory=='.')
-        list_directory = getattr(endpoint, 'list_directory', None)
-        if list_directory is None:
-            raise ConnectorUnavailable('目标连接器不支持目录列表')
-        return list_directory(relative)
+        ws, relative, _, _ = self._resolve(directory, 'read', directory=True, create_default=directory=='.')
+        return ws.list_directory(relative)
 
     def tree(self, directory, *, max_depth, max_entries, include_hidden):
-        endpoint, relative, _, _ = self._resolve(directory, 'read', directory=True, create_default=directory=='.')
-        tree = getattr(endpoint, 'tree', None)
-        if tree is None:
-            raise ConnectorUnavailable('目标连接器不支持目录树')
-        return tree(relative, max_depth=max_depth, max_entries=max_entries, include_hidden=include_hidden)
+        ws, relative, _, _ = self._resolve(directory, 'read', directory=True, create_default=directory=='.')
+        return ws.tree(relative, max_depth=max_depth, max_entries=max_entries, include_hidden=include_hidden)
+
+    def analysis_file(self, path) -> tuple[WorkspaceAnalysisPort, str]:
+        endpoint, relative, _, _ = self._resolve(path, 'read')
+        if not isinstance(endpoint, WorkspaceAnalysisPort):
+            raise UnsupportedCapability('analysis_file')
+        return endpoint, relative
 
     def analysis_root(self, path):
         endpoint, relative, workspace, target = self._resolve(path, 'read', directory=True, create_default=path=='.')
@@ -190,18 +190,14 @@ class WorkspaceService:
 
     def analysis_text(self, path, *, max_bytes, versioned):
         endpoint, relative, workspace, target = self._resolve(path, 'read')
-        operation = getattr(endpoint, 'analysis_text', None)
-        if operation is None:
-            raise ConnectorUnavailable('目标连接器不支持有界文本读取')
-        result = operation(relative, max_bytes=max_bytes, versioned=versioned)
+        if not isinstance(endpoint, WorkspaceAnalysisPort):
+            raise UnsupportedCapability('analysis_text')
+        result = endpoint.analysis_text(relative, max_bytes=max_bytes, versioned=versioned)
         return result, f"{workspace['kind']}:{workspace['location_id']}:{target}"
 
     def analysis_search(self, path, **options):
-        endpoint, relative, _, _ = self._resolve(path, 'read')
-        operation = getattr(endpoint, 'analysis_search', None)
-        if operation is None:
-            raise ConnectorUnavailable('目标连接器不支持有界正文搜索')
-        return operation(relative, **options)
+        endpoint, relative = self.analysis_file(path)
+        return endpoint.analysis_search(relative, **options)
 
     def write_bytes(self, path, content, *, expected, operation_id=None):
         ws,p,w,target=self._resolve(path,'write')
@@ -220,11 +216,10 @@ class WorkspaceService:
         target, dst, destination_space, destination_path = self._resolve(destination, 'write')
         if (source_space['kind'] != 'device_fs' or destination_space['kind'] != 'device_fs'
                 or source_space['location_id'] != destination_space['location_id']):
-            raise ConnectorUnavailable('移动要求源和目标位于同一客户端的本机文件系统')
-        move_to = getattr(origin, 'move_to', None)
-        if move_to is None:
-            raise ConnectorUnavailable('当前客户端连接器不支持文件移动')
-        result = move_to(src, target, dst, expected_version=expected_source_version, reverts=reverts)
+            raise UnsupportedCapability('move (requires a common device filesystem)')
+        if not isinstance(origin, WorkspaceMoveEndpoint):
+            raise UnsupportedCapability('move')
+        result = origin.move_to(src, target, dst, expected_version=expected_source_version, reverts=reverts)
         return dict(result, source=source, destination=destination,
                     resource={'backend': destination_space['kind'], 'location_id': destination_space['location_id'],
                               'path': str(destination_path)})
@@ -256,21 +251,28 @@ class WorkspaceService:
             details = json.loads(record['move_data'])
             result = self.move(details['destination']['path'], details['source']['path'],
                                expected_source_version=details['version'], reverts=cid)
-            return result['change_id']
-        backend=record['backend'] or 'device_fs';location=record['location_id'] or self.catalog.device_id
-        target=Path(record['root'])/record['path']
-        if backend=='cloud_storage':
-            loc=self.store.query('SELECT * FROM workspace_locations WHERE id=?',(location,))[0]
-            logical=target.relative_to(Path(loc['root'])).as_posix()
-            self._authorize(dict(id=record['workspace_id'], location_id=location, kind=backend), Path(logical), 'write')
-        else:self._authorize(dict(id=record['workspace_id'], location_id=location, kind=backend), target, 'write')
+            return str(result['change_id'])
+        backend = record['backend'] or 'device_fs'
+        location = record['location_id'] or self.catalog.device_id
+        root = Path(record['root'])
+        target = root / record['path']
         # Original root and blob location are authoritative, including pre-v0.5 records.
-        w=dict(id=record['workspace_id'],kind=backend,location_id=location,root=record['root'],blob_root=record['blob_root'] or str(self.catalog.data/'blobs'))
-        connector=self.registry.get(backend,location)
-        if backend=='cloud_storage':
-            w['location_root']=loc['root'];w['root']=str(Path(record['root']).relative_to(Path(loc['root'])))
-        ws=connector.open(w,WorkspaceContext(self.session,self.run,record['task_id'],self.step))
+        original = dict(id=record['workspace_id'], kind=backend, location_id=location,
+                        root=str(root), blob_root=record['blob_root'] or str(self.catalog.data/'blobs'))
+        if backend == 'cloud_storage':
+            loc = self.store.query('SELECT * FROM workspace_locations WHERE id=?', (location,))[0]
+            location_root = Path(loc['root'])
+            self._authorize(original, target.relative_to(location_root), 'write')
+            original.update(location_root=str(location_root), root=root.relative_to(location_root).as_posix())
+        else:
+            self._authorize(original, target, 'write')
+        connector = self.registry.get(backend, location)
+        ws=connector.open(original,WorkspaceContext(self.session,self.run,record['task_id'],self.step))
         return ws.revert(cid)
+    def check_grant_root(self, root: str) -> str:
+        self.catalog._safe_root(root)
+        return self.catalog.device_id
+
     def grant_access(self, path, access):
         """Persist a grant after the caller has obtained approval.
 

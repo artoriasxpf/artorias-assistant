@@ -12,7 +12,7 @@ from artorias_runtime.agent.checkpoints import SQLiteCheckpointProvider
 from artorias_runtime.agent.service import DeepAgentRuntime
 from artorias_runtime.scheduler.service import Scheduler
 from artorias_runtime.storage.sqlite import Store
-from artorias_runtime.tools.workspace_execution import RunnerClient
+from artorias_runtime.workspace.connectors.runner import GatewayRunnerClient
 from artorias_runtime.workspace.catalog import WorkspaceCatalog
 from artorias_runtime.workspace.connectors.gateway import gateway_registry
 from artorias_runtime.workspace.factory import WorkspaceFactory
@@ -65,7 +65,7 @@ def test_device_receipt_resumes_same_graph_on_another_runtime(tmp_path, backend,
                              workspaces={workspace['id']:str(root)}))
 
         def scheduler(store, messages):
-            route = RunnerClient('http://127.0.0.1:1', 'secret')
+            route = GatewayRunnerClient('http://127.0.0.1:1', 'secret')
             route.location = location
             route.mailbox = Mailbox(store.path, store=store)
             registry = gateway_registry(store, [('cloud_storage',location,route)])

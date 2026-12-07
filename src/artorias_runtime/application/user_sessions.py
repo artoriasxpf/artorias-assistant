@@ -66,12 +66,14 @@ class UserCommands:
         record = registry.find_change(cid,sid)
         if not record or version not in (record['before_hash'],record['after_hash']):
             raise KeyError(cid)
-        from artorias_shared.workspace import WorkspaceContext
+        from artorias_shared.workspace import UnsupportedCapability, WorkspaceChangeContentPort, WorkspaceContext
         from artorias_runtime.workspace.catalog import WorkspaceCatalog
         if not any(w['id']==record['workspace_id'] for w in self.workspaces()):
             raise PermissionError('工作空间授权无效')
         workspace = WorkspaceCatalog(self.store).get(record['workspace_id'])
         fs = registry.get(workspace['kind'],workspace['location_id']).open(workspace,WorkspaceContext(sid))
+        if not isinstance(fs, WorkspaceChangeContentPort):
+            raise UnsupportedCapability('change_content')
         data = fs.change_content(cid,version)
         if hashlib.sha256(data).hexdigest()!=version:
             raise ValueError('备份内容校验失败')

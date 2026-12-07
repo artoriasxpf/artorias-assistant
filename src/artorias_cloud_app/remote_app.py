@@ -13,6 +13,7 @@ from artorias_runtime.storage.sqlite import Store
 from artorias_runtime.tasks.executor import TaskRuntime
 from artorias_runtime.tools.execution_service import ExecutionService
 from artorias_runtime.tools.registry import build_tools
+from artorias_runtime.workspace.connectors.runner import configured_runners
 from artorias_runtime.workspace.factory import WorkspaceFactory
 from artorias_runtime.workspace.routing import WorkspaceService
 
@@ -28,12 +29,13 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     else:
         store = Store(data/'app.sqlite')
     store.bind_identity_mode(multi_user)
-    service = ExecutionService(data,store)
+    runners = configured_runners()
+    service = ExecutionService(data, store, runners=runners)
     if workspace_registry is None and os.getenv('ARTORIAS_GATEWAY_LOCATIONS'):
         import json
         from artorias_runtime.workspace.connectors.gateway import gateway_registry
         locations = set(json.loads(os.environ['ARTORIAS_GATEWAY_LOCATIONS']))
-        routes = [(kind,location,runner) for (kind,location),runner in service.runners.items()
+        routes = [(kind,location,runner) for (kind,location),runner in runners.items()
                   if location in locations]
         if {location for _,location,_ in routes} != locations:
             raise ValueError('Gateway 位置缺少 Runner 路由')

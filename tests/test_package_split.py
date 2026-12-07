@@ -7,7 +7,7 @@ import sys
 import pytest
 from artorias_shared.workspace import WorkspaceContext, ConnectorUnavailable
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
-from artorias_device.workspace.connector import LocalFilesystemConnector
+from artorias_device.workspace.connector import DeviceWorkspaceConnector
 from artorias_runtime.workspace.connectors.remote_device import RemoteDeviceConnector
 from artorias_runtime.workspace.connectors.cloud import CloudStorageConnector
 from artorias_runtime.tools.executor import ExecutorRegistry, ToolExecutor
@@ -47,9 +47,9 @@ class Block:
             raise ImportError(fullname)
 sys.meta_path.insert(0, Block())
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
-from artorias_device.workspace.local_workspace import LocalWorkspace
+from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles
 root=Path(sys.argv[1]); journal=SQLiteWorkspaceJournal(root/'data/device.sqlite')
-ws=LocalWorkspace(root/'data/blobs',journal,'s','r',workspace_root=root/'project')
+ws=DeviceWorkspaceFiles(root/'data/blobs',journal,'s','r',workspace_root=root/'project')
 a=ws.write('a.txt','before',expected=None)
 ws.write('a.txt','after',expected=a['version'])
 change=journal.list_changes('s')[0]['id']

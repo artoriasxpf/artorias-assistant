@@ -16,7 +16,7 @@ from artorias_runtime.workspace.factory import WorkspaceFactory
 from artorias_runtime.workspace.routing import WorkspaceService
 from artorias_runtime.workspace.connectors import ConnectorRegistry
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
-from artorias_device.workspace.connector import LocalFilesystemConnector
+from artorias_device.workspace.connector import DeviceWorkspaceConnector
 from .managed_workspace import ManagedCloudConnector
 
 
@@ -24,7 +24,7 @@ def build_registry(store):
     catalog = WorkspaceCatalog(store)
     journal = SQLiteWorkspaceJournal(store.path)
     registry = ConnectorRegistry(changes=journal)
-    local = LocalFilesystemConnector(journal,runner_data=catalog.data/'workspace-runner')
+    local = DeviceWorkspaceConnector(journal,runner_data=catalog.data/'workspace-runner')
     registry.register('device_fs', catalog.device_id, local)
     registry.register('cloud_storage', 'cloud-default', ManagedCloudConnector(local))
     return registry
@@ -40,8 +40,9 @@ def create_engine(data, store, **kwargs):
     kwargs.setdefault('workspace_factory', WorkspaceFactory(store, build_registry(store)))
     if 'tool_factory' not in kwargs:
         from artorias_runtime.tools.execution_service import ExecutionService
-        service = ExecutionService(data, store)
-        from artorias_device.tools.workspace_runner import WorkspaceRunner
+        from artorias_runtime.workspace.connectors.runner import configured_runners
+        service = ExecutionService(data, store, runners=configured_runners())
+        from artorias_device.tools.workspace_runner import DeviceRunner
         catalog = WorkspaceCatalog(store)
         def resolve_workspace(job):
             record = catalog.get(job.workspace_id)
@@ -58,7 +59,7 @@ def create_engine(data, store, **kwargs):
             if root == Path(data).resolve()/'workspaces'/'default':
                 root.mkdir(parents=True,exist_ok=True)
             return root
-        runner = WorkspaceRunner(Path(data)/'workspace-runner', resolve_workspace,
+        runner = DeviceRunner(Path(data)/'workspace-runner', resolve_workspace,
                                  external_access=lambda root, access: catalog._safe_root(str(root)))
         service.runners.setdefault(('device_fs',catalog.device_id),runner)
         service.runners.setdefault(('cloud_storage','cloud-default'),runner)

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from artorias_device.tools.workspace_runner import WorkspaceRunner
+from artorias_device.tools.workspace_runner import DeviceRunner
 from artorias_device.tools.shell import ShellExecutor, SeatbeltSandbox
 from artorias_local_app.bootstrap import create_workspace
 from artorias_local_app.runner import create_runner_app
@@ -49,7 +49,7 @@ def make_runtime(tmp_path, monkeypatch, *, external_access=True):
     record = catalog.register('project', str(project))
     catalog.select(session, record['id'])
     workspace = create_workspace(store, session)
-    runner = WorkspaceRunner(
+    runner = DeviceRunner(
         tmp_path / 'runner', lambda _: project,
         external_access=(lambda root, access: catalog._safe_root(str(root))) if external_access else None,
     )
@@ -72,7 +72,7 @@ def invoke(tool, args, call='call'):
 def test_runner_transport_approval_and_replay(tmp_path):
     project = tmp_path / 'project'
     project.mkdir()
-    runner = WorkspaceRunner(tmp_path / 'state', lambda _: project)
+    runner = DeviceRunner(tmp_path / 'state', lambda _: project)
     runner.sandbox = 'seatbelt'
     runner.shell = ShellExecutor(FakeSandbox())
     calls = []
@@ -286,7 +286,7 @@ def test_seatbelt_runner_executes_when_available(tmp_path):
     project = tmp_path / 'project'
     project.mkdir()
     (project / 'data.txt').write_text('hello')
-    runner = WorkspaceRunner(tmp_path / 'runner', lambda _: project)
+    runner = DeviceRunner(tmp_path / 'runner', lambda _: project)
 
     async def scenario():
         work = job({'command': 'cat data.txt', 'mode': 'workspace_ro'})

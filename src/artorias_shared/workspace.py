@@ -1,7 +1,7 @@
 """Resource contracts. No filesystem, database or agent-framework dependencies."""
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
-from typing import Literal, NotRequired, Protocol, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict, runtime_checkable
 
 UNSET_VERSION = object()
 
@@ -53,27 +53,31 @@ class DirectoryTree(TypedDict):
     stop_reason: NotRequired[str]
 
 
-class FileOperations(Protocol):
+@runtime_checkable
+class WorkspaceFilesPort(Protocol):
+    """Synchronous file operations scoped to a workspace endpoint."""
+    def describe(self) -> dict: ...
+    def read(self, path: str) -> str: ...
+    def files_under(self, directory: str) -> list[str]: ...
     def path(self, path: str) -> str: ...
     def files(self) -> list[str]: ...
     def list_directory(self, directory: str) -> list[DirectoryEntry]: ...
-    def tree(self, directory: str, *, max_depth: int, max_entries: int, include_hidden: bool) -> DirectoryTree: ...
+    def tree(self, directory: str, *, max_depth: int, max_entries: int | None, include_hidden: bool) -> DirectoryTree: ...
     def read_bytes(self, path: str) -> bytes: ...
     def read_version(self, path: str) -> tuple[str, str]: ...
     def head(self, path: str) -> str | None: ...
-    def write(self, path: str, content: str, expected, reverts=None) -> dict: ...
+    def write(self, path: str, content: str, expected: str | None | object = UNSET_VERSION, reverts: str | None = None) -> dict: ...
     def delete(self, path: str) -> str: ...
-    def revert(self, change_id: str) -> str: ...
+    def revert(self, cid: str) -> str: ...
     def read_binary_version(self, path: str) -> tuple[bytes, str]: ...
     def write_bytes(self, path: str, content: bytes, *, expected: str | None, operation_id: str | None = None) -> dict: ...
     def delete_version(self, path: str, *, expected: str, operation_id: str | None = None) -> dict: ...
 
 
-class AnalysisOperations(Protocol):
+@runtime_checkable
+class WorkspaceAnalysisPort(Protocol):
     """Optional bounded analysis capabilities of a workspace endpoint."""
 
-    def analysis_entries(self, directory: str, *, max_depth: int,
-                         include_hidden: bool) -> Iterator[dict]: ...
     def analysis_range(self, path: str, **options) -> dict: ...
     def analysis_inventory_page(self, path: str, **options) -> dict: ...
     def analysis_search_page(self, path: str, **options) -> dict: ...
@@ -81,12 +85,57 @@ class AnalysisOperations(Protocol):
     def analysis_text(self, path: str, *, max_bytes: int, versioned: bool) -> dict: ...
 
 
+@runtime_checkable
+class WorkspaceAnalysisEntriesPort(Protocol):
+    def analysis_entries(self, directory: str, *, max_depth: int,
+                         include_hidden: bool) -> Iterator[dict]: ...
+
+
+@runtime_checkable
+class WorkspaceGrantPort(Protocol):
+    def grant_access(self, path: str, access: str) -> dict: ...
+
+
+@runtime_checkable
+class WorkspaceMovePort(Protocol):
+    def move(self, source: str, destination: str, *,
+             expected_source_version: str | None = None, reverts: str | None = None) -> dict: ...
+
+
+@runtime_checkable
+class WorkspaceMoveEndpoint(Protocol):
+    def move_to(self, source: str, destination_workspace: WorkspaceFilesPort, destination: str, *,
+                expected_version: str | None = None, reverts: str | None = None) -> dict: ...
+
+
+@runtime_checkable
+class WorkspaceChangeContentPort(Protocol):
+    def change_content(self, change_id: str, version: str) -> bytes: ...
+
+
+@runtime_checkable
+class WorkspaceMkdirPort(Protocol):
+    def mkdir(self, path: str, *, parents: bool = False) -> dict: ...
+
+
 class Connector(Protocol):
-    def open(self, workspace: dict, context: WorkspaceContext) -> FileOperations: ...
+    def open(self, workspace: dict, context: WorkspaceContext) -> WorkspaceFilesPort: ...
 
 
 class ConnectorUnavailable(RuntimeError):
     pass
+
+
+class UnsupportedCapability(ConnectorUnavailable):
+    code = 'unsupported_capability'
+
+    def __init__(self, capability: str):
+        self.capability = capability
+        super().__init__(f'{self.code}: {capability}')
+
+
+class VersionConflict(ValueError):
+    """An expected file version no longer matches."""
 
 
 class ChangeLookup(Protocol):

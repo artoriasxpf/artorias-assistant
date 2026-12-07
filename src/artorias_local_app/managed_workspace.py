@@ -2,11 +2,14 @@
 from pathlib import Path
 
 
-class ManagedCloudConnector:
+from artorias_shared.workspace import Connector, WorkspaceContext, WorkspaceFilesPort
+
+
+class ManagedCloudConnector(Connector):
     def __init__(self, filesystem):
         self.filesystem = filesystem
 
-    def open(self, workspace, context):
+    def open(self, workspace: dict, context: WorkspaceContext) -> WorkspaceFilesPort:
         logical = Path(workspace['root'])
         if logical.is_absolute() or '..' in logical.parts:
             raise ValueError('非法云端逻辑路径')

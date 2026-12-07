@@ -60,7 +60,7 @@ services:
       - ./identities.json:/config/identities.json:ro
   gateway:
     <<: *process
-    command: [artorias-server, --factory, artorias_device_gateway.app:create_app, --port, "8769"]
+    command: [artorias-server, --factory, artorias_cloud_app.gateway:create_app, --port, "8769"]
     environment:
       ARTORIAS_DATA: /state
       ARTORIAS_GATEWAY_ROUTES: /config/gateway.json

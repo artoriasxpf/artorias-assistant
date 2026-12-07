@@ -11,7 +11,7 @@ from artorias_shared.reviews import Decision
 from artorias_shared.runtime_commands import RuntimeCommands
 from artorias_runtime.workspace.routing import WorkspaceService
 from artorias_runtime.workspace.catalog import WorkspaceCatalog
-from artorias_runtime.workspace.connectors import ConnectorUnavailable
+from artorias_shared.workspace import ConnectorUnavailable
 
 class Input(BaseModel):
     text:str=Field(min_length=1,max_length=30000)
@@ -186,14 +186,14 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
         row=ExecutionRepository(store).get(eid)
         if not row or row['session_id']!=sid:raise KeyError(eid)
         if row['status']=='running' and 'runner' in row['plan']:
-            from artorias_runtime.tools.workspace_execution import configured_runners
+            from artorias_runtime.workspace.connectors.runner import configured_runners
             import httpx
             plan = row['plan']
             client = configured_runners().get((plan['kind'],plan['location_id']))
             if client:
                 try:
                     result = await client.status(eid)
-                except (httpx.HTTPError,ValueError):
+                except (httpx.HTTPError,KeyError,PermissionError,ValueError):
                     return {'id':eid,'status':'unknown','result':{'error':'暂时无法联系执行器'}}
                 if result['execution_status'] not in ('running','prepared','unknown'):
                     ExecutionRepository(store).save(eid,'completed',result)
@@ -202,7 +202,7 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
         return {'id':eid,'status':row['status'],'result':row['result']}
 
     def runner_file(row, resource):
-        from artorias_runtime.tools.workspace_execution import configured_runners
+        from artorias_runtime.workspace.connectors.runner import configured_runners
         plan = row['plan']
         runner = configured_runners().get((plan['kind'],plan['location_id']))
         if not runner:

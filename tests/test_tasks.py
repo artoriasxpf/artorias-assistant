@@ -96,7 +96,7 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
     import artorias_runtime.agent.service as module
-    from artorias_device.workspace.local_workspace import LocalWorkspace
+    from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles
     class Model(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):return self
     model=Model(disable_streaming=True,messages=iter([
@@ -123,7 +123,7 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
     assert [p['stage'] for kind, p in (
         (row['kind'], json.loads(row['payload'])) for row in db.events(r['session'],0)
     ) if kind == 'model.started'][-1] == 'final_reply'
-    ws=LocalWorkspace(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),r['session'],r['id'])
+    ws=DeviceWorkspaceFiles(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),r['session'],r['id'])
     assert ws.read('a.txt')=='A' and ws.read('b.txt')=='B'
 
 def test_essential_budget_fails_without_snapshot(tmp_path):

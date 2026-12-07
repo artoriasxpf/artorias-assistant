@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+from typing import Any, ContextManager, Protocol
 import sqlite3
 import time
 from uuid import UUID, uuid4
@@ -21,8 +22,13 @@ class Receipt(BaseModel):
     body: object
 
 
+class MailboxStore(Protocol):
+    """Transaction provider shared by the mailbox and its deployment adapter."""
+    def tx(self) -> ContextManager[Any]: ...
+
+
 class Mailbox:
-    def __init__(self, path, *, store=None):
+    def __init__(self, path, *, store: MailboxStore | None = None):
         self.path = path
         self.store = store
         with self.transaction() as db:
@@ -173,7 +179,7 @@ def gateway_app(mailbox, credentials, *, timeout=20):
     return app
 
 
-def create_app():
+def create_app(*, store: MailboxStore | None = None):
     with open(os.environ['ARTORIAS_GATEWAY_ROUTES']) as handle:
         routes = json.load(handle)
     credentials = {route['location_id']:{role:os.environ[route[role+'_token_env']]
@@ -183,7 +189,6 @@ def create_app():
         raise ValueError('Gateway requires unique locations and distinct credentials of at least 32 characters')
     path = Path(os.environ.get('ARTORIAS_DATA','data'))/'app.sqlite'
     path.parent.mkdir(parents=True, exist_ok=True)
-    if dsn := os.getenv('ARTORIAS_POSTGRES_DSN'):
-        from artorias_runtime.storage.postgres.store import PostgresStore
-        return gateway_app(Mailbox(path, store=PostgresStore(dsn, path)), credentials)
-    return gateway_app(Mailbox(path),credentials)
+    if store is None and os.getenv('ARTORIAS_POSTGRES_DSN'):
+        raise ValueError('Launch PostgreSQL Gateway with artorias_cloud_app.gateway:create_app')
+    return gateway_app(Mailbox(path, store=store), credentials)

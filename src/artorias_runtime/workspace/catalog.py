@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS resource_changes(change_id TEXT PRIMARY KEY, task_id 
         wid=self.current(session)['id']
         with self.store.tx() as c:c.execute('INSERT OR IGNORE INTO task_workspaces(task,workspace_id) VALUES(?,?)',(task,wid))
         return self.get(wid)
-    def grant(self, root, access='write', run=''):
+    def grant(self, root, access='write', run: str | None = ''):
         if access not in ('read','write'):raise ValueError('非法权限')
         raw=Path(root).expanduser()
         if not raw.is_absolute() or '..' in raw.parts:raise ValueError('授权必须使用绝对路径')

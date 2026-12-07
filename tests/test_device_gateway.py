@@ -9,8 +9,8 @@ from fastapi.testclient import TestClient
 
 from artorias_device.channel import Device
 from artorias_device_gateway.app import gateway_app, Mailbox
-from artorias_runtime.workspace.connectors.gateway import GatewayConnector,GatewayChanges
-from artorias_runtime.tools.workspace_execution import RunnerClient
+from artorias_runtime.workspace.connectors.gateway import GatewayWorkspaceConnector,GatewayChanges
+from artorias_runtime.workspace.connectors.runner import GatewayRunnerClient
 from artorias_runtime.storage.sqlite import Store
 from artorias_shared.workspace import WorkspaceContext
 
@@ -107,7 +107,7 @@ def test_real_gateway_device_and_server_workspace(tmp_path):
             return subprocess.Popen([sys.executable,'-c','from artorias_device.channel import main; main()'],env=env)
         child=start()
         try:
-            runner = RunnerClient(url+'/routes/'+location,env['RT'])
+            runner = GatewayRunnerClient(url+'/routes/'+location,env['RT'])
             registry = gateway_registry(store,[('cloud_storage',location,runner)])
             service = WorkspaceService(store,sid,registry=registry)
             data,version = service.read_version('a.txt')

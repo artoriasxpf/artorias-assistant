@@ -93,6 +93,12 @@ class InPlaceRunner:
         self.invocations = []
         self.jobs = {}
 
+    def capabilities(self):
+        return {'commands': [], 'live_modes': ['workspace_ro', 'workspace_rw']}
+
+    async def status(self, execution_id):
+        return {'execution_status': 'unknown'}
+
     async def prepare(self, job):
         self.jobs[job.execution_id] = job
         directory = str(self.root)

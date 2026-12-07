@@ -1,85 +1,20 @@
 """Route in-place execution to the workspace owner and authorize command effects."""
 import asyncio
-import json
 import os
 from time import monotonic
-from urllib.parse import urlsplit
 
 import httpx
 
 from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob, digest, execution_result
 from artorias_runtime.permissions import fingerprint
+from artorias_shared.ports.execution import WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort
+from artorias_shared.workspace import WorkspaceFilesPort
+
+from artorias_runtime.workspace.authorization import WorkspaceAuthorizationPort
 
 
-class RunnerClient:
-    def __init__(self, url, token):
-        endpoint = urlsplit(url)
-        if endpoint.scheme != 'https' and not (endpoint.scheme == 'http' and endpoint.hostname in ('127.0.0.1','::1')):
-            raise ValueError('Runner 需要 HTTPS 或回环隧道')
-        if not token:
-            raise ValueError('Runner token 为空')
-        self.mailbox = None
-        self.location = None
-        self.url = url.rstrip('/')
-        self.headers = {'Authorization': 'Bearer ' + token}
-
-    def capabilities(self):
-        if self.mailbox:
-            return self.mailbox.capabilities(self.location)
-        with httpx.Client(trust_env=False, timeout=2) as client:
-            try:
-                response = client.get(self.url + '/capabilities', headers=self.headers)
-                response.raise_for_status()
-                return response.json()
-            except httpx.HTTPError:
-                return {'commands': [], 'live_modes': []}
-
-    async def rpc(self, method, body):
-        receipt = None
-        if self.mailbox and method != 'cancel':
-            from artorias_runtime.scheduler.device_wait import exchange
-            receipt = exchange(self.mailbox, self.location, method, body)
-        if receipt is None:
-            async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
-                response = await client.post(self.url + '/' + method, headers=self.headers, json=body)
-        else:
-            response = httpx.Response(receipt['status'], json=receipt['body'])
-
-        if response.is_error:
-            if response.status_code == 409:
-                try:
-                    detail = response.json().get('detail')
-                except ValueError:
-                    detail = None
-                if isinstance(detail, dict) and {'path', 'access', 'error_code', 'error'} <= detail.keys():
-                    raise DirectoryAccessError(detail['path'], detail['access'], detail['error_code'], detail['error'])
-            raise ValueError(f'Runner {method} 失败 ({response.status_code}): {response.text[:500]}')
-        return response.json()
-
-    async def prepare(self, job):
-        return await self.rpc('prepare', job.model_dump(exclude_unset=True))
-
-    async def start(self, eid, plan_hash):
-        return await self.rpc('start', dict(execution_id=eid, plan_hash=plan_hash))
-
-    async def status(self, eid):
-        return await self.rpc('status', dict(execution_id=eid))
-
-    async def cancel(self, eid):
-        return await self.rpc('cancel', dict(execution_id=eid))
-
-
-def configured_runners():
-    config = os.getenv('ARTORIAS_RUNNER_ROUTES')
-    if not config:
-        return {}
-    with open(config) as handle:
-        entries = json.load(handle)
-    return {(e['kind'], e['location_id']): RunnerClient(e['url'], os.environ[e['token_env']]) for e in entries}
-
-
-def runner_for(service, ws):
+def runner_for(service, ws: WorkspaceFilesPort) -> WorkspaceRunnerPort | None:
     binding = ws.describe()
     return service.runners.get((binding['kind'], binding['location_id']))
 
@@ -90,8 +25,8 @@ class WorkspaceExecutionDispatcher:
     def __init__(self, service):
         self.service = service
 
-    async def run(self, ws, call_id, req, approve, emit, name):
-        if getattr(ws, 'user_scoped', False) and (req.read_roots or req.write_roots):
+    async def run(self, ws: WorkspaceAuthorizationPort, call_id, req, approve, emit, name):
+        if ws.user_scoped and (req.read_roots or req.write_roots):
             raise PermissionError('执行范围必须限定在用户工作空间内')
         binding = ws.describe()
         runner = runner_for(self.service, ws)
@@ -112,7 +47,7 @@ class WorkspaceExecutionDispatcher:
                         raise DirectoryAccessError(path, access, 'directory_location_mismatch',
                                                    '额外目录必须和工作空间位于同一设备')
                     try:
-                        ws.catalog._safe_root(str(target))
+                        ws.check_grant_root(str(target))
                     except ValueError as error:
                         raise DirectoryAccessError(path, access, 'protected_directory', str(error)) from error
                     try:
@@ -128,8 +63,8 @@ class WorkspaceExecutionDispatcher:
             emit('tool.result', dict(result, name=name, call_id=call_id))
             return result
 
-        context = dict(session=ws.session, run=ws.run, task=ws.task, step=getattr(ws,'step',None), call=call_id)
-        if getattr(ws, 'unit', None):
+        context = dict(session=ws.session, run=ws.run, task=ws.task, step=ws.step, call=call_id)
+        if ws.unit:
             context['unit'] = ws.unit
         eid = 'exec_' + digest(context)[:40]
         job = WorkspaceJob(execution_id=eid, workspace_id=binding['id'], location_id=binding['location_id'],
@@ -174,7 +109,7 @@ class WorkspaceExecutionDispatcher:
                     repo.save(eid, 'rejected', dict(execution_id=eid, execution_status='rejected'))
                     try:
                         await runner.cancel(eid)
-                    except (httpx.TransportError, ValueError):
+                    except (httpx.TransportError, KeyError, PermissionError, ValueError):
                         pass
                 row = repo.get(eid)
             else:
@@ -190,20 +125,21 @@ class WorkspaceExecutionDispatcher:
         if row['result']:
             result = row['result']
         elif row['status'] == 'running':
+            from artorias_runtime.scheduler.device_wait import active
+
             try:
                 deadline = monotonic() + req.timeout_seconds + 35
                 started = False
-                from artorias_runtime.scheduler.device_wait import active
-                wait_remotely = isinstance(runner, RunnerClient) and runner.mailbox and active.get()
                 while True:
                     try:
                         if not started:
                             result = await runner.start(eid, remote['plan_hash'])
                             started = True
                         else:
-                            if wait_remotely:
-                                result = await runner.rpc('wait_execution', {'execution_id': eid})
+                            if isinstance(runner, WorkspaceRunnerUpdatesPort):
+                                result = await runner.wait_for_update(eid)
                             else:
+                                await asyncio.sleep(.3)
                                 result = await runner.status(eid)
                     except httpx.TransportError:
                         if monotonic() >= deadline:
@@ -214,8 +150,6 @@ class WorkspaceExecutionDispatcher:
                         break
                     if monotonic() >= deadline:
                         raise ValueError('执行端未确认结束，请按 execution_id 核查')
-                    if not wait_remotely:
-                        await asyncio.sleep(.3)
             except asyncio.CancelledError:
                 try:
                     result = await asyncio.shield(runner.cancel(eid))
@@ -227,7 +161,7 @@ class WorkspaceExecutionDispatcher:
                 marker = active.set(None)
                 try:
                     receipt = await runner.status(eid)
-                except (httpx.HTTPError, ValueError):
+                except (httpx.HTTPError, KeyError, PermissionError, ValueError):
                     receipt = {}
                 finally:
                     active.reset(marker)
@@ -254,7 +188,7 @@ class WorkspaceExecutionDispatcher:
         return dict(result, stdout_tail=result.get('stdout_tail','')[-4000:],
                     stderr_tail=result.get('stderr_tail','')[-4000:])
 
-    def _grant_directory(self, ws, call_id, item, approve):
+    def _grant_directory(self, ws: WorkspaceAuthorizationPort, call_id, item, approve):
         resource = dict(location_id=item['location_id'], workspace_id=item.get('workspace_id'),
                         action=item['access'], resource_kind='directory', root=item['root'])
         if ws.permissions.matching(ws.session, resource):
@@ -292,7 +226,7 @@ class WorkspaceExecutionDispatcher:
         ))
         return decision != 'reject'
 
-    def _grant_command(self, ws, remote, req, approve):
+    def _grant_command(self, ws: WorkspaceAuthorizationPort, remote, req, approve):
         scope = self._approval_scope(remote, req)
         rule = dict(capability='shell', executable=remote['executable'],
                     executable_sha256=remote['executable_sha256'], command_hash=remote['command_hash'],
@@ -301,7 +235,7 @@ class WorkspaceExecutionDispatcher:
         binding = ws.describe()
         resource = dict(location_id=binding['location_id'], workspace_id=binding['id'], action='execute',
                         resource_kind='command', rule=rule, rule_hash=fingerprint(rule))
-        if hasattr(ws, 'permissions') and ws.permissions.matching(ws.session, resource):
+        if ws.permissions.matching(ws.session, resource):
             return True
         decision = approve(dict(
             kind='command_authorization', command=remote['command'], command_hash=rule['command_hash'],
@@ -311,5 +245,5 @@ class WorkspaceExecutionDispatcher:
         return decision != 'reject'
 
 
-async def workspace_execution(service, ws, call_id, req, approve, emit, name):
+async def workspace_execution(service, ws: WorkspaceAuthorizationPort, call_id, req, approve, emit, name):
     return await WorkspaceExecutionDispatcher(service).run(ws, call_id, req, approve, emit, name)

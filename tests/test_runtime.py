@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 from artorias_runtime.storage.sqlite import Store
 from artorias_local_app.bootstrap import create_engine as DeepAgentRuntime
-from artorias_device.workspace.local_workspace import LocalWorkspace
+from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles
 
 class FakeModel(GenericFakeChatModel):
     def bind_tools(self,tools,**kwargs):return self
@@ -66,7 +66,7 @@ def test_real_deepagents_tool_loop(tmp_path,monkeypatch):
     tool_events=[(kind,payload['name'],payload['call_id']) for kind,payload in events if kind.startswith('tool.')]
     assert tool_events==[('tool.call','project_write','call_1'),('tool.result','project_write','call_1')]
     assert next(payload['args'] for kind,payload in events if kind=='tool.call')=={'path':'hello.py','content':'print(42)'}
-    assert LocalWorkspace(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),sid,run['id']).read('hello.py')=='print(42)'
+    assert DeviceWorkspaceFiles(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),sid,run['id']).read('hello.py')=='print(42)'
 
 def test_web_job_completion(tmp_path):
     import time

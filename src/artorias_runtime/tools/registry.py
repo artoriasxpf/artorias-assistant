@@ -212,11 +212,8 @@ def build_tools(ws, emit, *, execution_service=None):
     if execution_service is not None and getattr(execution_service,'runners',{}):
         bound = runner_for(execution_service,ws)
         if bound:
-            if hasattr(bound,'capabilities'):
-                available = bound.capabilities()['commands']
-                run_command.description += ' Installed commands: ' + ', '.join(available)
-                if available:
-                    tools.append(run_command)
-            else:
+            available = bound.capabilities()['commands']
+            run_command.description += ' Installed commands: ' + ', '.join(available)
+            if available:
                 tools.append(run_command)
     return tools

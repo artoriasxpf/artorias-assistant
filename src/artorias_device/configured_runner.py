@@ -1,5 +1,5 @@
 from pathlib import Path
-from .tools.workspace_runner import WorkspaceRunner
+from .tools.workspace_runner import DeviceRunner
 
 
 def build_runner(config):
@@ -33,4 +33,4 @@ def build_runner(config):
                    for root, permission in external_roots.items()):
             raise PermissionError('设备未授权该额外目录')
 
-    return WorkspaceRunner(data,resolve,external_access=authorize_external)
+    return DeviceRunner(data,resolve,external_access=authorize_external)

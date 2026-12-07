@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
+from artorias_shared.ports.execution import WorkspaceRunnerPort
 from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob
 
@@ -19,7 +20,7 @@ class ApprovedRef(ExecutionRef):
     plan_hash: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
-def create_runner_app(runner, token):
+def create_runner_app(runner: WorkspaceRunnerPort, token: str):
     if len(token) < 32:
         raise ValueError('Runner token 至少需要 32 个字符')
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -32,7 +33,11 @@ def create_runner_app(runner, token):
             return await call_next(request)
         except DirectoryAccessError as exc:
             return JSONResponse({'detail': exc.details}, 409)
-        except (KeyError, ValueError, OSError) as exc:
+        except KeyError as exc:
+            return JSONResponse({'detail':f'execution_not_found: {exc.args[0]}'},409)
+        except PermissionError as exc:
+            return JSONResponse({'detail':f'execution_permission_denied: {exc}'},409)
+        except (ValueError, OSError) as exc:
             return JSONResponse({'detail':str(exc)},409)
 
     @app.get('/capabilities')

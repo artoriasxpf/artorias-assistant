@@ -7,7 +7,7 @@ import pytest
 from artorias_runtime.storage.sqlite import Store
 from artorias_runtime.workspace.catalog import WorkspaceCatalog
 from artorias_local_app.bootstrap import create_workspace as WorkspaceService
-from artorias_runtime.workspace.connectors import ConnectorUnavailable
+from artorias_shared.workspace import ConnectorUnavailable
 from artorias_runtime.tasks.service import TaskRepository, Plan, Item
 
 

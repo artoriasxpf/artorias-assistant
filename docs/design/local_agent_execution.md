@@ -1,5 +1,7 @@
 # 本地与云工作空间的 Python 与命令行执行设计
 
+当前端口和适配器命名见 [Workspace 和 Runner 端口](workspace_runner_ports.md)。
+
 状态为设计提案，调研日期为 2026-11-28。目标是在本地 workspace 中支持两类日常工作：扫描整个项目并分析，以及运行工具直接修改选定目录。执行环境始终施加沙箱策略。是否复制项目、是否允许改原文件，是独立的文件访问决策。
 
 > 实现状态（当前工作树）：`PythonRequest` 与 `CommandRequest` 只保留 `workspace_ro` / `workspace_rw`；`isolated`、`workspace_copy` 及其暂存/发布路径已从模型、服务和 Runner 移除。下文涉及这两者的段落属于设计历史。

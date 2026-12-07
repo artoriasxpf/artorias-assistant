@@ -1,7 +1,7 @@
 """File operations shared by tool adapters; no model-framework dependency."""
 import json
 
-from artorias_shared.ports.execution import WorkspacePort
+from artorias_shared.workspace import WorkspaceFilesPort
 
 PAGE_BYTES = 8192
 
@@ -35,7 +35,7 @@ def _byte_capped_page(values, offset, limit):
     return values[offset:start], start if start < len(values) else None
 
 class FileToolService:
-    def __init__(self, workspace: WorkspacePort):
+    def __init__(self, workspace: WorkspaceFilesPort):
         self.workspace = workspace
         # Execution-local baseline. After recreation callers must read again.
         self.observed_versions = {}

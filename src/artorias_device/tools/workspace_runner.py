@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from artorias_shared.ports.execution import WorkspaceRunnerPort
 from artorias_shared.execution.models import CommandRequest, DirectoryAccessError, safe_relative
 from artorias_shared.execution.workspace import WorkspaceJob, digest, execution_result
 from .macos_python import StageFailure, redact_diagnostics
@@ -57,7 +58,7 @@ def read_input(root, relative, limit):
         return data
 
 
-class WorkspaceRunner:
+class DeviceRunner(WorkspaceRunnerPort):
     def __init__(self, data, resolve_workspace, *, external_access=None):
         self.data = Path(data).resolve()
         self.data.mkdir(parents=True, exist_ok=True)
@@ -139,7 +140,7 @@ class WorkspaceRunner:
                 scope.append(dict(path=str(root), access=access, identity=[info.st_dev, info.st_ino]))
         return scope
 
-    def describe(self, job):
+    def describe(self, job: WorkspaceJob) -> dict:
         req = job.request
         root = Path(self.resolve_workspace(job)).resolve(strict=True)
         cwd = within(root, req.working_directory or '.')
@@ -148,7 +149,7 @@ class WorkspaceRunner:
         if not cwd.is_dir() or self.data.is_relative_to(root) or root.is_relative_to(self.data):
             raise ValueError('执行目录不可用或与执行器数据重叠')
         st = cwd.stat()
-        binding = dict(policy_version=2, directory=str(cwd), workspace_root=str(root),
+        binding: dict = dict(policy_version=2, directory=str(cwd), workspace_root=str(root),
                        identity=[st.st_dev, st.st_ino], mode=req.mode)
         scope = self.directory_scope(req, cwd)
         binding['directories'] = scope
@@ -197,7 +198,7 @@ class WorkspaceRunner:
                 if json.loads(row[0]) != json.loads(spec):
                     raise ValueError('同一执行 ID 的请求发生变化')
                 return json.loads(row[1])
-            plan = dict(binding, expires=time.time() + 3600)
+            plan: dict = dict(binding, expires=time.time() + 3600)
             plan['plan_hash'] = digest([json.loads(spec), plan])
             db.execute('INSERT INTO jobs VALUES(?,?,?, ?,NULL)',
                        (job.execution_id, spec, json.dumps(plan), 'prepared'))
@@ -233,10 +234,10 @@ class WorkspaceRunner:
                                            '额外目录在审批后发生变化，请重新提交执行请求')
         raise ValueError('执行计划已过期或 workspace 已变化')
 
-    async def start(self, eid, approval_hash):
+    async def start(self, eid, plan_hash):
         spec, raw, state, _ = self.row(eid)
         plan = json.loads(raw)
-        if plan['plan_hash'] != approval_hash:
+        if plan['plan_hash'] != plan_hash:
             raise ValueError('批准的执行计划不匹配')
         if state == 'prepared':
             job = WorkspaceJob.model_validate_json(spec)

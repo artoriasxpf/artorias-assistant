@@ -1,12 +1,15 @@
 """Execution records and runner reconciliation for in-place jobs."""
+from artorias_shared.ports.execution import WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort
 from artorias_runtime.storage.executions import ExecutionRepository
 
 
 class ExecutionService:
-    def __init__(self, data, store, runners=None):
+    def __init__(self, data, store, runners: dict[tuple[str, str], WorkspaceRunnerPort] | None = None):
         self.repo = ExecutionRepository(store)
-        from .workspace_execution import configured_runners
-        self.runners = configured_runners() if runners is None else dict(runners)
+        from artorias_runtime.workspace.connectors.runner import configured_runners
+        self.runners = dict(configured_runners() if runners is None else runners)
+
+    runners: dict[tuple[str, str], WorkspaceRunnerPort]
 
     async def recover(self, workspace_factory):
         """Reconcile runner-owned executions; never replay uncertain commands."""
@@ -14,10 +17,12 @@ class ExecutionService:
             "SELECT id,status FROM python_executions WHERE status IN ('running','collected')")
         for item in rows:
             row = self.repo.get(item['id'])
+            if row is None:
+                continue
             plan = row['plan']
             if 'runner' in plan:
                 runner = self.runners.get((plan['kind'], plan['location_id']))
-                if runner and not getattr(runner, "mailbox", None):
+                if runner and not (isinstance(runner, WorkspaceRunnerUpdatesPort) and runner.deferred):
                     try:
                         result = await runner.status(plan['id'])
                         if result['execution_status'] not in ('running','prepared','unknown'):

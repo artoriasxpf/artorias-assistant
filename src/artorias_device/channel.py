@@ -13,10 +13,10 @@ import httpx
 from artorias_shared.device_channel import READ, WRITE, pack, unpack
 from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob
-from artorias_shared.workspace import WorkspaceContext
+from artorias_shared.workspace import UnsupportedCapability, WorkspaceContext
 from .configured_runner import build_runner
 from .storage.journal import SQLiteWorkspaceJournal
-from .workspace.connector import LocalFilesystemConnector
+from .workspace.connector import DeviceWorkspaceConnector
 
 
 class Device:
@@ -27,7 +27,7 @@ class Device:
         self.runner = build_runner(config)
         self.path = self.data/'runner.sqlite'
         journal = SQLiteWorkspaceJournal(self.path)
-        self.connector = LocalFilesystemConnector(journal,runner_data=self.data)
+        self.connector = DeviceWorkspaceConnector(journal,runner_data=self.data)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS delivery_receipts (
                 request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT, acknowledged INTEGER DEFAULT 0)""")
@@ -35,7 +35,7 @@ class Device:
     def file_operation(self, payload):
         operation = payload['method']
         if operation not in READ | WRITE:
-            raise ValueError('未知文件操作')
+            raise UnsupportedCapability(operation)
         wid = payload['workspace_id']
         entry = self.config['workspaces'][wid]
         access = entry.get('access') if isinstance(entry,dict) else 'write'
@@ -104,6 +104,13 @@ class Device:
                 result = {'status':200,'body':await self.execute(msg)}
             except DirectoryAccessError as exc:
                 result = {'status':409,'body':{'detail':exc.details}}
+            except KeyError as exc:
+                detail = (f'execution_not_found: {exc.args[0]}'
+                          if msg['operation'] in ('start', 'status', 'wait_execution', 'cancel')
+                          else str(exc))
+                result = {'status':409,'body':{'detail':detail}}
+            except FileNotFoundError as exc:
+                result = {'status':409,'body':{'detail':f'file_not_found: {exc}'}}
             except Exception as exc:
                 result = {'status':403 if isinstance(exc,PermissionError) else 409,'body':{'detail':str(exc)[:1000]}}
         with closing(sqlite3.connect(self.path)) as db, db:

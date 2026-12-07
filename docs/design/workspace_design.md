@@ -1,5 +1,7 @@
 # Workspace 产品与工程设计
 
+当前端口和适配器命名见 [Workspace 和 Runner 端口](workspace_runner_ports.md)。
+
 版本：v0.5.0 · 2026-11-17
 
 本文是本版本 Workspace 行为的规范，取代早期文档中的“Session 永久绑定唯一目录”描述。既给出本地与云端统一的目标架构，也明确本次已实现范围，避免把接口预留当成完整云端服务。

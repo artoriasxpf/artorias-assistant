@@ -11,7 +11,11 @@ from pathlib import Path
 from artorias_shared.ids import uid
 from .blobs import FilesystemBlobStore
 from .moves import move_file, operation_paths, recover_move
-from artorias_shared.workspace import BlobRef, WorkspaceJournal, UNSET_VERSION
+from artorias_shared.workspace import (
+    BlobRef, DirectoryEntry, DirectoryTree, UNSET_VERSION, UnsupportedCapability, VersionConflict,
+    WorkspaceAnalysisEntriesPort, WorkspaceAnalysisPort, WorkspaceJournal,
+    WorkspaceMkdirPort, WorkspaceMoveEndpoint, WorkspaceFilesPort,
+)
 
 _UNSET = UNSET_VERSION
 _LOCK = threading.RLock()
@@ -21,7 +25,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest() if data is not None else None
 
 
-class LocalWorkspace:
+class DeviceWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, WorkspaceAnalysisEntriesPort, WorkspaceMoveEndpoint, WorkspaceMkdirPort):
     """The disk is authoritative. The first argument remains the backup directory."""
 
     def __init__(self, root, journal: WorkspaceJournal, session, run, workspace_root=None, *,
@@ -77,6 +81,10 @@ class LocalWorkspace:
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
+    def describe(self) -> dict:
+        metadata = self.resource_meta or {}
+        return dict(metadata, id=metadata.get('workspace_id'), kind=metadata.get('backend'), root=str(self.root))
+
     def path(self, path):
         if not isinstance(path, str) or not path or '\x00' in path:
             raise ValueError('文件路径不能为空')
@@ -124,7 +132,7 @@ class LocalWorkspace:
     def read_version(self, path):
         data, _ = self._snapshot(path, limit=1_000_000)
         if data is None:raise FileNotFoundError(path)
-        return data.decode('utf-8'), digest(data)
+        return data.decode('utf-8'), hashlib.sha256(data).hexdigest()
 
     def read(self, path):
         return self.read_version(path)[0]
@@ -174,10 +182,10 @@ class LocalWorkspace:
         return self.tree(directory, max_depth=1, max_entries=None, include_hidden=True,
                          include_file_sizes=True)['entries']
 
-    def tree(self, directory, *, max_depth, max_entries, include_hidden, include_file_sizes=False):
+    def tree(self, directory, *, max_depth, max_entries, include_hidden, include_file_sizes=False) -> DirectoryTree:
         root = self._directory(directory)
         pending = deque([(root, 0)])
-        found = []
+        found: list[DirectoryEntry] = []
         truncated = False
         hidden = 0
         depth_limited = 0
@@ -203,7 +211,7 @@ class LocalWorkspace:
                         truncated = True
                         break
                     path = Path(child.path)
-                    entry = {'path': path.relative_to(root).as_posix(), 'type': kind}
+                    entry: DirectoryEntry = {'path': path.relative_to(root).as_posix(), 'type': kind}
                     if include_file_sizes and kind == 'file':
                         try:
                             info = child.stat(follow_symlinks=False)
@@ -331,7 +339,7 @@ class LocalWorkspace:
                 raise ValueError('存在未解决的中断操作；请核对备份和磁盘文件后再操作')
             before, before_mode = self._snapshot(path)
             if expected is not _UNSET and digest(before) != expected:
-                raise ValueError('版本冲突：磁盘文件已修改')
+                raise VersionConflict('版本冲突：磁盘文件已修改')
             after_mode = (mode if mode is not None else before_mode if before_mode is not None else 0o644) if data is not None else None
             op = dict(id=operation_id or uid(), root=str(self.root), session=self.session, run=self.run,
                       path=path, before_hash=self._backup(before), after_hash=self._backup(data),
@@ -340,7 +348,7 @@ class LocalWorkspace:
             self.journal.prepare(op, resource)
             # Narrow external-editor race. This is not a filesystem CAS against hostile writers.
             if self._snapshot(path) != (before, before_mode):
-                raise ValueError('版本冲突：提交前文件发生变化')
+                raise VersionConflict('版本冲突：提交前文件发生变化')
             target = self.root/self.path(path)
             if data is None:
                 target.unlink()
@@ -358,7 +366,7 @@ class LocalWorkspace:
 
     def read_binary_version(self, path):
         data = self.read_bytes(path)
-        return data, digest(data)
+        return data, hashlib.sha256(data).hexdigest()
 
     def write_bytes(self, path, content, *, expected, operation_id=None):
         if not isinstance(content, bytes) or len(content) > 32_000_000:
@@ -374,6 +382,8 @@ class LocalWorkspace:
         return self._mutate(path, None, expected=digest(data), kind='file.deleted')['change_id']
 
     def move_to(self, source, destination_workspace, destination, *, expected_version=None, reverts=None):
+        if not isinstance(destination_workspace, DeviceWorkspaceFiles):
+            raise UnsupportedCapability('move (destination endpoint)')
         return move_file(self, source, destination_workspace, destination,
                          expected_version=expected_version, reverts=reverts)
 

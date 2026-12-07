@@ -3,9 +3,9 @@ from pathlib import Path, PurePosixPath
 
 from artorias_shared.approvals import ApprovalRequest
 from artorias_runtime.permissions import MissingPermission
-from artorias_shared.ports.execution import ProjectWorkspacePort
 from artorias_shared.tools import ToolRequest, ToolResult
-from artorias_shared.workspace import ConnectorUnavailable
+from artorias_shared.workspace import ConnectorUnavailable, UnsupportedCapability, WorkspaceGrantPort, WorkspaceMovePort, WorkspaceFilesPort
+from artorias_runtime.workspace.authorization import WorkspaceAuthorizationPort
 from .files import FileToolService
 
 class ExecutorRegistry:
@@ -42,14 +42,13 @@ class ToolExecutor:
 class WorkspaceToolExecutor:
     """Runtime tool boundary. Paths go to workspace connectors; Python uses execution adapters."""
 
-    def __init__(self, workspace: ProjectWorkspacePort, *, execution_service=None, sandbox=None):
+    def __init__(self, workspace: WorkspaceFilesPort, *, execution_service=None, sandbox=None):
         self.workspace = workspace
         self.files = FileToolService(workspace)
         self.execution_service = execution_service
         self.sandbox = ToolExecutor(sandbox)
 
-    def _approval(self, call_id, resource, operation, approve, details):
-        ws = self.workspace
+    def _approval(self, ws: WorkspaceAuthorizationPort, call_id, resource, operation, approve, details):
         request_id = ws.permissions.request(ws, call_id, resource, operation)
         if request_id is None:
             return False
@@ -60,7 +59,7 @@ class WorkspaceToolExecutor:
 
     def file_operation(self, call_id, path, action, directory, operation, approve):
         ws = self.workspace
-        if not hasattr(ws, 'permissions'):
+        if not isinstance(ws, WorkspaceAuthorizationPort):
             return operation()
         try:
             workspace, target = ws._target(path, directory=directory)
@@ -73,7 +72,7 @@ class WorkspaceToolExecutor:
         details = {'kind': 'file_access', 'path': resource['root'], 'access': action,
                    'resource_kind': resource['resource_kind'],
                    'location_id': resource['location_id'], 'workspace_id': resource['workspace_id']}
-        choice = self._approval(call_id, resource, 'file_operation', approve, details)
+        choice = self._approval(ws, call_id, resource, 'file_operation', approve, details)
         if not choice:
             return {'rejected': True}
         if choice == 'remember':
@@ -89,10 +88,9 @@ class WorkspaceToolExecutor:
         ws = self.workspace
         allowed = {}
         pending = {}
+        if not isinstance(ws, WorkspaceAuthorizationPort):
+            return dict.fromkeys(paths, (True, None))
         for path in paths:
-            if not hasattr(ws, 'permissions'):
-                allowed[path] = (True, None)
-                continue
             try:
                 target_ws, target = ws._target(path)
                 ws._authorize(target_ws, target, 'read')
@@ -124,7 +122,7 @@ class WorkspaceToolExecutor:
     def group_operation(self, call_id, paths, action, operation_key, operation, approve):
         """Authorize each file, then run with any one-shot grants together."""
         ws = self.workspace
-        if not call_id or not hasattr(ws, 'permissions'):
+        if not call_id or not isinstance(ws, WorkspaceAuthorizationPort):
             return operation()
         pending = {}
         denied = []
@@ -179,35 +177,34 @@ class WorkspaceToolExecutor:
         return self.workspace.delete(path)
 
     def move(self, source, destination, expected_source_version=None):
-        move = getattr(self.workspace, 'move', None)
-        if move is None:
-            raise ConnectorUnavailable('当前工作空间不支持文件移动')
-        return move(source, destination, expected_source_version=expected_source_version)
+        if not isinstance(self.workspace, WorkspaceMovePort):
+            raise UnsupportedCapability('move')
+        return self.workspace.move(source, destination, expected_source_version=expected_source_version)
 
     def authorize(self, path, access, approve, call_id=None):
-        if not hasattr(self.workspace, 'grant_access'):
-            raise ConnectorUnavailable('当前工作空间不支持本机目录授权')
+        ws = self.workspace
+        if not isinstance(ws, WorkspaceGrantPort):
+            raise UnsupportedCapability('grant_access')
         target = PurePosixPath(path)
         if not target.is_absolute() or '..' in target.parts or '\x00' in path or '\\' in path:
             raise ValueError('请提供本机绝对目录路径')
         if access not in ('read', 'write'):
             raise ValueError('access 必须为 read 或 write')
-        if hasattr(self.workspace, 'permissions'):
-            workspace, canonical = self.workspace._target(path, directory=True)
+        if isinstance(ws, WorkspaceAuthorizationPort):
+            workspace, canonical = ws._target(path, directory=True)
             try:
-                self.workspace._authorize(workspace, canonical, access, directory=True)
+                ws._authorize(workspace, canonical, access, directory=True)
             except MissingPermission:
                 pass
             else:
                 return {'path': str(canonical), 'access': access, 'scope': 'existing'}
         request = ApprovalRequest('file_access', path, {'access':access, 'scope':'当前 Run；包含目录下的文件'})
-        if call_id and hasattr(self.workspace, 'permissions'):
-            ws = self.workspace
+        if call_id and isinstance(ws, WorkspaceAuthorizationPort):
             canonical = str(Path(path).resolve())
-            ws.catalog._safe_root(canonical)
-            resource = dict(location_id=ws.catalog.device_id, action=access,
+            device_id = ws.check_grant_root(canonical)
+            resource = dict(location_id=device_id, action=access,
                             resource_kind='directory', root=canonical)
-            if not self._approval(call_id, resource, 'explicit_directory', approve,
+            if not self._approval(ws, call_id, resource, 'explicit_directory', approve,
                                   {**request.to_payload(), 'path': canonical, 'approve_scope': 'run'}):
                 return {'rejected': True}
             if ws.permissions.matching(ws.session, resource):
@@ -215,4 +212,4 @@ class WorkspaceToolExecutor:
             return ws.grant_access(canonical, access)
         if approve(request.to_payload()) != 'approve':
             return {'rejected': True}
-        return self.workspace.grant_access(path, access)
+        return ws.grant_access(path, access)

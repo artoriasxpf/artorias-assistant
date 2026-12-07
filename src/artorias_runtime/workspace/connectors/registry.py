@@ -1,16 +1,16 @@
 """Explicit registration only; importing the server never registers a device."""
-from artorias_shared.workspace import ConnectorUnavailable
+from artorias_shared.workspace import ChangeLookup, Connector, ConnectorUnavailable
 
 
 class ConnectorRegistry:
-    def __init__(self, *, changes=None):
-        self.adapters = {}
+    def __init__(self, *, changes: ChangeLookup | None = None):
+        self.adapters: dict[tuple[str, str], Connector] = {}
         self.changes = changes
 
-    def register(self, kind, location_id, connector):
+    def register(self, kind, location_id, connector: Connector):
         self.adapters[kind, location_id] = connector
 
-    def get(self, kind, location_id):
+    def get(self, kind, location_id) -> Connector:
         try:
             return self.adapters[kind, location_id]
         except KeyError:
