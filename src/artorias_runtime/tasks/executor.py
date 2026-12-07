@@ -1,0 +1,212 @@
+from .models import Plan, FinishStep
+from .verification import assess
+from .repository import TaskRepository
+from .context import ContextBuilder
+from .planner import TaskPlanner
+from .reply import compose_reply, fallback_reply, needs_composition
+import asyncio
+import json
+from contextlib import aclosing
+
+from artorias_runtime.work import repository as work
+from artorias_runtime.work.models import WorkProposal
+
+class TaskRuntime:
+    def __init__(self, data, store, engine=None, planner=None, *, text_index=None):
+        from artorias_runtime.agent.service import DeepAgentRuntime
+        self.store=store;self.repo=TaskRepository(store,text_index=text_index);self.context=ContextBuilder(self.repo)
+        self.engine=engine or DeepAgentRuntime(data,store);self.planner=planner
+        self.task_planner = TaskPlanner(store, planner)
+    async def plan(self, run, candidates, *, install=None):
+        return await self.task_planner.plan(run, candidates, install=install)
+
+    async def execute(self, run):
+        stored=self.store.query('SELECT plan FROM task_plans WHERE run=?',(run['id'],))
+        if stored:
+            saved_plan = json.loads(stored[0]['plan'])
+            for item in saved_plan.get('items', []):
+                item.pop('analysis', None)
+            plan = Plan.model_validate(saved_plan)
+        else:
+            candidates=await asyncio.to_thread(self.repo.candidates, run['session'], run['input'])
+            plan=await self.plan(run,candidates,install=self.repo.install)
+            yield 'task.plan',plan.model_dump()
+            # Surface the requirements patches that actually took effect: the plan
+            # only carries intent, the step rows carry the applied revisions.
+            for row in self.store.query('SELECT key,task,base_revision,applied_revision,task_patch FROM task_steps WHERE run=? ORDER BY rowid',(run['id'],)):
+                patch=json.loads(row['task_patch']) if row.get('task_patch') else {}
+                if row['applied_revision'] != row['base_revision']:
+                    yield 'task.revised',{'task_id':row['task'],'key':row['key'],'base_revision':row['base_revision'],'applied_revision':row['applied_revision'],'scope':'persistent'}
+        if plan.kind=='clarify':
+            yield 'assistant.final',{'text':plan.question or '请补充本次要处理的目标。'};return
+        if plan.kind=='chat':
+            async with aclosing(self.engine.execute(run)) as events:
+                async for event in events:yield event
+            return
+        steps=self.store.query('SELECT * FROM task_steps WHERE run=? ORDER BY rowid',(run['id'],))
+        results=[]
+        def record(step, text, outcome):
+            scope = json.loads(step['scope'])
+            results.append({
+                'key': step['key'], 'text': text, 'outcome': outcome,
+                'dependencies': [*scope['depends_on'], *(item['step_key'] for item in scope['step_spec']['wait_for'])],
+            })
+
+        delivered=set()
+        pending=False
+        for step in steps:
+            if step['status'] == 'failed' and run.get('dispatch_work'):
+                raise ValueError(f"工作步骤 {step['key']} 未能交付，请查看单元执行结果")
+            if step['status']=='needs_replan':
+                continue
+            if step['status']=='delivered':
+                outcome = json.loads(step['result_json'])['submitted']['step_outcome']
+                record(step, step['result'], outcome)
+                if outcome=='completed':
+                    delivered.add(step['key'])
+                continue
+            gates=self.store.query('SELECT state FROM task_step_waits WHERE run=? AND consumer=?',(run['id'],step['key']))
+            if any(g['state']=='needs_replan' for g in gates):
+                with self.store.tx() as c:
+                    c.execute("UPDATE task_steps SET status='needs_replan' WHERE run=? AND key=?",(run['id'],step['key']))
+                record(step, '验收未通过或已失效，请按反馈修改后继续。', 'blocked')
+                yield 'task.needs_replan',{'key':step['key'],'task_id':step['task']}
+                continue
+            if any(g['state']=='pending' for g in gates) or set(json.loads(step['scope'])['depends_on'])-delivered:
+                pending=True
+                continue
+            task_revision=self.store.query('SELECT revision FROM tasks WHERE id=?',(step['task'],))[0]['revision']
+            if task_revision != step['applied_revision']:
+                raise ValueError('任务要求已修改，当前步骤需要重新规划')
+            if run.get('dispatch_work'):
+                proposal = json.loads(step['scope']).get('work_proposal')
+                work.start_step(self.store, run, step, WorkProposal.model_validate(proposal) if proposal else None)
+                return
+            scoped = self._scope(run, step)
+            if step['status']!='waiting':scoped.pop('decision',None)
+            if step['status']=='waiting':
+                if not scoped.get('decision'):
+                    raise ValueError('任务仍在等待审批，缺少恢复决定')
+                yield 'task.resumed',{'task_id':step['task'],'key':step['key'],'reason':'approval'}
+            elif step['status']=='interrupted':
+                yield 'task.resumed',{'task_id':step['task'],'key':step['key'],'reason':'interrupted'}
+            else:
+                yield 'task.started',{'task_id':step['task'],'key':step['key']}
+            submission=None
+            approval=None
+            try:
+                async with aclosing(self.engine.execute(scoped)) as events:
+                    async for kind,payload in events:
+                        if kind=='step.submitted':
+                            submission=FinishStep.model_validate(payload)
+                            continue
+                        if kind=='assistant.final':continue
+                        if kind=='approval.requested':
+                            approval=dict(payload,task_id=step['task'])
+                            break
+                        yield kind,dict(payload,task_id=step['task'])
+                if approval is None:
+                    if submission is None:
+                        raise ValueError('Missing structured step result')
+                    evidence,verdicts=assess(self.store,run,step,submission)
+                    status=self.repo.deliver(run,step,submission,evidence,verdicts)
+            except asyncio.CancelledError:
+                with self.store.tx() as c:c.execute("UPDATE task_steps SET status='interrupted' WHERE run=? AND key=?",(run['id'],step['key']))
+                yield 'task.interrupted',{'task_id':step['task'],'key':step['key'],'reason':'cancelled'}
+                raise
+            except Exception as exc:
+                with self.store.tx() as c:c.execute("UPDATE task_steps SET status='failed' WHERE run=? AND key=?",(run['id'],step['key']))
+                yield 'task.failed',{'task_id':step['task'],'key':step['key'],'reason':str(exc)[:1000]}
+                raise
+            if approval is not None:
+                # Graph/checkpoint teardown is complete before publishing the pause.
+                with self.store.tx() as c:
+                    c.execute("UPDATE task_steps SET status='waiting' WHERE run=? AND key=?",(run['id'],step['key']))
+                yield 'approval.requested',approval
+                return
+            record(step, submission.final_text, submission.step_outcome)
+            if submission.step_outcome=='completed':
+                delivered.add(step['key'])
+            yield 'task.delivered',{'task_id':step['task'],'key':step['key'],'text':submission.final_text,
+                                    'step_outcome':submission.step_outcome,'status':status}
+        if pending:
+            yield 'task.awaiting_review',{}
+            return
+        model_factory = getattr(self.engine, 'model_factory', None)
+        if hasattr(self.engine, 'session_model'):
+            model_factory = lambda: self.engine.session_model(run['session'])
+        if model_factory and needs_composition(run['input'], results):
+            def emit(kind, payload):
+                self.store.emit(run['session'], run['id'], kind, payload)
+            text = await compose_reply(model_factory, run, results, emit)
+        else:
+            text = fallback_reply(results)
+        yield 'assistant.final', {'text': text}
+
+    def _scope(self, run, step):
+        scope = json.loads(step['scope'])
+        groups = scope.get('allowed_tool_groups')
+        locations = [*scope.get('input_locations', []), scope.get('output_target')]
+        interaction_locations = []
+        if any(locations):
+            recent = self.store.query(
+                """SELECT role,content FROM messages WHERE session=? AND
+                   rowid < (SELECT rowid FROM messages WHERE id=?) ORDER BY rowid DESC LIMIT 6""",
+                (run['session'], step['source_message_id']),
+            )
+            user_texts = [run['input'], *(row['content'] for row in recent if row['role'] == 'user')]
+            interaction_locations = [item for item in locations if item and item['intent'].strip()
+                                     and any(item['intent'] in user_text for user_text in user_texts)]
+        return dict(run, allowed_tool_groups=groups, interaction_locations=interaction_locations,
+                    step_key=step['key'],
+                    task_step_id=step['key'], task_id=step['task'],
+                    thread_id=run['id']+':'+step['key'], task_context=self.context.build(run, step))
+
+    async def execute_unit(self, run):
+        step = self.store.query('SELECT * FROM task_steps WHERE run=? AND key=?',
+                                (run['id'], run['step_key']))[0]
+        revision = self.store.query('SELECT revision FROM tasks WHERE id=?', (step['task'],))[0]['revision']
+        if revision != step['applied_revision']:
+            raise ValueError('任务要求已修改，当前步骤需要重新规划')
+        if run['submission']:
+            return self._settle_unit(run, step, json.loads(run['submission']))
+        scoped = self._scope(run, step)
+        if run.get('decision'):
+            self.store.emit(run['session'], run['id'], 'task.resumed',
+                            {'task_id': step['task'], 'key': step['key'], 'reason': 'approval',
+                             'unit_id': run['unit_id']})
+        unit = self.store.query('SELECT name,dependencies FROM execution_units WHERE id=?', (run['unit_id'],))[0]
+        if unit['name'] != 'root':
+            groups = scoped['allowed_tool_groups']
+            requested = run['unit_tool_groups']
+            if requested is None:
+                requested = ['project_read']
+            scoped['allowed_tool_groups'] = [name for name in requested if groups is None or name in groups]
+        final = None
+        async with aclosing(self.engine.execute(scoped)) as events:
+            async for kind, payload in events:
+                if kind == 'step.submitted':
+                    final = {'action': 'deliver', 'payload': payload}
+                elif kind == 'execution.boundary':
+                    final = {'action': payload['action'], 'payload': payload}
+                elif kind == 'approval.requested':
+                    final = {'action': 'approval', 'payload': dict(payload, task_id=step['task'])}
+                elif kind != 'assistant.final':
+                    self.store.emit(run['session'], run['id'], kind,
+                                    dict(payload, task_id=step['task'], unit_id=run['unit_id'],
+                                         attempt_id=run['attempt_id']))
+        saved = self.store.query('SELECT submission FROM unit_jobs WHERE unit_id=?', (run['unit_id'],))[0]['submission']
+        if saved:
+            final = json.loads(saved)
+        if final is None:
+            raise ValueError('工作单元未提交产出')
+        self._settle_unit(run, step, final)
+
+    def _settle_unit(self, run, step, final):
+        if final['action'] == 'deliver':
+            submission = FinishStep.model_validate(final['payload'])
+            evidence, verdicts = assess(self.store, run, step, submission)
+            self.repo.deliver(run, step, submission, evidence, verdicts)
+        else:
+            with self.store.tx() as db:
+                work.finish(db, run, final['action'], final['payload'])

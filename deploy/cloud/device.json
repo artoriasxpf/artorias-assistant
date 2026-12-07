@@ -1,0 +1,1 @@
+{"kind":"cloud_storage","location_id":"demo-vm","workspaces":{"demo-project":{"root":"/workspace","access":"write"}},"data":"/device-state","gateway_url":"http://127.0.0.1:8769","token_env":"ARTORIAS_DEVICE_TOKEN"}

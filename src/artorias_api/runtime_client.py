@@ -1,0 +1,81 @@
+"""Synchronous command transport used from FastAPI's threadpool routes."""
+import httpx
+from artorias_shared.identity import credential
+
+from artorias_shared.workspace import ConnectorUnavailable
+
+
+class RuntimeCommandClient:
+    def __init__(self, client: httpx.Client):
+        self.client = client
+
+    def _request(self, method, path, **kwargs):
+        try:
+            user_header = credential.get()
+            response = self.client.request(method, path, **kwargs, headers=(
+                {"X-Artorias-User-Authorization": user_header} if user_header else {}))
+        except httpx.RequestError as error:
+            raise ConnectorUnavailable('Runtime 请求未收到确认') from error
+        if response.is_success:
+            return response.json()
+        if response.status_code in (403, 404, 409, 422):
+            error_type = {403: PermissionError, 404: KeyError}.get(response.status_code, ValueError)
+            raise error_type(response.json().get('detail'))
+        raise ConnectorUnavailable(f'Runtime 服务返回 HTTP {response.status_code}')
+
+    def _post(self, path, body=None):
+        return self._request('POST', path, json=body)
+
+    def sessions(self):
+        return self._request('GET', '/sessions')
+
+    def workspaces(self):
+        return self._request('GET','/workspaces')
+
+    def select_workspace(self, sid, wid):
+        return self._post(f'/sessions/{sid}/workspace',{'workspace_id':wid})
+
+    def workspace(self, sid):
+        return self._request('GET', f'/sessions/{sid}/workspace')
+
+    def changes(self, sid):
+        return self._request('GET',f'/sessions/{sid}/changes')
+
+    def revert_change(self, sid, cid):
+        return self._post(f'/sessions/{sid}/changes/{cid}/revert')
+
+    def change_content(self, sid, cid, version):
+        from artorias_shared.device_channel import unpack
+        return unpack(self._request('GET',f'/sessions/{sid}/changes/{cid}/content/{version}'))
+
+    def timeline(self, sid, before, limit):
+        params = {'limit': limit}
+        if before is not None:
+            params['before'] = before
+        return self._request('GET', f'/sessions/{sid}/timeline', params=params)
+
+    def turn_events(self, sid, rid, after, through, limit):
+        return self._request('GET', f'/sessions/{sid}/timeline/{rid}/events',
+                             params={'after': after, 'through': through, 'limit': limit})
+
+    def events(self, sid, after):
+        return self._request('GET', f'/sessions/{sid}/events', params={'after': after})
+
+    def create_session(self):
+        return self._post('/sessions')
+
+    def submit_message(self, session, text, request_key):
+        return self._post(f'/sessions/{session}/messages', {'text': text, 'request_key': request_key})
+
+    def cancel_run(self, run):
+        return self._post(f'/runs/{run}/cancel')
+
+    def decide(self, run, decision, request_seq=None):
+        return self._post(f'/runs/{run}/decision', {'decision': decision, 'request_seq': request_seq})
+
+    def review(self, session, review_id, decision):
+        return self._post(f'/sessions/{session}/reviews/{review_id}', decision.model_dump())
+
+    def resume_execution(self, sid, step_id, generation, additional_calls, request_key):
+        return self._post(f'/sessions/{sid}/steps/{step_id}/resume',
+                          {'generation': generation, 'additional_calls': additional_calls, 'request_key': request_key})
