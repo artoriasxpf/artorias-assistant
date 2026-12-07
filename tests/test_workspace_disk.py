@@ -1,9 +1,9 @@
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import os
 import pytest
-from artorias_server.storage.sqlite import Store
+from artorias_runtime.storage.sqlite import Store
 from artorias_device.workspace.local_workspace import LocalWorkspace, digest
-from artorias_server.tools.registry import build_tools
+from artorias_runtime.tools.registry import build_tools
 from artorias_device.workspace.export_legacy import export_legacy
 
 

@@ -6,11 +6,11 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from artorias_local_app.bootstrap import create_engine
-from artorias_server.scheduler.service import Scheduler
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks.executor import TaskRuntime
-from artorias_server.tasks.models import Plan
-from artorias_server.workspace.catalog import WorkspaceCatalog
+from artorias_runtime.scheduler.service import Scheduler
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks.executor import TaskRuntime
+from artorias_runtime.tasks.models import Plan
+from artorias_runtime.workspace.catalog import WorkspaceCatalog
 from task_fixtures import finish_message, plan_item
 
 

@@ -5,11 +5,11 @@ from functools import partial
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from artorias_server.storage.sqlite import Store
-from artorias_server.runtime.service import DeepAgentRuntime
-from artorias_server.runtime.checkpoints import SQLiteCheckpointProvider
-from artorias_server.tools.registry import build_tools
-from artorias_server.tools.files import FileToolService
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.agent.service import DeepAgentRuntime
+from artorias_runtime.agent.checkpoints import SQLiteCheckpointProvider
+from artorias_runtime.tools.registry import build_tools
+from artorias_runtime.tools.files import FileToolService
 
 class Model(GenericFakeChatModel):
     def bind_tools(self, tools, **kwargs):
@@ -47,7 +47,7 @@ def test_injected_backends_survive_approval_resume(tmp_path):
     db = Store(tmp_path/'app.sqlite');sid = db.session()
     db.submit(sid, 'run script', 'one');run = db.claim()
     from artorias_local_app.bootstrap import create_workspace
-    from artorias_server.tools.execution_service import ExecutionService
+    from artorias_runtime.tools.execution_service import ExecutionService
     from task_fixtures import InPlaceRunner
 
     ws = create_workspace(db, sid, run['id'])

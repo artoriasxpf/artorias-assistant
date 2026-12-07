@@ -1,0 +1,12 @@
+# Use with compose.yaml and point all runtime processes at one reachable PostgreSQL database.
+x-postgres: &postgres
+  build:
+    args:
+      UV_EXTRA: --extra postgres
+  environment:
+    ARTORIAS_POSTGRES_DSN: ${ARTORIAS_POSTGRES_DSN:?Set the shared PostgreSQL DSN}
+
+services:
+  runtime-a: *postgres
+  runtime-b: *postgres
+  gateway: *postgres

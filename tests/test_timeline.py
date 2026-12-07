@@ -1,7 +1,8 @@
 from fastapi.testclient import TestClient
 
-from artorias_server.api.app import create_http_app
-from artorias_server.storage.sqlite import Store
+from artorias_runtime.application.service import AssistantService
+from artorias_api.app import create_http_app
+from artorias_runtime.storage.sqlite import Store
 
 
 def test_timeline_bootstrap_pages_and_loads_complete_tool_details(tmp_path):
@@ -27,7 +28,7 @@ def test_timeline_bootstrap_pages_and_loads_complete_tool_details(tmp_path):
     store.emit(session, None, 'workspace.selected', {'workspace_id': 'current'})
     other = store.submit(other_session, '其他会话', 'other')
 
-    with TestClient(create_http_app(tmp_path, store)) as client:
+    with TestClient(create_http_app(tmp_path, store, AssistantService(store))) as client:
         headers = {'x-artorias-token': client.get('/bootstrap').json()['token']}
         base = f'/api/sessions/{session}/timeline'
         initial = client.get(base, headers=headers).json()
@@ -57,7 +58,7 @@ def test_timeline_bootstrap_pages_and_loads_complete_tool_details(tmp_path):
 
 
 def test_timeline_restores_only_in_flight_model_output(tmp_path):
-    from artorias_server.sse.timeline import page
+    from artorias_runtime.storage.timeline import page
 
     store = Store(tmp_path / 'app.sqlite')
     session = store.session()
@@ -76,7 +77,7 @@ def test_timeline_restores_only_in_flight_model_output(tmp_path):
 
 
 def test_timeline_restores_archived_work_plan_once(tmp_path):
-    from artorias_server.sse.timeline import page, process_page
+    from artorias_runtime.storage.timeline import page, process_page
 
     store = Store(tmp_path / 'app.sqlite')
     session = store.session()

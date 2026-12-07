@@ -3,11 +3,11 @@ import json
 
 import httpx
 import pytest
-from artorias_server.model_provider.settings import ModelSettings
-from artorias_server.model_provider.factory import create_model
-from artorias_server.model_provider.metadata import ModelMetadata, ModelMetadataError, ModelMetadataRepository
-from artorias_server.storage.sqlite import Store
-from artorias_server.runtime.service import text_content
+from artorias_runtime.model_provider.settings import ModelSettings
+from artorias_runtime.model_provider.factory import create_model
+from artorias_runtime.model_provider.metadata import ModelMetadata, ModelMetadataError, ModelMetadataRepository
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.agent.service import text_content
 
 def provider_fixture(settings, tmp_path):
     store = Store(tmp_path / 'models.sqlite')
@@ -41,7 +41,7 @@ def test_anthropic_blocks():
 def test_deepseek_round_trips_streamed_reasoning_after_tool_call():
     from deepagents import create_deep_agent
     from langchain_core.tools import tool
-    from artorias_server.model_provider.deepseek import DeepSeekChatModel
+    from artorias_runtime.model_provider.deepseek import DeepSeekChatModel
 
     @tool
     def lookup() -> str:
@@ -91,7 +91,7 @@ def test_deepseek_round_trips_streamed_reasoning_after_tool_call():
 
 def test_deepseek_budget_compaction_does_not_invent_assistant_turns(tmp_path):
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-    from artorias_server.runtime.budget import _fit_messages, _size
+    from artorias_runtime.agent.budget import _fit_messages, _size
 
     def tool_batch(call_id, argument, reasoning):
         return [
@@ -121,7 +121,7 @@ def test_deepseek_budget_compaction_does_not_invent_assistant_turns(tmp_path):
 
 def test_request_budget_preserves_pending_batch_with_newer_tool_result():
     from langchain_core.messages import AIMessage, ToolMessage
-    from artorias_server.runtime.budget import PRESERVE_TOOL_RESULT, _fit_messages, _size
+    from artorias_runtime.agent.budget import PRESERVE_TOOL_RESULT, _fit_messages, _size
 
     def exchange(call_id, tool_name, content, *, protected=False):
         return [
@@ -149,9 +149,9 @@ def test_request_budget_preserves_pending_batch_with_newer_tool_result():
 ])
 def test_structured_provider_wire_payload(monkeypatch, tmp_path, provider, name, model_name, expected_mode):
     from langchain_core.messages import AIMessage, HumanMessage
-    from artorias_server.model_provider.structured import prepare_structured
-    from artorias_server.tasks.models import Plan
-    from artorias_server.tools.schemas.step import FinishStep
+    from artorias_runtime.model_provider.structured import prepare_structured
+    from artorias_runtime.tasks.models import Plan
+    from artorias_runtime.tools.schemas.step import FinishStep
 
     monkeypatch.delenv('ARTORIAS_STRUCTURED_OUTPUT_MODE', raising=False)
     endpoints = {'openai': 'https://api.openai.com/v1', 'anthropic': 'https://api.anthropic.com',
@@ -196,8 +196,8 @@ def test_structured_provider_wire_payload(monkeypatch, tmp_path, provider, name,
 
 def test_structured_provider_returns_decoded_data_for_caller_validation():
     from langchain_core.messages import AIMessage
-    from artorias_server.model_provider.structured import prepare_structured
-    from artorias_server.tasks.models import Plan
+    from artorias_runtime.model_provider.structured import prepare_structured
+    from artorias_runtime.tasks.models import Plan
 
     class Model:
         structured_output_mode = 'json_object'
@@ -219,7 +219,7 @@ def test_structured_provider_returns_decoded_data_for_caller_validation():
 
 def test_output_budget_matches_anthropic_request_and_reserves_input(tmp_path):
     from langchain_core.messages import HumanMessage
-    from artorias_server.runtime.compaction import usage
+    from artorias_runtime.agent.compaction import usage
 
     store = Store(tmp_path / 'catalog.sqlite')
     settings = ModelSettings('anthropic', 'unlisted-test-model', 'offline-key')
@@ -245,7 +245,7 @@ def test_structured_provider_records_redacted_error_message(caplog):
     from openai import UnprocessableEntityError
     from pydantic import SecretStr
 
-    from artorias_server.model_provider.structured import StructuredOutputError, prepare_structured
+    from artorias_runtime.model_provider.structured import StructuredOutputError, prepare_structured
 
     class Model:
         openai_api_key = SecretStr('configured-secret')

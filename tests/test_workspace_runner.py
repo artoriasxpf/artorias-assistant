@@ -10,12 +10,12 @@ from artorias_device.tools.workspace_runner import WorkspaceRunner
 from artorias_device.tools.shell import ShellExecutor, SeatbeltSandbox
 from artorias_local_app.bootstrap import create_workspace
 from artorias_local_app.runner import create_runner_app
-from artorias_server.storage.sqlite import Store
-from artorias_server.tools.execution_service import ExecutionService
-from artorias_server.tools.registry import build_tools
-from artorias_server.workspace.catalog import WorkspaceCatalog
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tools.execution_service import ExecutionService
+from artorias_runtime.tools.registry import build_tools
+from artorias_runtime.workspace.catalog import WorkspaceCatalog
 from artorias_shared.execution.workspace import WorkspaceJob
-import artorias_server.tools.registry as registry
+import artorias_runtime.tools.registry as registry
 
 
 class FakeSandbox:
@@ -34,6 +34,10 @@ def job(request, suffix='a'):
 
 
 def make_runtime(tmp_path, monkeypatch, *, external_access=True):
+    # Simulate the macOS runner for policy tests, without changing Python's global platform.
+    from types import SimpleNamespace
+    from artorias_device.tools import workspace_runner
+    monkeypatch.setattr(workspace_runner, 'sys', SimpleNamespace(platform='darwin', executable=sys.executable))
     project = tmp_path / 'project'
     project.mkdir()
     (project / 'data.txt').write_text('before')
@@ -49,6 +53,7 @@ def make_runtime(tmp_path, monkeypatch, *, external_access=True):
         tmp_path / 'runner', lambda _: project,
         external_access=(lambda root, access: catalog._safe_root(str(root))) if external_access else None,
     )
+    runner.sandbox = 'seatbelt'
     runner.shell = ShellExecutor(FakeSandbox())
     service = ExecutionService(data, store,
                                runners={('device_fs', catalog.device_id): runner})
@@ -68,6 +73,7 @@ def test_runner_transport_approval_and_replay(tmp_path):
     project = tmp_path / 'project'
     project.mkdir()
     runner = WorkspaceRunner(tmp_path / 'state', lambda _: project)
+    runner.sandbox = 'seatbelt'
     runner.shell = ShellExecutor(FakeSandbox())
     calls = []
 
@@ -149,7 +155,7 @@ def test_shell_requires_explicit_enable(tmp_path, monkeypatch):
 
 def test_runtime_execution_schema_only_accepts_in_place_parameters():
     from pydantic import ValidationError
-    from artorias_server.tools.schemas.execution import CommandArguments, RunPythonArguments
+    from artorias_runtime.tools.schemas.execution import CommandArguments, RunPythonArguments
 
     command = CommandArguments.model_validate({'tool_call_id': 'test', 'command': 'echo hi'})
     assert command.to_request().mode == 'workspace_ro'
@@ -233,7 +239,7 @@ def test_execution_approval_uses_runner_scope(tmp_path, monkeypatch):
 
 
 def test_remote_runtime_starts_without_device_filesystem(tmp_path, monkeypatch):
-    from artorias_server.remote_app import create_app
+    from artorias_cloud_app.remote_app import create_app
     routes = tmp_path / 'routes.json'
     routes.write_text(json.dumps([dict(kind='device_fs', location_id='mac',
                                        url='http://127.0.0.1:18766', token_env='TEST_RUNNER_TOKEN')]))

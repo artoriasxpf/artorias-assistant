@@ -4,13 +4,13 @@ import json
 
 import pytest
 
-from artorias_server.scheduler.service import Scheduler
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks.executor import TaskRuntime
-from artorias_server.tasks.models import Claim, Wait, LocalReview
-from artorias_server.tasks.reviews import Decision, decide
+from artorias_runtime.scheduler.service import Scheduler
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks.executor import TaskRuntime
+from artorias_runtime.tasks.models import Claim, Wait, LocalReview
+from artorias_runtime.tasks.reviews import Decision, decide
 from task_fixtures import plan_item, submission, user_rule
-from artorias_server.tasks.models import Plan
+from artorias_runtime.tasks.models import Plan
 
 
 def review_run(tmp_path):
@@ -99,11 +99,12 @@ def test_cancel_deactivates_pending_review(tmp_path):
 
 def test_final_review_http_and_evidence(tmp_path):
     from fastapi.testclient import TestClient
-    from artorias_server.api.app import create_http_app
+    from artorias_api.app import create_http_app
 
     store, scheduler, run, _, _ = review_run(tmp_path)
     sid = run["session"]
-    app = create_http_app(tmp_path, store, scheduler)
+    from artorias_runtime.application.service import AssistantService
+    app = create_http_app(tmp_path, store, AssistantService(store, scheduler, scheduler.runtime.repo.search))
     with TestClient(app) as client:
         headers = {"x-artorias-token": client.get("/bootstrap").json()["token"]}
         inbox = client.get(f"/api/sessions/{sid}/reviews", headers=headers).json()
@@ -143,8 +144,8 @@ def test_final_review_http_and_evidence(tmp_path):
     [("met", "needs_review"), ("partial", "open"), ("unmet", "open")],
 )
 def test_self_assessment_updates_task(tmp_path, claim, expected):
-    from artorias_server.tasks.verification import assess
-    from artorias_server.tasks.models import Criterion, FinishStep
+    from artorias_runtime.tasks.verification import assess
+    from artorias_runtime.tasks.models import Criterion, FinishStep
 
     store = Store(tmp_path / "app.sqlite")
     sid = store.session()
@@ -172,7 +173,7 @@ def test_self_assessment_updates_task(tmp_path, claim, expected):
 
 def test_planner_rejects_program_verification():
     from pydantic import ValidationError
-    from artorias_server.tasks.models import Criterion
+    from artorias_runtime.tasks.models import Criterion
 
     with pytest.raises(ValidationError):
         Criterion(text="发布文件", verification={"method": "program", "rule": "published"})
@@ -181,10 +182,10 @@ def test_planner_rejects_program_verification():
 def test_finish_step_can_reference_only_its_own_execution_receipt(tmp_path):
     import json
     import pytest
-    from artorias_server.storage.executions import ExecutionRepository
-    from artorias_server.storage.sqlite import Store
-    from artorias_server.tasks.models import FinishStep
-    from artorias_server.tasks.verification import resolve
+    from artorias_runtime.storage.executions import ExecutionRepository
+    from artorias_runtime.storage.sqlite import Store
+    from artorias_runtime.tasks.models import FinishStep
+    from artorias_runtime.tasks.verification import resolve
 
     store = Store(tmp_path / "app.sqlite")
     executions = ExecutionRepository(store)
@@ -214,9 +215,9 @@ def test_finish_step_can_reference_only_its_own_execution_receipt(tmp_path):
 def test_finish_step_can_cite_file_evidence_without_deliveries(tmp_path):
     from hashlib import sha256
 
-    from artorias_server.storage.executions import ExecutionRepository
-    from artorias_server.tasks.verification import resolve
-    from artorias_server.tools.schemas.step import FinishStep
+    from artorias_runtime.storage.executions import ExecutionRepository
+    from artorias_runtime.tasks.verification import resolve
+    from artorias_runtime.tools.schemas.step import FinishStep
 
     store = Store(tmp_path / "app.sqlite")
     executions = ExecutionRepository(store)
@@ -254,7 +255,7 @@ def test_finish_step_can_cite_file_evidence_without_deliveries(tmp_path):
     evidence, _, _ = resolve(store, run, step, submission)
     assert not submission.deliveries
     assert evidence["change"]["version"] == evidence[aid]["version"] == version
-    from artorias_server.tasks.verification import available_evidence
+    from artorias_runtime.tasks.verification import available_evidence
     assert available_evidence(store, run, "task", "sibling") == [{"ref": "response", "type": "response"}]
 
     assert evidence[aid]["change_id"] == "change"

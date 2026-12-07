@@ -3,11 +3,11 @@ from task_fixtures import plan_item, deliver
 import asyncio
 import json
 import pytest
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks.repository import TaskRepository
-from artorias_server.tasks.models import Plan, Item, RequirementPatch, RequirementOperation
-from artorias_server.tasks.context import ContextBuilder
-from artorias_server.tasks.results import result_tool
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks.repository import TaskRepository
+from artorias_runtime.tasks.models import Plan, Item, RequirementPatch, RequirementOperation
+from artorias_runtime.tasks.context import ContextBuilder
+from artorias_runtime.tasks.results import result_tool
 
 
 def setup(tmp_path):
@@ -84,7 +84,7 @@ def test_stale_and_invalid_patch_atomicity(tmp_path):
 ])
 def test_model_plan_binds_revision_from_candidates(tmp_path, monkeypatch, patch):
     from langchain_core.messages import AIMessage
-    from artorias_server.tasks import planner
+    from artorias_runtime.tasks import planner
 
     store, repo, sid, first = setup(tmp_path)
     previous, _, _ = change(store, repo, sid, first['task'])
@@ -119,7 +119,7 @@ def test_model_plan_binds_revision_from_candidates(tmp_path, monkeypatch, patch)
 
 
 def test_remove_preserves_unmentioned(tmp_path):
-    from artorias_server.tasks.requirements import apply_patch
+    from artorias_runtime.tasks.requirements import apply_patch
     source={'goal':'g','constraints':{'a':'x','b':'y'},'criteria':{}}
     patch=RequirementPatch(operations=[RequirementOperation(op='remove',field='constraints',id='a',evidence='删除x')])
     assert apply_patch(source,patch,'删除x')[0]['constraints']=={'b':'y'}

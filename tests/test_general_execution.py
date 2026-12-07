@@ -6,11 +6,11 @@ from langchain_core.messages import AIMessage
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
 from artorias_local_app.bootstrap import create_engine
-from artorias_server.scheduler.service import Scheduler
-from artorias_server.tasks.executor import TaskRuntime
-from artorias_server.tasks.models import Plan
+from artorias_runtime.scheduler.service import Scheduler
+from artorias_runtime.tasks.executor import TaskRuntime
+from artorias_runtime.tasks.models import Plan
 from task_fixtures import plan_item, finish_message, structured_reply
-from artorias_server.storage.sqlite import Store
+from artorias_runtime.storage.sqlite import Store
 
 
 class Model(GenericFakeChatModel):
@@ -64,7 +64,7 @@ def test_dynamic_units(tmp_path):
     assert snapshots[0][1]['output'] == '风险清单'
 
     # Older records can show persisted state without inventing historical snapshots.
-    from artorias_server.sse.timeline import page
+    from artorias_runtime.storage.timeline import page
     session = store.query('SELECT session FROM runs')[0]['session']
     assert not page(store, session, None, 1)['turns'][0]['historical_work']
     with store.tx() as db:
@@ -82,7 +82,7 @@ def test_direct_step_continues_across_three_runs(tmp_path,monkeypatch):
 
 
 def test_initial_proposal(tmp_path):
-    from artorias_server.work.models import WorkProposal
+    from artorias_runtime.work.models import WorkProposal
     proposal = WorkProposal.model_validate(dict(combine='汇总',units=[
         dict(key='first',goal='A',output='A'),
         dict(key='second',goal='B',output='B',depends_on=['first'])]))
@@ -108,7 +108,7 @@ def test_step_budget_parks_without_delivery(tmp_path,monkeypatch):
 
 def test_worker_pool_runs_dag_and_waits_for_all_results(tmp_path, monkeypatch):
     from contextlib import suppress
-    from artorias_server.work import repository as work
+    from artorias_runtime.work import repository as work
     from task_fixtures import submission
 
     monkeypatch.setenv('ARTORIAS_RUNTIME_WORKERS', '2')
@@ -167,7 +167,7 @@ def test_worker_pool_runs_dag_and_waits_for_all_results(tmp_path, monkeypatch):
 
 
 def test_parallel_approvals_target_one_unit_and_survive_restart(tmp_path):
-    from artorias_server.work import repository as work
+    from artorias_runtime.work import repository as work
 
     store = Store(tmp_path/'app.sqlite')
     sid = store.session()
@@ -229,7 +229,7 @@ def test_root_plan_review_uses_file_size_once_across_attempts(tmp_path, monkeypa
     root.mkdir(parents=True)
     (root / 'a.txt').write_text('a' * 97000)
     if external:
-        from artorias_server.workspace.catalog import WorkspaceCatalog
+        from artorias_runtime.workspace.catalog import WorkspaceCatalog
 
         WorkspaceCatalog(Store(data / 'app.sqlite')).grant(str(root), 'read')
     path = str(root / 'a.txt') if external else 'a.txt'

@@ -1,0 +1,86 @@
+name: artorias-split
+include:
+  - ../../services/search/compose.yaml
+
+x-process: &process
+  build:
+    context: ../..
+    dockerfile: deploy/cloud/Dockerfile
+  network_mode: host
+  restart: unless-stopped
+  init: true
+x-runtime: &runtime
+  <<: *process
+  environment:
+    ARTORIAS_DATA: /state
+    ARTORIAS_RUNTIME_TOKEN: ${ARTORIAS_RUNTIME_TOKEN:?}
+    ARTORIAS_GATEWAY_RUNTIME_TOKEN: ${ARTORIAS_GATEWAY_RUNTIME_TOKEN:?}
+    ARTORIAS_GATEWAY_LOCATIONS: '["demo-vm"]'
+    ARTORIAS_RUNNER_ROUTES: /config/runners.json
+    ARTORIAS_USER_IDENTITIES: /config/identities.json
+    ARTORIAS_USER_WORKSPACES: /config/workspaces.json
+    ARTORIAS_RUNTIME_LEASED: "1"
+    ARTORIAS_SEARCH_MODE: remote
+    ARTORIAS_SEARCH_URL: http://127.0.0.1:8766
+    ARTORIAS_SEARCH_TOKEN: ${ARTORIAS_SEARCH_TOKEN:?}
+    ARTORIAS_MODEL_PROVIDER:
+    ARTORIAS_MODEL:
+    DEEPSEEK_API_KEY:
+    OPENAI_API_KEY:
+    ANTHROPIC_API_KEY:
+  volumes:
+    - server-data:/state
+    - ./runners.json:/config/runners.json:ro
+    - ./identities.json:/config/identities.json:ro
+    - ./workspaces.json:/config/workspaces.json:ro
+  depends_on:
+    search:
+      condition: service_healthy
+services:
+  runtime-a:
+    <<: *runtime
+    command: [artorias-server, --factory, artorias_cloud_app.remote_app:create_runtime_app, --port, "8767"]
+  runtime-b:
+    <<: *runtime
+    command: [artorias-server, --factory, artorias_cloud_app.remote_app:create_runtime_app, --port, "8768"]
+  runtime-router:
+    image: nginx:stable-alpine
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+  api:
+    <<: *process
+    command: [artorias-server, --factory, artorias_cloud_app.api:create_app]
+    environment:
+      ARTORIAS_USER_IDENTITIES: /config/identities.json
+      ARTORIAS_RUNTIME_TOKEN: ${ARTORIAS_RUNTIME_TOKEN:?}
+      ARTORIAS_RUNTIME_URL: http://127.0.0.1:8770
+    volumes:
+      - ./identities.json:/config/identities.json:ro
+  gateway:
+    <<: *process
+    command: [artorias-server, --factory, artorias_device_gateway.app:create_app, --port, "8769"]
+    environment:
+      ARTORIAS_DATA: /state
+      ARTORIAS_GATEWAY_ROUTES: /config/gateway.json
+      ARTORIAS_GATEWAY_RUNTIME_TOKEN: ${ARTORIAS_GATEWAY_RUNTIME_TOKEN:?}
+      ARTORIAS_DEVICE_TOKEN: ${ARTORIAS_DEVICE_TOKEN:?}
+    volumes:
+      - server-data:/state
+      - ./gateway.json:/config/gateway.json:ro
+  device:
+    <<: *process
+    command: [artorias-device]
+    profiles: [demo-device]
+    environment:
+      ARTORIAS_RUNNER_CONFIG: /config/device.json
+      ARTORIAS_DEVICE_TOKEN: ${ARTORIAS_DEVICE_TOKEN:?}
+    volumes:
+      - ./device.json:/config/device.json:ro
+      - device-data:/device-state
+      - workspace:/workspace
+volumes:
+  server-data:
+  device-data:
+  workspace:

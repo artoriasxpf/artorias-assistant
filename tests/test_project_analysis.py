@@ -7,8 +7,8 @@ from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
 from artorias_local_app.bootstrap import create_engine, create_workspace
-from artorias_server.storage.sqlite import Store
-from artorias_server.tools.registry import build_tools
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tools.registry import build_tools
 
 
 @pytest.fixture
@@ -172,7 +172,7 @@ def test_replay_24_known_paths_compares_model_rounds(project, tmp_path):
 
 
 def test_managed_cloud_search_uses_bound_workspace(project):
-    from artorias_server.workspace.catalog import WorkspaceCatalog
+    from artorias_runtime.workspace.catalog import WorkspaceCatalog
 
     root, store, _, _, _ = project
     catalog = WorkspaceCatalog(store)
@@ -199,8 +199,8 @@ def test_search_reports_unsupported_endpoint(project):
 
 def test_hidden_inventory_and_search_across_scan_modes(tmp_path, monkeypatch):
     from artorias_local_app.bootstrap import create_workspace
-    from artorias_server.storage.sqlite import Store
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.storage.sqlite import Store
+    from artorias_runtime.tools.registry import build_tools
 
     root = tmp_path / 'project'
     monkeypatch.setenv('ARTORIAS_WORKSPACE', str(root))

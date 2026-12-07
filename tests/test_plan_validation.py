@@ -6,10 +6,10 @@ import pytest
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks import planner
-from artorias_server.tasks.models import GroupedPlan, Plan
-from artorias_server.tasks.repository import TaskRepository
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks import planner
+from artorias_runtime.tasks.models import GroupedPlan, Plan
+from artorias_runtime.tasks.repository import TaskRepository
 from task_fixtures import PlannerModelStub, plan_item
 
 
@@ -124,7 +124,7 @@ def test_repository_reference_retry_rolls_back_and_keeps_provider_output(tmp_pat
 
 
 def test_grouped_plan_recall_and_retry_context(tmp_path):
-    from artorias_server.tasks.context import ContextBuilder
+    from artorias_runtime.tasks.context import ContextBuilder
 
     store = Store(tmp_path / 'grouped.sqlite')
     repo = TaskRepository(store)

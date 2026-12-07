@@ -2,7 +2,7 @@ import sqlite3
 
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import pytest
-from artorias_server.storage.sqlite import Store
+from artorias_runtime.storage.sqlite import Store
 from artorias_device.workspace.local_workspace import LocalWorkspace
 
 def setup(tmp_path):

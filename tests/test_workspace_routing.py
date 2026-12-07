@@ -4,11 +4,11 @@ from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import asyncio
 from pathlib import Path
 import pytest
-from artorias_server.storage.sqlite import Store
-from artorias_server.workspace.catalog import WorkspaceCatalog
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.workspace.catalog import WorkspaceCatalog
 from artorias_local_app.bootstrap import create_workspace as WorkspaceService
-from artorias_server.workspace.connectors import ConnectorUnavailable
-from artorias_server.tasks.service import TaskRepository, Plan, Item
+from artorias_runtime.workspace.connectors import ConnectorUnavailable
+from artorias_runtime.tasks.service import TaskRepository, Plan, Item
 
 
 def setup(tmp_path,monkeypatch):
@@ -95,7 +95,7 @@ def test_connector_unavailable_never_falls_back(tmp_path,monkeypatch):
 
 
 def test_project_move_tool_across_local_workspaces_and_undo(tmp_path, monkeypatch):
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.tools.registry import build_tools
 
     db, sid, cat, local, cloud = setup(tmp_path, monkeypatch)
     archive = cat.register('archive', str(tmp_path / 'archive'))
@@ -225,9 +225,9 @@ def test_real_agent_authorization_resume(tmp_path,monkeypatch,decision):
     import json
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.service import TaskRuntime
-    import artorias_server.runtime.service as runtime
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.service import TaskRuntime
+    import artorias_runtime.agent.service as runtime
     db,sid,cat,local,cloud=setup(tmp_path,monkeypatch)
     outside=tmp_path/'external'
     (outside/'nested').mkdir(parents=True)
@@ -280,7 +280,7 @@ def test_real_agent_authorization_resume(tmp_path,monkeypatch,decision):
 
 
 def test_project_list_directory_targets(tmp_path,monkeypatch):
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.tools.registry import build_tools
 
     db,sid,_,local,_=setup(tmp_path,monkeypatch)
     ws=WorkspaceService(db,sid,'listing-run')
@@ -307,7 +307,7 @@ def test_project_list_directory_targets(tmp_path,monkeypatch):
 
 def test_project_read_paginates_and_rejects_changed_versions(tmp_path, monkeypatch):
     import json
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.tools.registry import build_tools
 
     db,sid,_,local,_=setup(tmp_path,monkeypatch)
     ws=WorkspaceService(db,sid,'paging-run')
@@ -333,7 +333,7 @@ def test_project_read_paginates_and_rejects_changed_versions(tmp_path, monkeypat
 
 def test_project_tree_and_unbounded_directory_list(tmp_path, monkeypatch):
     from pydantic import ValidationError
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.tools.registry import build_tools
 
     db,sid,cat,local,cloud=setup(tmp_path,monkeypatch)
     local_root=Path(local['root'])
@@ -384,8 +384,8 @@ def test_project_tree_and_unbounded_directory_list(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(('decision', 'local_source'), [('approve', False), ('reject', False), ('approve', True)])
 def test_move_tool_requests_only_missing_permissions(tmp_path, monkeypatch, decision, local_source):
-    from artorias_server.permissions import record_decision, tool_call
-    from artorias_server.tools import registry
+    from artorias_runtime.permissions import record_decision, tool_call
+    from artorias_runtime.tools import registry
 
     db, sid, _, local, _ = setup(tmp_path, monkeypatch)
     db.submit(sid, 'move', 'move-approval')
@@ -424,7 +424,7 @@ def test_move_tool_requests_only_missing_permissions(tmp_path, monkeypatch, deci
 
 
 def test_change_plans_and_mkdir(tmp_path, monkeypatch):
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.tools.registry import build_tools
 
     db, sid, catalog, local, _ = setup(tmp_path, monkeypatch)
     ws = WorkspaceService(db, sid)
@@ -468,7 +468,7 @@ def test_change_plans_and_mkdir(tmp_path, monkeypatch):
 
 
 def test_partial_apply_retry_keeps_committed_change_id(tmp_path, monkeypatch):
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.tools.registry import build_tools
 
     db, sid, _, local, _ = setup(tmp_path, monkeypatch)
     ws = WorkspaceService(db, sid)
@@ -503,11 +503,11 @@ def test_partial_apply_retry_keeps_committed_change_id(tmp_path, monkeypatch):
 
 def test_interaction_location_is_step_scoped_and_read_only(tmp_path):
     from artorias_local_app.bootstrap import build_registry
-    from artorias_server.permissions import MissingPermission
-    from artorias_server.tasks.executor import TaskRuntime
-    from artorias_server.tasks.models import Plan
-    from artorias_server.tools.executor import WorkspaceToolExecutor
-    from artorias_server.workspace.factory import WorkspaceFactory
+    from artorias_runtime.permissions import MissingPermission
+    from artorias_runtime.tasks.executor import TaskRuntime
+    from artorias_runtime.tasks.models import Plan
+    from artorias_runtime.tools.executor import WorkspaceToolExecutor
+    from artorias_runtime.workspace.factory import WorkspaceFactory
     from task_fixtures import plan_item
 
     project, external, data = (tmp_path / name for name in ('project', 'external', 'data'))

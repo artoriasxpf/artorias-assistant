@@ -295,13 +295,13 @@ const STEP_STATUSES = {
   succeeded: '成功', success: '成功', completed: '已完成', delivered: '已交付',
   failed: '失败', error: '失败', timed_out: '超时', cancelled: '已取消',
   interrupted: '已中断', rejected: '已拒绝', partial: '部分完成',
-  waiting: '等待继续', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
+  waiting: '等待继续', device_waiting: '等待设备', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
   blocked: '受阻', running: '进行中', pending: '待执行', suspended: '已暂停', unknown: '结果未知',
 };
 const EVENT_STATUSES = {
   'task.started': '进行中', 'task.resumed': '已恢复', 'task.delivered': '已交付',
   'task.failed': '失败', 'task.interrupted': '已中断', 'task.needs_replan': '待重规划',
-  'task.awaiting_review': '等待验收', 'execution.pause': '等待继续',
+  'task.awaiting_review': '等待验收', 'device.waiting': '等待设备', 'device.resumed': '设备已响应', 'execution.pause': '等待继续',
   'work.unit.started': '进行中', 'work.unit.completed': '已完成', 'work.unit.suspended': '已暂停',
   'run.failed': '失败', 'run.cancelled': '已取消', 'run.interrupted': '已中断',
 };
@@ -809,7 +809,7 @@ function renderEvent(event, replay = false) {
 
 const SNAPSHOT_STATES = {
   queued: ['已排队', 'queued'], running: ['处理中', 'running'], waiting: ['等待审批', 'waiting'],
-  work_waiting: ['等待继续', 'waiting'], awaiting_review: ['等待验收'],
+  work_waiting: ['等待继续', 'waiting'], device_waiting: ['等待设备', 'waiting'], awaiting_review: ['等待验收'],
   work_active: ['执行中', 'running'], completed: ['已完成'],
   failed: ['失败'], cancelled: ['已取消'], interrupted: ['已中断'],
 };

@@ -3,7 +3,7 @@ import asyncio
 
 from langchain_core.messages import ToolMessage
 
-from artorias_server.runtime.tool_errors import ToolErrorBoundary
+from artorias_runtime.agent.tool_errors import ToolErrorBoundary
 
 
 class Request:
