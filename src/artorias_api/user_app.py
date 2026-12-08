@@ -1,7 +1,7 @@
 """Authenticated JSON/SSE surface. Each resource lookup includes the caller."""
 import asyncio
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Query, Header
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from artorias_shared.identity import principal, credential
 from artorias_shared.workspace import ConnectorUnavailable
@@ -68,9 +68,35 @@ def user_app(commands, identities, lifespan=None):
 
     @api.get('/api/sessions/{sid}/changes/{cid}/content/{version}')
     def content(sid: str,cid: str,version: str):
-        from fastapi.responses import Response
         return Response(commands.change_content(sid,cid,version),media_type='application/octet-stream',
                         headers={'X-Content-Type-Options':'nosniff'})
+
+    @api.get('/api/sessions/{sid}/files')
+    def files(sid: str):
+        return commands.files(sid)
+
+    @api.get('/api/sessions/{sid}/file')
+    def file(sid: str, path: str):
+        return commands.file(sid, path)
+
+    @api.get('/api/sessions/{sid}/permissions')
+    def permissions(sid: str):
+        return commands.permissions(sid)
+
+    @api.post('/api/sessions/{sid}/permissions/{gid}/revoke')
+    def revoke_permission(sid: str, gid: str):
+        return commands.revoke_permission(sid, gid)
+
+    @api.get('/api/sessions/{sid}/reviews/{rid}/evidence')
+    def review_evidence(sid: str, rid: str):
+        evidence = commands.review_evidence(sid, rid)
+        return Response(evidence['content'], media_type=evidence['media_type'],
+                        headers={'X-Content-Type-Options': 'nosniff'})
+
+    @api.get('/api/sessions/{sid}/executions/{eid}/artifacts/{aid}')
+    def artifact(sid: str, eid: str, aid: str):
+        return Response(commands.artifact(sid, eid, aid), media_type='application/octet-stream',
+                        headers={'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'attachment'})
 
     @api.get('/api/sessions/{sid}/timeline')
     def timeline(sid: str, before: int | None = Query(None, ge=1), limit: int = Query(1, ge=1, le=10)):

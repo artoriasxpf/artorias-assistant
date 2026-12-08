@@ -148,8 +148,21 @@ class DeviceDirectory:
         @router.get('')
         def devices(authorization: str = Header(default='')):
             owner = require_owner(authorization)
-            return self.store.query('SELECT id AS device_id,name FROM cloud_devices WHERE owner=? ORDER BY name,id',
+            rows = self.store.query('SELECT id AS device_id,name FROM cloud_devices WHERE owner=? ORDER BY name,id',
                                     (owner,))
+            workspaces = self.store.query("""SELECT w.id,w.name,ww.access,ww.device_id FROM cloud_device_workspaces ww
+                JOIN workspaces w ON w.id=ww.workspace_id JOIN cloud_devices d ON d.id=ww.device_id
+                WHERE d.owner=? ORDER BY w.name,w.id""", (owner,)) if rows else []
+            by_device = {row['device_id']: [] for row in rows}
+            for workspace in workspaces:
+                by_device[workspace.pop('device_id')].append(workspace)
+            seen = {}
+            if rows and self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_devices'"):
+                seen = {row['location']: row['last_seen'] for row in self.store.query("""SELECT g.location,g.last_seen
+                    FROM gateway_devices g JOIN cloud_devices d ON d.id=g.location WHERE d.owner=?""", (owner,))}
+            cutoff = time.time() - 15
+            return [{**row, 'online': seen.get(row['device_id'], 0) > cutoff, 'workspaces': by_device[row['device_id']]}
+                    for row in rows]
 
         @router.put('/{location}/workspaces/{workspace_id}')
         def publish(location: UUID, workspace_id: UUID, form: WorkspaceRegistration,

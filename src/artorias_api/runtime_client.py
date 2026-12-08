@@ -1,5 +1,6 @@
 """Synchronous command transport used from FastAPI's threadpool routes."""
 import httpx
+from artorias_shared.device_channel import unpack
 from artorias_shared.identity import credential
 
 from artorias_shared.workspace import ConnectorUnavailable
@@ -21,6 +22,12 @@ class RuntimeCommandClient:
         if response.status_code in (403, 404, 409, 422):
             error_type = {403: PermissionError, 404: KeyError}.get(response.status_code, ValueError)
             raise error_type(response.json().get('detail'))
+        if response.status_code == 503:
+            try:
+                detail = response.json().get('detail')
+            except (ValueError, AttributeError):
+                detail = None
+            raise ConnectorUnavailable(detail or 'Runtime 暂不可用')
         raise ConnectorUnavailable(f'Runtime 服务返回 HTTP {response.status_code}')
 
     def _post(self, path, body=None):
@@ -45,8 +52,25 @@ class RuntimeCommandClient:
         return self._post(f'/sessions/{sid}/changes/{cid}/revert')
 
     def change_content(self, sid, cid, version):
-        from artorias_shared.device_channel import unpack
         return unpack(self._request('GET',f'/sessions/{sid}/changes/{cid}/content/{version}'))
+
+    def files(self, sid):
+        return self._request('GET', f'/sessions/{sid}/files')
+
+    def file(self, sid, path):
+        return self._request('GET', f'/sessions/{sid}/file', params={'path': path})
+
+    def permissions(self, sid):
+        return self._request('GET', f'/sessions/{sid}/permissions')
+
+    def revoke_permission(self, sid, gid):
+        return self._post(f'/sessions/{sid}/permissions/{gid}/revoke')
+
+    def review_evidence(self, sid, rid):
+        return unpack(self._request('GET', f'/sessions/{sid}/reviews/{rid}/evidence'))
+
+    def artifact(self, sid, eid, aid):
+        return unpack(self._request('GET', f'/sessions/{sid}/executions/{eid}/artifacts/{aid}'))
 
     def timeline(self, sid, before, limit):
         params = {'limit': limit}

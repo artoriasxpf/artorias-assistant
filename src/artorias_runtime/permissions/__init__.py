@@ -49,6 +49,21 @@ class Permissions:
                 );
             """)
 
+    def active_grants(self, session):
+        return self.store.query(
+            'SELECT * FROM permission_grants WHERE session_id=? AND revoked_at IS NULL ORDER BY created_at',
+            (session,),
+        )
+
+    def revoke(self, session, grant_id):
+        with self.store.tx() as db:
+            updated = db.execute(
+                """UPDATE permission_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                   WHERE id=? AND session_id=? AND revoked_at IS NULL""",
+                (grant_id, session),
+            )
+            return {'revoked': bool(updated.rowcount)}
+
     def matching(self, session, resource):
         candidates = self.store.query(
             """SELECT * FROM permission_grants WHERE session_id=? AND location_id=?

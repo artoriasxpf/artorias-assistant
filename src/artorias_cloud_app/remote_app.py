@@ -5,11 +5,10 @@ from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
 
-from .config import cloud_accounts, data_directory, gateway_runtime_token, registration_enabled, runtime_token, user_identities
+from .config import cloud_accounts, data_directory, gateway_runtime_token, open_cloud_store, registration_enabled, runtime_token, user_identities
 from artorias_runtime.agent.service import DeepAgentRuntime
 from artorias_runtime.scheduler.ownership import sqlite_scheduler_owner, OwnershipBusy
 from artorias_runtime.scheduler.service import Scheduler
-from artorias_runtime.storage.sqlite import Store
 from artorias_runtime.tasks.executor import TaskRuntime
 from artorias_runtime.tools.execution_service import ExecutionService
 from artorias_runtime.tools.registry import build_tools
@@ -21,13 +20,9 @@ from artorias_runtime.workspace.routing import WorkspaceService
 def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     data = data_directory()
     dsn = os.getenv('ARTORIAS_POSTGRES_DSN')
-    if dsn:
-        from artorias_runtime.storage.postgres.store import PostgresStore
-        if not leased or not multi_user or os.getenv('ARTORIAS_SEARCH_MODE') == 'embedded':
-            raise ValueError('PostgreSQL 运行时需要租约调度、多用户模式及独立 Search')
-        store = PostgresStore(dsn, data/'app.sqlite')
-    else:
-        store = Store(data/'app.sqlite')
+    if dsn and (not leased or not multi_user or os.getenv('ARTORIAS_SEARCH_MODE') == 'embedded'):
+        raise ValueError('PostgreSQL 运行时需要租约调度、多用户模式及独立 Search')
+    store = open_cloud_store(data/'app.sqlite')
     store.bind_identity_mode(multi_user)
     from artorias_device_gateway.app import Mailbox
     from artorias_runtime.workspace.connectors.gateway import GatewayWorkspaceConnector, gateway_registry
@@ -39,13 +34,11 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     mailbox = None
     if registration or os.getenv('ARTORIAS_GATEWAY_LOCATIONS'):
         mailbox = Mailbox(store.path, store=store)
-    if registration or store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"):
-        from artorias_runtime.model_provider.user_credentials import UserModelCredentials
-
-        store.user_model_credentials = UserModelCredentials(store)
     if registration:
+        from artorias_runtime.model_provider.user_credentials import UserModelCredentials
         from .devices import DeviceDirectory
 
+        store.user_model_credentials = UserModelCredentials(store)
         directory = DeviceDirectory(store)
 
     def dynamic_runner(kind, location):
@@ -133,18 +126,17 @@ def create_runtime_app(*, workspace_registry=None):
     from dotenv import load_dotenv
     load_dotenv()
     leased = os.environ.get("ARTORIAS_RUNTIME_LEASED", "0") == "1"
-    identities = user_identities()
     registration = registration_enabled()
+    identities = None if registration else user_identities()
     _, store, commands, lifespan, registry = build_runtime(
         workspace_registry, leased=leased, multi_user=registration or identities is not None,
     )
     before_submit = None
     if registration:
-        identities = cloud_accounts(store, identities)
+        identities = cloud_accounts(store)
 
-        def before_submit(user_id, session):
-            if identities.is_registered(user_id):
-                store.user_model_credentials.model(session)
+        def before_submit(_user_id, session):
+            store.user_model_credentials.model(session)
 
     if identities:
         from artorias_runtime.application.user_sessions import UserCommands

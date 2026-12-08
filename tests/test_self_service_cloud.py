@@ -14,11 +14,7 @@ from langchain_core.messages import AIMessage
 import pytest
 
 from artorias_api.runtime_client import RuntimeCommandClient
-from artorias_api.user_app import user_app
-from artorias_cloud_app import remote_app
-from artorias_cloud_app.accounts import CloudAccounts
-from artorias_cloud_app.devices import DeviceDirectory
-from artorias_cloud_app.model_credentials import credentials_router
+from artorias_cloud_app import api as public_api, remote_app
 from artorias_device import enrollment
 from artorias_local_app import bootstrap, cloud_device
 from artorias_runtime.agent import service as agent
@@ -42,6 +38,8 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
     monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'embedded')
     monkeypatch.setenv('ARTORIAS_RUNTIME_TOKEN', 'r'*32)
     monkeypatch.setenv('ARTORIAS_GATEWAY_RUNTIME_TOKEN', 'g'*32)
+    monkeypatch.setenv('ARTORIAS_USER_IDENTITIES', str(tmp_path/'unused-identities.json'))
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'unused-deployment-key')
 
     plan = {'kind': 'tasks', 'tasks': [{'initial_requirements': {'goal': 'Write a note'},
               'steps': [{'key': 'note', 'step_spec': {'goal': 'Write the note'}}]}]}
@@ -64,8 +62,9 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
     monkeypatch.setattr(planner, 'create_model', model_factory)
     runtime_app = remote_app.create_runtime_app()
     store = Store(state/'app.sqlite')
-    accounts = CloudAccounts(store, 'r'*32)
-    directory = DeviceDirectory(store)
+    assert store.query("SELECT api_key FROM model_provider WHERE id='deepseek'") == [{'api_key': ''}]
+    with store.tx() as db:
+        db.execute("UPDATE model_provider SET api_key='old-provider-key' WHERE id='deepseek'")
     root = tmp_path/'workspace'
     root.mkdir()
 
@@ -75,12 +74,15 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
         'artorias_cloud_app.gateway:create_app', env,
         lambda client: client.get('/routes/probe/presence').status_code == 401,
     ) as (gateway_url, channel):
+        monkeypatch.setenv('ARTORIAS_GATEWAY_URL', gateway_url)
         internal.headers['Authorization'] = 'Bearer ' + 'r'*32
-        app = user_app(RuntimeCommandClient(internal), accounts)
-        app.include_router(accounts.router())
-        app.include_router(directory.router(accounts))
-        app.include_router(credentials_router(store, accounts))
+        monkeypatch.setattr(public_api, 'RuntimeCommandClient', lambda _: RuntimeCommandClient(internal))
+        app = public_api.create_app()
         with TestClient(app) as api, ExitStack() as devices:
+            assert api.get('/bootstrap').json() == {'deployment': 'cloud'}
+            assert 'id="timeline"' in api.get('/').raise_for_status().text
+            assert api.get('/static/diagrams/mermaid.html').status_code == 200
+            assert api.get('/api/sessions', headers={'Authorization': 'Bearer static-key'}).status_code == 401
             def register(username):
                 result = api.post('/api/auth/register', json={
                     'username': username, 'email': f'{username}@example.test', 'password': 'test password',
@@ -88,6 +90,7 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
                 return {'Authorization': 'Bearer ' + result['access_token']}
 
             owner, other = register('alice'), register('bob')
+            assert api.get('/api/auth/me', headers=owner).json()['username'] == 'alice'
             monkeypatch.setattr(enrollment, 'httpx', SimpleNamespace(Client=lambda **_: nullcontext(api)))
             if registration == 'local_web':
                 local, local_headers, location, workspace_id, config = link_local_web(
@@ -118,9 +121,14 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
                     json={'api_key': 'owner-test-provider-key'}).raise_for_status()
             assert api.get('/api/models', headers=other).json() == []
             model = api.get('/api/models', headers=owner).raise_for_status().json()[0]
+            catalog = api.get('/api/providers', headers=owner).raise_for_status().json()
+            assert catalog[0]['configured'] and 'api_key' not in catalog[0]
+            assert api.put(f'/api/sessions/{sid}/model', headers=owner,
+                           json={'model_id': model['model_id'], 'reasoning_level': 'unsupported'}).status_code == 409
             api.put(f'/api/sessions/{sid}/model', headers=owner,
-                    json={'model_id': model['model_id']}).raise_for_status()
-            assert api.get(f'/api/sessions/{sid}/model', headers=owner).json()['model_id'] == model['model_id']
+                    json={'model_id': model['model_id'], 'reasoning_level': 'high'}).raise_for_status()
+            selected_model = api.get(f'/api/sessions/{sid}/model', headers=owner).raise_for_status().json()
+            assert selected_model['selected_model'] == model['model_id'] and selected_model['reasoning_level'] == 'high'
             assert api.get(f'/api/sessions/{sid}/model', headers=other).status_code == 404
             rid = api.post(f'/api/sessions/{sid}/messages', headers=owner,
                            json=message).raise_for_status().json()['id']
@@ -153,6 +161,17 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
             assert run == 'completed', store.events(sid, 0)
             assert (root/'note.txt').is_file(), store.events(sid, 0)
             assert (root/'note.txt').read_text() == 'cloud task'
+            assert api.get('/api/sessions', headers=owner).raise_for_status().json()[0]['title'] == message['text']
+            files = api.get(f'/api/sessions/{sid}/files', headers=owner)
+            assert files.is_success, files.text
+            assert {'path': 'note.txt'} in files.json()
+            assert api.get(f'/api/sessions/{sid}/file', params={'path': 'note.txt'}, headers=owner).json() == {'content': 'cloud task'}
+            assert api.get(f'/api/sessions/{sid}/files', headers=other).status_code == 404
+            assert api.get(f'/api/sessions/{sid}/permissions', headers=owner).raise_for_status().json() == []
+            assert api.get(f'/api/sessions/{sid}/permissions', headers=other).status_code == 404
+            registered = api.get('/api/devices', headers=owner).raise_for_status().json()[0]
+            assert registered['online'] and registered['workspaces'][0]['id'] == workspace_id
+            assert api.get('/api/devices', headers=other).raise_for_status().json() == []
             assert {'device.waiting', 'device.resumed', 'task.delivered', 'assistant.final'} <= {
                 e['kind'] for e in store.events(sid, 0)
             }

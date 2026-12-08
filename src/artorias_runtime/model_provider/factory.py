@@ -41,10 +41,13 @@ def configured_adapter(adapter):
 
 def create_model(settings: ModelSettings | None = None, *, store, session=None):
     rows = []
-    if settings is None:
-        user_credentials = getattr(store, 'user_model_credentials', None)
-        account_row = user_credentials.model(session) if user_credentials is not None and session else None
-        rows = [account_row] if account_row is not None else store.query("""SELECT m.*,p.base_url,p.api_key,s.reasoning_level FROM sessions s
+    user_credentials = getattr(store, 'user_model_credentials', None)
+    if user_credentials is not None:
+        row = user_credentials.model(session)
+        rows = [row]
+        settings = ModelSettings(row['provider'], row['model'], row['api_key'], row['base_url'])
+    elif settings is None:
+        rows = store.query("""SELECT m.*,p.base_url,p.api_key,s.reasoning_level FROM sessions s
             JOIN model_metadata m ON m.model_id=s.selected_model JOIN model_provider p ON p.id=m.provider_id
             WHERE s.id=?""",(session,))
         if not rows:

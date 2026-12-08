@@ -1,4 +1,4 @@
-import { api } from './api.js';
+import { api, isCloud } from './api.js';
 import { syncInlineSelects } from './inline-select.js';
 
 const $ = id => document.getElementById(id);
@@ -7,8 +7,8 @@ export async function showWorkspace(sessionId, current) {
   const workspace = await api(`sessions/${sessionId}/workspace`);
   if (sessionId !== current()) return;
   const button = $('workspace');
-  const location = workspace.kind === 'device_fs' ? '本机' : '云端';
-  button.textContent = `工作空间 · ${location} · ${workspace.root}`;
+  const location = workspace.kind === 'device_fs' ? (isCloud() ? '设备' : '本机') : '云端';
+  button.textContent = `工作空间 · ${location} · ${isCloud() ? workspace.name : workspace.root}`;
   button.title = button.textContent;
   button.disabled = false;
 }
@@ -19,11 +19,26 @@ export function setupWorkspace(current, handle, nativePicker) {
   const local = $('localRoot');
   const manual = $('manualRoot');
   const cloud = $('cloudRoot');
+  const published = $('publishedWorkspace');
   const localInput = nativePicker ? local : manual;
   let spaces, sessionId;
+  let devices = [];
   let busy = false;
+  $('localWorkspaceFields').hidden = isCloud();
+  $('publishedWorkspaceFields').hidden = !isCloud();
 
   function updateDialog() {
+    if (isCloud()) {
+      const selected = spaces.find(item => item.id === published.value);
+      const device = devices.find(item => item.device_id === selected?.location_id);
+      const scope = device?.workspaces.find(item => item.id === selected?.id);
+      $('workspaceHint').textContent = device
+        ? `${device.online ? '设备在线' : '设备离线'} · ${scope?.access === 'write' ? '读写' : '只读'}`
+        : '在本地 Artorias 的「云端账户」连接设备并发布工作空间。';
+      $('saveWorkspace').disabled = busy || !selected;
+      syncInlineSelects();
+      return;
+    }
     const isLocal = kind.value === 'device_fs';
     $('localDirectory').hidden = !isLocal || !nativePicker;
     manual.hidden = !isLocal || nativePicker;
@@ -44,7 +59,7 @@ export function setupWorkspace(current, handle, nativePicker) {
   async function withDialogAction(action) {
     if (busy) return;
     busy = true;
-    const controls = [kind, localInput, cloud, $('pickFolder'), $('closeWorkspace')];
+    const controls = [kind, localInput, cloud, published, $('pickFolder'), $('closeWorkspace')];
     for (const control of controls) control.disabled = true;
     updateDialog();
     showError('');
@@ -61,10 +76,24 @@ export function setupWorkspace(current, handle, nativePicker) {
 
   $('workspace').onclick = handle(async () => {
     const id = current();
-    const [available, selected] = await Promise.all([api('workspaces'), api(`sessions/${id}/workspace`)]);
+    const [available, selected, registered] = await Promise.all([
+      api('workspaces'), api(`sessions/${id}/workspace`), isCloud() ? api('devices') : [],
+    ]);
     if (id !== current() || dialog.open) return;
     sessionId = id;
     spaces = available;
+    if (isCloud()) {
+      devices = registered;
+      published.replaceChildren(...spaces.map(space => {
+        const label = devices.find(item => item.device_id === space.location_id)?.name || '云端';
+        return new Option(`${label} / ${space.name}`, space.id);
+      }));
+      published.value = selected.id;
+      showError('');
+      updateDialog();
+      dialog.showModal();
+      return;
+    }
     local.replaceChildren(new Option('请选择文件夹', ''));
     $('localRoots').replaceChildren();
     $('cloudRoots').replaceChildren();
@@ -84,6 +113,7 @@ export function setupWorkspace(current, handle, nativePicker) {
   });
 
   kind.onchange = local.onchange = manual.oninput = cloud.oninput = updateDialog;
+  published.onchange = updateDialog;
   $('closeWorkspace').onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
   $('pickFolder').onclick = () => withDialogAction(async () => {
@@ -95,18 +125,22 @@ export function setupWorkspace(current, handle, nativePicker) {
   $('workspaceForm').onsubmit = event => {
     event.preventDefault();
     void withDialogAction(async () => {
-      const isLocal = kind.value === 'device_fs';
-      const root = isLocal ? (nativePicker ? local.value : manual.value.trim()) : cloud.value.trim().replace(/^\/+|\/+$/g, '');
-      if (isLocal && !root.startsWith('/')) throw Error('请选择或输入本机绝对路径');
-      if (!root) throw Error('请选择或输入文件夹');
-      const existing = spaces.find(space => space.kind === kind.value && space.root === root);
-      const workspace = existing ?? await api('workspaces', {
-        kind: kind.value, root, persistent: false, name: root.split('/').filter(Boolean).pop() || root,
-      });
-      await api(`sessions/${sessionId}/permissions/workspace`, {
-        workspace_id: workspace.id, access: $('workspaceAccess').value,
-      });
-      await api(`sessions/${sessionId}/workspace`, { workspace_id: workspace.id });
+      let workspaceId = published.value;
+      if (!isCloud()) {
+        const isLocal = kind.value === 'device_fs';
+        const root = isLocal ? (nativePicker ? local.value : manual.value.trim()) : cloud.value.trim().replace(/^\/+|\/+$/g, '');
+        if (isLocal && !root.startsWith('/')) throw Error('请选择或输入本机绝对路径');
+        if (!root) throw Error('请选择或输入文件夹');
+        const existing = spaces.find(space => space.kind === kind.value && space.root === root);
+        const workspace = existing ?? await api('workspaces', {
+          kind: kind.value, root, persistent: false, name: root.split('/').filter(Boolean).pop() || root,
+        });
+        workspaceId = workspace.id;
+        await api(`sessions/${sessionId}/permissions/workspace`, {
+          workspace_id: workspaceId, access: $('workspaceAccess').value,
+        });
+      }
+      await api(`sessions/${sessionId}/workspace`, { workspace_id: workspaceId });
       await showWorkspace(sessionId, current);
       dialog.close();
     });

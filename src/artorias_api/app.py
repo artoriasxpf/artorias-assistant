@@ -1,4 +1,4 @@
-import asyncio, contextlib, hashlib, json, os, secrets
+import asyncio, contextlib, hashlib, os, secrets
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query, Request, HTTPException
@@ -134,17 +134,12 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
 
     @app.get('/api/sessions/{sid}/reviews/{rid}/evidence')
     def review_evidence(sid:str,rid:str):
-        rows=store.query("""SELECT a.evidence_ref,a.evidence_version,s.result,s.result_json
-            FROM task_review_requests r JOIN task_criterion_assessments a ON a.id=r.assessment_id
-            JOIN task_steps s ON s.run=r.run AND s.key=r.step_key WHERE r.session=? AND r.id=?""",(sid,rid))
-        if not rows:
-            raise KeyError(rid)
-        row=rows[0]
+        from artorias_runtime.application.review_evidence import review_delivery
+        row, evidence = review_delivery(store, sid, rid)
         aid=row['evidence_ref']
         if aid=='response':
             from fastapi.responses import PlainTextResponse
             return PlainTextResponse(row['result'],headers={'X-Content-Type-Options':'nosniff'})
-        evidence=json.loads(row['result_json'])['verified_deliveries'][aid]
         if evidence.get('execution_id'):
             return artifact(sid,evidence['execution_id'],aid)
         changes=store.query("""SELECT r.blob_root FROM resource_changes r JOIN changes c ON c.id=r.change_id
@@ -258,7 +253,7 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
     def select_workspace(sid:str,body:dict):
         return catalog.select(sid,body['workspace_id'])
     from artorias_runtime.permissions import Permissions
-    Permissions(store)
+    permissions = Permissions(store)
 
     @app.post('/api/sessions/{sid}/permissions/workspace')
     def allow_session_workspace(sid: str, body: dict):
@@ -289,21 +284,12 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
     @app.get('/api/sessions/{sid}/permissions')
     def session_permissions(sid: str):
         store.require(sid)
-        return store.query(
-            'SELECT * FROM permission_grants WHERE session_id=? AND revoked_at IS NULL ORDER BY created_at',
-            (sid,),
-        )
+        return permissions.active_grants(sid)
 
     @app.post('/api/sessions/{sid}/permissions/{gid}/revoke')
     def revoke_session_permission(sid: str, gid: str):
         store.require(sid)
-        with store.tx() as db:
-            updated = db.execute(
-                """UPDATE permission_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                   WHERE id=? AND session_id=? AND revoked_at IS NULL""",
-                (gid, sid),
-            )
-        return {'revoked': bool(updated.rowcount)}
+        return permissions.revoke(sid, gid)
 
     @app.get('/api/workspace-grants')
     def grants():return store.query('SELECT * FROM workspace_grants')

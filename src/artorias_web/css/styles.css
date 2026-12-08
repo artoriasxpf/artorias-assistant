@@ -32,6 +32,14 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; height: 100dvh; display: grid; grid-template-columns: 248px minmax(0, 1fr); }
+body[data-cloud-auth] > :is(aside, main) { visibility: hidden; }
+#cloudBadge { color: var(--muted); font-size: .72rem; font-weight: 500; }
+#deviceList { padding: 0 var(--gutter) var(--gutter); overflow: auto; min-height: 0; }
+#deviceList .device-entry { padding: 14px 4px; border-bottom: 1px solid var(--line); }
+.device-entry header { display: flex; gap: 12px; align-items: baseline; }
+.device-entry header span { color: var(--muted); }
+.device-entry header .device-online { color: var(--green); }
+.device-entry ul { margin-block: 8px 0; padding-inline-start: 22px; }
 button, select, input, textarea { font: inherit; color: inherit; }
 button, select, input {
   background: var(--surface-2);
@@ -499,6 +507,7 @@ dialog { width: min(520px, calc(100% - 32px)); max-height: 85dvh; background: va
 dialog::backdrop { background: #06070acc; }
 dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
 #workspaceForm { display: grid; gap: 10px; }
+#localWorkspaceFields, #publishedWorkspaceFields { display: grid; gap: 10px; }
 #workspaceForm label { font-size: .85rem; color: var(--muted); }
 .directory-row select { min-width: 0; width: 100%; }
 .directory-row button { flex-shrink: 0; }
@@ -554,9 +563,9 @@ dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
 }
 .tab-rail button[aria-pressed=true] { border-color: var(--line); background: var(--surface); }
 .tab-rail button:not([aria-pressed=true]):hover { border-color: transparent; background: var(--surface); }
-#new, #modelSettings, .session { width: 100%; text-align: left; border: 0; background: transparent; }
-#new:hover, #modelSettings:hover, .session:hover, .session[aria-current=true] { background: var(--surface); }
-#modelSettings[aria-current=page] { border: 1px solid var(--line); background: var(--surface); }
+#new, #settingsMenu button, .session { width: 100%; text-align: left; border: 0; background: transparent; }
+#new:hover, #settingsMenu button:hover, .session:hover, .session[aria-current=true] { background: var(--surface); }
+#settingsMenu button[aria-current=page] { border: 1px solid var(--line); background: var(--surface); }
 #new span { margin-right: 4px; }
 #workspace, #sessionModelButton, #addProvider { border-color: transparent; background: transparent; }
 #workspace, #sessionModelButton { font-size: .85rem; }
@@ -616,6 +625,6 @@ dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
   .tab-rail::after { right: -4px; }
   .tab-rail button { width: 24px; height: 24px; flex-basis: 24px; }
   .tab-rail svg { width: 19px; height: 19px; }
-  #new, #modelSettings, .session { padding-inline: 4px; }
+  #new, #settingsMenu button, .session { padding-inline: 4px; }
   .provider-table { min-width: 430px; }
 }

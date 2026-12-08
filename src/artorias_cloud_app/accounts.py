@@ -6,7 +6,7 @@ import secrets
 import time
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, Header, HTTPException, Response, status
 from pydantic import BaseModel, Field, StringConstraints
 
 from artorias_shared.ids import uid
@@ -34,9 +34,8 @@ def password_digest(password: str, salt: bytes) -> bytes:
 
 
 class CloudAccounts:
-    def __init__(self, store, service_secret: str, legacy=None):
+    def __init__(self, store, service_secret: str):
         self.store = store
-        self.legacy = legacy
         self.signing_key = hmac.digest(service_secret.encode(), b'artorias-cloud-account-v1', 'sha256')
         with store.tx() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS users(
@@ -90,8 +89,6 @@ class CloudAccounts:
         scheme, _, value = header.partition(' ')
         if scheme.lower() != 'bearer':
             return None
-        if not value.startswith('acct1.'):
-            return self.legacy.identify(header) if self.legacy is not None else None
         match = re.fullmatch(r'acct1\.([0-9a-f]{32})\.(\d{1,12})\.([0-9a-f]{16})\.([0-9a-f]{64})', value, re.ASCII)
         if match is None:
             return None
@@ -116,5 +113,13 @@ class CloudAccounts:
         def login(form: Login, response: Response):
             response.headers['Cache-Control'] = 'no-store'
             return self.login(form)
+
+        @router.get('/me')
+        def me(response: Response, authorization: str = Header(default='')):
+            user_id = self.identify(authorization)
+            if user_id is None:
+                raise HTTPException(401, '请登录云端账户')
+            response.headers['Cache-Control'] = 'no-store'
+            return self.store.query('SELECT id,username,email FROM users WHERE id=?', (user_id,))[0]
 
         return router

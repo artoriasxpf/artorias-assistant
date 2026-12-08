@@ -7,6 +7,7 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field
 
 from artorias_shared.reviews import Decision
+from artorias_shared.device_channel import pack
 from artorias_shared.runtime_commands import WorkspaceSelection
 from artorias_shared.runtime_commands import RuntimeCommands
 from artorias_shared.workspace import ConnectorUnavailable
@@ -25,7 +26,7 @@ class Approval(BaseModel):
 class Resume(BaseModel):
     request_key: str = Field(min_length=1, max_length=100)
     generation: int = Field(ge=1)
-    additional_calls: int = Field(gt=0, le=1000)
+    additional_calls: int = Field(ge=0, le=1000)
 
 
 def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identities=None):
@@ -56,7 +57,7 @@ def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identit
             return JSONResponse({'detail': str(error)}, status_code=status)
         return handler
 
-    for error, status in [(KeyError, 404), (PermissionError, 403), (ValueError, 409),
+    for error, status in [(KeyError, 404), (FileNotFoundError, 404), (PermissionError, 403), (ValueError, 409),
                           (ConnectorUnavailable, 503)]:
         app.add_exception_handler(error, error_response(status))
 
@@ -85,8 +86,31 @@ def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identit
 
         @app.get('/sessions/{sid}/changes/{cid}/content/{version}')
         def content(sid: str,cid: str,version: str):
-            from artorias_shared.device_channel import pack
             return pack(commands.change_content(sid,cid,version))
+
+        @app.get('/sessions/{sid}/files')
+        def files(sid: str):
+            return commands.files(sid)
+
+        @app.get('/sessions/{sid}/file')
+        def file(sid: str, path: str):
+            return commands.file(sid, path)
+
+        @app.get('/sessions/{sid}/permissions')
+        def permissions(sid: str):
+            return commands.permissions(sid)
+
+        @app.post('/sessions/{sid}/permissions/{gid}/revoke')
+        def revoke_permission(sid: str, gid: str):
+            return commands.revoke_permission(sid, gid)
+
+        @app.get('/sessions/{sid}/reviews/{rid}/evidence')
+        def review_evidence(sid: str, rid: str):
+            return pack(commands.review_evidence(sid, rid))
+
+        @app.get('/sessions/{sid}/executions/{eid}/artifacts/{aid}')
+        def artifact(sid: str, eid: str, aid: str):
+            return pack(commands.artifact(sid, eid, aid))
 
         @app.get('/sessions/{sid}/timeline')
         def timeline(sid: str, before: int | None = Query(None,ge=1), limit: int = Query(1,ge=1,le=10)):

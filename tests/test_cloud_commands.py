@@ -107,7 +107,8 @@ def test_api_and_runtime_as_separate_processes(tmp_path, registration):
                     ready) as (_, client):
             if registration:
                 assert 'Artorias Cloud' in client.get('/').raise_for_status().text
-                assert client.get('/cloud-assets/js/cloud.js').is_success
+                assert client.get('/static/js/app.js').is_success
+                assert client.get('/bootstrap').json() == {'deployment': 'cloud'}
                 account = client.post('/api/auth/register', json={
                     'username': 'alice', 'email': 'alice@example.com', 'password': 'test password',
                 }).raise_for_status().json()

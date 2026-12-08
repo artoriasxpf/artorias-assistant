@@ -1,4 +1,5 @@
-import { api } from './api.js';
+import { api, isCloud } from './api.js';
+import { renderDevices } from './cloud.js';
 import { syncInlineSelects } from './inline-select.js';
 
 const $ = id => document.getElementById(id);
@@ -42,8 +43,16 @@ const effortLabel = level => level === 'none' ? '关闭思考' : level || '默�
 function findModel(id) {
   return providers.flatMap(p => p.models).find(m => m.model_id === id);
 }
+function canSelect(provider, model) {
+  return !isCloud() || (provider.configured && model.context_window_tokens && model.max_output_tokens
+    && ['json_object', 'json_schema'].includes(model.body_mode));
+}
 function renderSelection() {
   const active = findModel(selection.selected_model) || findModel(selection.default_model);
+  if (isCloud() && !active) {
+    $('sessionModelButton').textContent = '配置会话模型';
+    return;
+  }
   $('sessionModelButton').textContent = (active?.model || selection.default_name || '默认模型')
     + ' · ' + effortLabel(active?.reasoning_levels.includes(selection.reasoning_level) ? selection.reasoning_level : null);
 }
@@ -64,11 +73,17 @@ $('sessionModelButton').onclick = guarded(async () => {
   const id = session;
   await loadSessionModels(id);
   if (id !== session) return;
+  if (isCloud() && !providers.some(p => p.models.some(m => canSelect(p, m)))) {
+    await tab(true);
+    return;
+  }
   editingSession = id;
   const model = $('sessionModel');
   model.replaceChildren(new Option('默认模型' + (selection.default_name ? ' · ' + selection.default_name : ''),''));
-  for (const p of providers) for (const m of p.models) model.add(new Option(p.name+' / '+m.model,m.model_id));
-  model.value = findModel(selection.selected_model) ? selection.selected_model : '';
+  for (const p of providers) for (const m of p.models) {
+    if (canSelect(p, m)) model.add(new Option(p.name+' / '+m.model,m.model_id));
+  }
+  model.value = [...model.options].some(option => option.value === selection.selected_model) ? selection.selected_model : '';
   updateEffort(selection.reasoning_level);
   sessionDialog.showModal();
 });
@@ -81,7 +96,7 @@ $('sessionModelForm').onsubmit = guarded(async () => {
   if (save.disabled) return;
   save.disabled = true;
   try {
-    await api('sessions/'+id+'/model',{model_id:mid,reasoning_level:level});
+    await api('sessions/'+id+'/model',{model_id:mid,reasoning_level:level}, undefined, isCloud() ? 'PUT' : 'POST');
     if (id === session) {
       Object.assign(selection,{selected_model:mid,reasoning_level:level});
       renderSelection();
@@ -91,15 +106,23 @@ $('sessionModelForm').onsubmit = guarded(async () => {
     save.disabled = false;
   }
 });
-function tab(settings) {
+function tab(settings, devices = false) {
   $('catalogPage').hidden = $('settingsMenu').hidden = !settings;
   $('conversation').hidden = $('homeMenu').hidden = settings;
   $('homeTab').setAttribute('aria-pressed',String(!settings));
   $('settingsTab').setAttribute('aria-pressed',String(settings));
-  return refresh();
+  $('settingsTitle').textContent = devices ? '设备与工作空间' : '模型设置';
+  $('providerList').hidden = devices;
+  $('deviceList').hidden = $('refreshDevices').hidden = !devices;
+  $('addProvider').hidden = isCloud();
+  $('modelSettings').setAttribute('aria-current', devices ? 'false' : 'page');
+  $('deviceSettings').setAttribute('aria-current', devices ? 'page' : 'false');
+  return devices ? renderDevices() : refresh();
 }
 $('settingsTab').onclick = $('modelSettings').onclick = guarded(() => tab(true));
 $('homeTab').onclick = guarded(() => tab(false));
+$('deviceSettings').onclick = guarded(() => tab(true, true));
+$('refreshDevices').onclick = guarded(renderDevices);
 function table(headers) {
   const grid = node('table', '');
   const head = grid.createTHead().insertRow();
@@ -175,7 +198,10 @@ function renderList() {
     row.onclick = event => {
       if (!event.target.closest('button') && !window.getSelection()?.toString()) toggle.click();
     };
-    addCells(row,[toggle,p.base_url,p.masked_key || '—',
+    if (isCloud()) {
+      addCells(row, [toggle, p.base_url, p.configured ? '已配置' : '未配置',
+        button(p.configured ? '更新 Key' : '配置 Key', () => openCloudCredential(p))]);
+    } else addCells(row,[toggle,p.base_url,p.masked_key || '—',
       actions(() => openProvider(p), async () => {
         if (!confirm('删除 '+p.name+' 及其全部模型？')) return;
         await api('providers/'+p.id+'/delete',{});
@@ -186,7 +212,8 @@ function renderList() {
     children.className = 'provider-models model-table-scroll';
     const add = button('＋ 添加模型', () => openModel(p,null,false));
     add.className = 'dashed';
-    children.append(add, modelTable(p.models, m => actions(() => openModel(p,m,false), async () => {
+    if (isCloud()) children.append(modelTable(p.models));
+    else children.append(add, modelTable(p.models, m => actions(() => openModel(p,m,false), async () => {
       if (!confirm('删除模型 '+m.model+'？')) return;
       await api('models/'+m.model_id+'/delete',{});
       if (session) await loadSessionModels(session); else await refresh();
@@ -196,6 +223,34 @@ function renderList() {
   }
   list.replaceChildren(grid);
 }
+const credentialForm = $('cloudCredentialForm');
+const credentialDialog = $('cloudCredentialDialog');
+let credentialProvider;
+function openCloudCredential(current) {
+  credentialProvider = current.id;
+  credentialForm.reset();
+  $('cloudCredentialTitle').textContent = current.name + ' API Key';
+  $('cloudCredentialStatus').hidden = true;
+  credentialDialog.showModal();
+}
+credentialForm.onsubmit = async event => {
+  event.preventDefault();
+  const submit = credentialForm.querySelector('[type=submit]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  try {
+    await api('model-providers/' + encodeURIComponent(credentialProvider) + '/credential',
+      { api_key: credentialForm.elements.api_key.value }, undefined, 'PUT');
+    credentialForm.reset();
+    credentialDialog.close();
+    if (session) await loadSessionModels(session); else await refresh();
+  } catch (error) {
+    $('cloudCredentialStatus').textContent = error.message;
+    $('cloudCredentialStatus').hidden = false;
+  } finally {
+    submit.disabled = false;
+  }
+};
 function openProvider(p) {
   provider=p; staged=[]; pf.reset();
   pf.elements.name.value=p?.name || ''; pf.elements.base_url.value=p?.base_url || '';

@@ -139,6 +139,39 @@ def test_final_review_http_and_evidence(tmp_path):
         )
 
 
+def test_cloud_review_http_and_evidence_is_session_scoped(tmp_path):
+    from fastapi.testclient import TestClient
+    from artorias_api.runtime_client import RuntimeCommandClient
+    from artorias_api.user_app import user_app
+    from artorias_cloud_app.accounts import CloudAccounts, Registration
+    from artorias_runtime.application.http import command_app
+    from artorias_runtime.application.service import AssistantService
+    from artorias_runtime.application.user_sessions import UserCommands
+
+    store, scheduler, run, review, _ = review_run(tmp_path)
+    sid = run['session']
+    identities = CloudAccounts(store, 'internal-token')
+
+    def account(name):
+        return identities.register(Registration(username=name, email=f'{name}@example.test', password='test-password'))
+
+    owner, stranger = account('owner'), account('stranger')
+    with store.tx() as db:
+        db.execute('INSERT INTO session_owners(session,principal) VALUES(?,?)', (sid, owner['user']['id']))
+    commands = UserCommands(store, AssistantService(store, scheduler, scheduler.runtime.repo.search))
+    runtime = command_app(commands, 'internal-token', identities=identities)
+    with TestClient(runtime, headers={'Authorization': 'Bearer internal-token'}) as internal:
+        with TestClient(user_app(RuntimeCommandClient(internal), identities)) as api:
+            url = f"/api/sessions/{sid}/reviews/{review.pop('id')}"
+            headers = {'Authorization': 'Bearer ' + owner['access_token']}
+            assert api.get(url+'/evidence', headers={'Authorization': 'Bearer ' + stranger['access_token']}).status_code == 404
+            evidence = api.get(url+'/evidence', headers=headers).raise_for_status()
+            assert evidence.text == 'preview'
+            assert evidence.headers['content-type'].startswith('text/plain')
+            decision = dict(decision='accept', decision_key='cloud-review', **review)
+            assert api.post(url+'/decision', headers=headers, json=decision).raise_for_status().json() == {'state': 'accepted'}
+
+
 @pytest.mark.parametrize(
     "claim,expected",
     [("met", "needs_review"), ("partial", "open"), ("unmet", "open")],

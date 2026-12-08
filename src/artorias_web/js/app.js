@@ -1,7 +1,8 @@
 import { setupInlineSelects } from './inline-select.js';
 import { loadSessionModels } from './model-settings.js';
 import { setupCloudAccount } from './cloud-account.js';
-import { api, bootstrap, headers } from './api.js';
+import { api, bootstrap, headers, isCloud } from './api.js';
+import { setupCloud } from './cloud.js';
 import { watch } from './events.js';
 import { showReplyMarkdown } from './reply-markdown.js';
 import { setupWorkspace, showWorkspace } from './workspace.js';
@@ -33,7 +34,7 @@ const reviews = new Map();
 const toolCards = new Map();
 const workProgress = new Map();
 const TERMINAL = new Set(['run.completed', 'run.failed', 'run.cancelled', 'run.interrupted']);
-const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace)\./;
+const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace|device)\./;
 const EVENT_CARD_TERMINAL = new Set(['run.failed', 'run.cancelled', 'run.interrupted']);
 const TURN_STATES = {
   'message.accepted': '已排队',
@@ -966,7 +967,7 @@ async function selectSession(id) {
   sessionId = id;
   loadSessionModels(id).catch(report);
   input.value = drafts.get(id) || '';
-  localStorage.artoriasSession = id;
+  localStorage[sessionStorageKey] = id;
   streams.clear();
   turns.clear();
   runs.clear();
@@ -1087,13 +1088,19 @@ $('cancel').onclick = handle(async () => {
   const run = activeRun();
   if (run) await api(`runs/${run}/cancel`, {});
 });
+let sessionStorageKey = 'artoriasSession';
 (async () => {
   setupInlineSelects();
   const settings = await bootstrap();
+  if (isCloud()) {
+    const user = await setupCloud();
+    sessionStorageKey = 'artoriasCloudSession:' + user.id;
+  } else {
+    setupCloudAccount();
+  }
   setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
-  setupCloudAccount();
   sessions = await api('sessions');
-  const id = sessions.find(session => session.id === localStorage.artoriasSession)?.id ?? sessions[0]?.id;
+  const id = sessions.find(session => session.id === localStorage[sessionStorageKey])?.id ?? sessions[0]?.id;
   if (id) await selectSession(id);
   else await $('new').onclick();
 })().catch(report);
