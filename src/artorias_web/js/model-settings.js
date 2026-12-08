@@ -1,5 +1,6 @@
 import { api, isCloud } from './api.js';
 import { renderDevices } from './cloud.js';
+import { addCells, table } from './catalog-table.js';
 import { syncInlineSelects } from './inline-select.js';
 
 const $ = id => document.getElementById(id);
@@ -111,10 +112,10 @@ function tab(settings, devices = false) {
   $('conversation').hidden = $('homeMenu').hidden = settings;
   $('homeTab').setAttribute('aria-pressed',String(!settings));
   $('settingsTab').setAttribute('aria-pressed',String(settings));
-  $('settingsTitle').textContent = devices ? '设备与工作空间' : '模型设置';
+  $('settingsTitle').textContent = devices ? '设备管理' : '模型设置';
   $('providerList').hidden = devices;
-  $('deviceList').hidden = $('refreshDevices').hidden = !devices;
-  $('addProvider').hidden = isCloud();
+  $('devicePage').hidden = $('refreshDevices').hidden = !devices;
+  $('addProvider').hidden = isCloud() || devices;
   $('modelSettings').setAttribute('aria-current', devices ? 'false' : 'page');
   $('deviceSettings').setAttribute('aria-current', devices ? 'page' : 'false');
   return devices ? renderDevices() : refresh();
@@ -123,27 +124,11 @@ $('settingsTab').onclick = $('modelSettings').onclick = guarded(() => tab(true))
 $('homeTab').onclick = guarded(() => tab(false));
 $('deviceSettings').onclick = guarded(() => tab(true, true));
 $('refreshDevices').onclick = guarded(renderDevices);
-function table(headers) {
-  const grid = node('table', '');
-  const head = grid.createTHead().insertRow();
-  for (const label of headers) {
-    const cell = node('th', label);
-    cell.scope = 'col';
-    head.append(cell);
-  }
-  return grid;
-}
 const protocols = {
   chat_completions: 'OpenAI Chat Completions',
   responses: 'OpenAI Responses',
   anthropic_messages: 'Anthropic Messages',
 };
-function addCells(row, values) {
-  for (const value of values) {
-    const cell = row.insertCell();
-    cell.append(value instanceof Node ? value : String(value ?? '—'));
-  }
-}
 function actions(edit, remove) {
   const group = node('div', '');
   group.className = 'catalog-actions';

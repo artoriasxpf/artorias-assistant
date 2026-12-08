@@ -6,7 +6,6 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 import httpx
@@ -16,7 +15,7 @@ import pytest
 from artorias_api.runtime_client import RuntimeCommandClient
 from artorias_cloud_app import api as public_api, remote_app
 from artorias_device import enrollment
-from artorias_local_app import bootstrap, cloud_device
+from artorias_local_app import bootstrap, cloud_account
 from artorias_runtime.agent import service as agent
 from artorias_runtime.model_provider.factory import create_model
 from artorias_runtime.storage.sqlite import Store
@@ -94,7 +93,7 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
             monkeypatch.setattr(enrollment, 'httpx', SimpleNamespace(Client=lambda **_: nullcontext(api)))
             if registration == 'local_web':
                 local, local_headers, location, workspace_id, config = link_local_web(
-                    devices, api, owner, gateway_url, root, tmp_path, monkeypatch,
+                    devices, api, gateway_url, root, tmp_path, monkeypatch,
                 )
             else:
                 config = tmp_path/'device.json'
@@ -142,7 +141,7 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
             else:
                 pytest.fail('Cloud runtime did not wait for the disconnected device')
             if registration == 'local_web':
-                assert local.post('/api/cloud-device/start', headers=local_headers).raise_for_status().json()['running']
+                assert local.post('/api/cloud-account/devices/start', headers=local_headers).raise_for_status().json()['running']
                 child = None
             else:
                 child = devices.enter_context(subprocess.Popen(
@@ -179,55 +178,72 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
             assert store.query('SELECT ciphertext FROM user_model_credentials')[0]['ciphertext'] != 'owner-test-provider-key'
 
 
-def link_local_web(devices, cloud, owner, gateway_url, root, tmp_path, monkeypatch):
+def link_local_web(devices, cloud, gateway_url, root, tmp_path, monkeypatch):
     exchanged = []
+    monkeypatch.setenv('ARTORIAS_LOCAL_CLOUD_URL', 'http://127.0.0.1:18765')
+    monkeypatch.setenv('ARTORIAS_LOCAL_GATEWAY_URL', gateway_url)
 
     def forward(request):
-        exchanged.append(json.loads(request.content))
-        result = cloud.request(request.method, request.url.path, json=exchanged[-1])
-        assert result.is_success, result.text
+        body = json.loads(request.content) if request.content else None
+        if request.url.path == '/api/devices/link/exchange':
+            exchanged.append(body)
+        auth = request.headers.get('Authorization')
+        headers = {'Authorization': auth} if auth else {}
+        result = cloud.request(request.method, request.url.path, headers=headers, json=body)
         return httpx.Response(result.status_code, headers=result.headers, content=result.content)
 
-    monkeypatch.setattr(cloud_device, 'httpx', SimpleNamespace(
+    monkeypatch.setattr(cloud_account, 'httpx', SimpleNamespace(
         AsyncClient=lambda **options: httpx.AsyncClient(**options, transport=httpx.MockTransport(forward)),
-        HTTPStatusError=httpx.HTTPStatusError, RequestError=httpx.RequestError, HTTPError=httpx.HTTPError,
+        RequestError=httpx.RequestError,
     ))
     local_data = tmp_path/'local'
     local_app = bootstrap.create_app(data=local_data, runtime_factory=lambda *_: object())
     local = devices.enter_context(TestClient(local_app, base_url='http://127.0.0.1:8765'))
-    path = '/api/cloud-device'
+    path = '/api/cloud-account'
     assert local.get(path).status_code == 401
     headers = {'x-artorias-token': local.get('/bootstrap').json()['token']}
     assert local.get('/api/sessions', headers=headers).raise_for_status().json() == []
     assert local.get(path, headers=headers).raise_for_status().json()['user'] is None
-
-    def authorize():
-        result = local.post(path+'/begin', headers=headers, json={
-            'api_url': 'http://127.0.0.1:18765', 'gateway_url': gateway_url,
-        }).raise_for_status().json()
-        query = parse_qs(urlsplit(result['url']).query)
-        assert query['device_link_origin'] == ['http://127.0.0.1:8765']
-        ticket = cloud.post('/api/devices/link', headers=owner, json={
-            'challenge': query['device_link_challenge'][0],
-        }).raise_for_status().json()['ticket']
-        return {'state': result['state'], 'ticket': ticket}
-
-    form = authorize()
-    assert local.post(path+'/complete', headers=headers, json={**form, 'state': 'z'*32}).status_code == 409
-    assert cloud.post('/api/devices/link/exchange', json={
-        'ticket': form['ticket'], 'verifier': 'z'*43, 'name': 'wrong verifier',
+    assert local.get(path+'/devices', headers=headers).status_code == 401
+    assert local.post(path+'/devices/bind', headers=headers).status_code == 401
+    registered = local.post(path+'/register', headers=headers, json={
+        'username': 'local-register', 'email': 'local-register@example.test', 'password': 'test password',
+    }).raise_for_status()
+    assert registered.json()['user']['username'] == 'local-register'
+    assert 'access_token' not in registered.json() and cloud_account.COOKIE not in local.cookies
+    assert local.get(path, headers=headers).json()['user'] is None
+    assert local.post(path+'/login', headers=headers, json={
+        'identifier': 'alice@example.test', 'password': 'wrong',
     }).status_code == 401
-    result = local.post(path+'/complete', headers=headers, json=form).raise_for_status().json()
-    assert result['user']['username'] == 'alice' and result['running']
-    assert 'device_token' not in result
+
+    def login(identifier='alice@example.test'):
+        response = local.post(path+'/login', headers=headers, json={
+            'identifier': identifier, 'password': 'test password',
+        }).raise_for_status()
+        assert 'HttpOnly' in response.headers['set-cookie']
+        assert 'access_token' not in response.json()
+        return response.json()['user']
+
+    assert login()['username'] == 'alice'
+    assert local.get(path, headers=headers).json()['user']['username'] == 'alice'
+    assert local.get(path+'/devices', headers=headers).json()['devices'] == []
+    result = local.post(path+'/devices/bind', headers=headers).raise_for_status().json()
+    assert result['running'] and 'device_token' not in result
     assert cloud.post('/api/devices/link/exchange', json=exchanged[-1]).status_code == 401
     location = result['location_id']
-    result = local.post(path+'/workspace', headers=headers, json={
+    local.post(path+'/devices/workspace', headers=headers, json={
         'root': str(root.resolve()), 'access': 'write',
-    }).raise_for_status().json()
-    workspace = result['workspaces'][0]
-    assert workspace['published'] and workspace['access'] == 'write'
-    result = local.post(path+'/complete', headers=headers, json=authorize()).raise_for_status().json()
-    assert result['location_id'] == location and result['workspaces'][0]['id'] == workspace['id']
-    assert not local.post(path+'/stop', headers=headers).raise_for_status().json()['running']
+    }).raise_for_status()
+    listing = local.get(path+'/devices', headers=headers).raise_for_status().json()
+    workspace = listing['devices'][0]['workspaces'][0]
+    assert workspace['access'] == 'write' and str(root) not in json.dumps(listing)
+    assert local.post(path+'/devices/bind', headers=headers).raise_for_status().json()['location_id'] == location
+    assert local.post(path+'/logout', headers=headers).raise_for_status().json()['user'] is None
+    assert local.post(path+'/devices/stop', headers=headers).status_code == 401
+    assert login('bob@example.test')['username'] == 'bob'
+    assert local.get(path+'/devices', headers=headers).json()['devices'] == []
+    blocked = local.post(path+'/devices/workspace', headers=headers, json={'root': str(root)})
+    assert blocked.status_code == 403
+    assert login()['username'] == 'alice'
+    assert not local.post(path+'/devices/stop', headers=headers).raise_for_status().json()['running']
     return local, headers, location, workspace['id'], local_data/'cloud-device'/'profiles'/(location + '.json')

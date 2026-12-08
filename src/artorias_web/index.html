@@ -4,9 +4,9 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Artorias Assistant</title>
-    <link rel="stylesheet" href="/static/css/styles.css?v=shared-cloud">
+    <link rel="stylesheet" href="/static/css/styles.css?v=account-device">
     <script type="module" src="/static/js/reload.js"></script>
-    <script type="module" src="/static/js/app.js?v=shared-cloud"></script>
+    <script type="module" src="/static/js/app.js?v=account-device"></script>
   </head>
   <body>
     <aside class="sidebar" aria-label="会话">
@@ -24,6 +24,12 @@
               <circle cx="12" cy="12" r="3"/>
             </svg>
           </button>
+          <button id="accountAvatar" class="account-avatar" type="button" title="登录云端账户" aria-label="登录云端账户" aria-haspopup="dialog" hidden>
+            <svg id="accountIcon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="8" r="3.5"/><path d="M4.5 20v-1a5.5 5.5 0 0 1 5.5-5.5h4a5.5 5.5 0 0 1 5.5 5.5v1"/>
+            </svg>
+            <span id="accountInitial" aria-hidden="true" hidden></span>
+          </button>
         </nav>
         <div id="homeMenu">
           <button id="new" class="new-session" type="button"><span aria-hidden="true">✎</span> 新会话</button>
@@ -32,8 +38,7 @@
         </div>
         <div id="settingsMenu" hidden>
           <button id="modelSettings" aria-current="page">模型设置</button>
-          <button id="deviceSettings" hidden>设备与工作空间</button>
-          <button id="cloudLogout" hidden>退出登录</button>
+          <button id="deviceSettings">设备管理</button>
         </div>
       </div>
     </aside>
@@ -41,7 +46,6 @@
       <header class="conversation-header">
         <h1 id="sessionTitle">新会话</h1>
         <div class="header-actions">
-          <button id="cloudAccount" type="button" aria-haspopup="dialog" hidden>云端账户</button>
           <button id="files" type="button">项目文件</button>
           <button id="permissions" type="button">会话权限</button>
           <button id="changes" type="button">变更记录</button>
@@ -75,21 +79,61 @@
     </main>
     <main id="catalogPage" hidden><header class="conversation-header"><h1 id="settingsTitle">模型设置</h1>
       <button id="addProvider" type="button">添加 Provider</button><button id="refreshDevices" type="button" hidden>刷新</button></header>
-      <section id="providerList"></section><section id="deviceList" aria-live="polite" hidden></section></main>
-    <dialog id="cloudAuthDialog" aria-labelledby="cloudAuthTitle">
-      <form id="cloudAuthForm" class="settings-form">
-        <h2 id="cloudAuthTitle">登录 Artorias Cloud</h2>
-        <label><span id="cloudIdentifierLabel">用户名或邮箱</span><input name="identifier" autocomplete="username" required></label>
-        <label id="cloudEmailField" hidden>邮箱<input name="email" type="email" autocomplete="email"></label>
-        <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
-        <p id="cloudAuthStatus" role="alert" hidden></p>
-        <div class="dialog-actions"><button id="cloudAuthMode" type="button">创建账户</button><button id="cloudAuthSubmit" class="primary" type="submit">登录</button></div>
+      <section id="providerList"></section>
+      <section id="devicePage" hidden>
+        <div id="localDeviceControls" hidden>
+          <p id="localDeviceState" role="status"></p>
+          <button id="bindLocalDevice" type="button">绑定此设备</button>
+          <button id="publishLocalWorkspace" type="button" hidden>发布本机工作空间</button>
+          <button id="localDeviceConnection" type="button" hidden>停止设备连接</button>
+        </div>
+        <p id="deviceStatus" role="status" hidden></p>
+        <div id="deviceList" aria-live="polite"></div>
+      </section>
+    </main>
+    <main id="cloudAuthPage" hidden>
+      <section class="cloud-auth-panel" aria-labelledby="cloudLoginBrand">
+        <h1 id="cloudLoginBrand">Artorias Cloud</h1>
+        <div id="cloudAuthPageForm">
+          <form id="cloudAuthForm" class="settings-form">
+            <h2 id="cloudAuthTitle">登录</h2>
+            <label><span id="cloudIdentifierLabel">用户名或邮箱</span><input name="identifier" autocomplete="username" required></label>
+            <label id="cloudEmailField" hidden>邮箱<input name="email" type="email" autocomplete="email"></label>
+            <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+            <p id="cloudAuthStatus" role="status" hidden></p>
+            <div class="dialog-actions">
+              <button id="cloudAuthCancel" type="button" hidden>取消</button>
+              <button id="cloudAuthMode" type="button">注册</button>
+              <button id="cloudAuthSubmit" class="primary" type="submit">登录</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+    <dialog id="localAuthDialog" aria-labelledby="cloudAuthTitle"></dialog>
+    <dialog id="accountLogoutDialog" aria-labelledby="accountLogoutTitle">
+      <h2 id="accountLogoutTitle">退出登录</h2>
+      <p id="accountLogoutMessage"></p>
+      <p id="accountLogoutStatus" role="alert" hidden></p>
+      <form method="dialog" class="dialog-actions">
+        <button type="submit" value="cancel">取消</button>
+        <button id="confirmAccountLogout" class="primary" type="button">确认退出</button>
       </form>
     </dialog>
-    <dialog id="cloudLinkDialog" aria-labelledby="cloudLinkTitle">
-      <div class="project-header"><h2 id="cloudLinkTitle">连接本地 Artorias</h2><form method="dialog"><button>取消</button></form></div>
-      <p id="cloudLinkOrigin"></p><p id="cloudLinkStatus" role="status" hidden></p>
-      <div class="dialog-actions"><button id="confirmCloudLink" class="primary" type="button">确认连接此设备</button></div>
+    <dialog id="publishWorkspaceDialog" aria-labelledby="publishWorkspaceTitle">
+      <form id="cloudPublishForm" class="settings-form">
+        <h2 id="publishWorkspaceTitle">发布本机工作空间</h2>
+        <div><label for="cloudPublishAccess">授权范围</label><select id="cloudPublishAccess" name="access">
+          <option value="read">只读</option>
+          <option value="write">读写（含覆盖和删除）</option>
+        </select></div>
+        <label id="cloudPathField" hidden>本机目录<input name="root" autocomplete="off"></label>
+        <p id="publishWorkspaceStatus" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" data-close>取消</button>
+          <button class="primary" type="submit">选择并发布</button>
+        </div>
+      </form>
     </dialog>
     <dialog id="cloudCredentialDialog" aria-labelledby="cloudCredentialTitle">
       <form id="cloudCredentialForm" class="settings-form">
@@ -161,35 +205,6 @@
           <button id="saveWorkspace" class="primary" type="submit">使用此目录</button>
         </div>
       </form>
-    </dialog>
-    <dialog id="cloudAccountDialog" aria-labelledby="cloudAccountTitle">
-      <div class="project-header">
-        <h2 id="cloudAccountTitle">云端账户</h2>
-        <form method="dialog"><button>关闭</button></form>
-      </div>
-      <form id="cloudConnectForm" class="settings-form">
-        <label>云端网页地址<input name="api_url" type="url" required></label>
-        <label>设备连接地址<input name="gateway_url" type="url" required></label>
-        <button id="cloudLogin" class="primary">到云端登录并连接此 Mac</button>
-      </form>
-      <section id="cloudDeviceActions" hidden>
-        <p id="cloudDeviceState"></p>
-        <form id="cloudPublishForm" class="settings-form">
-          <label>授权范围<select name="access">
-            <option value="read">只读</option>
-            <option value="write">读写（含覆盖和删除）</option>
-          </select></label>
-          <label id="cloudPathField" hidden>本机目录<input name="root" autocomplete="off"></label>
-          <button class="primary">选择并发布工作空间</button>
-        </form>
-        <ul id="cloudWorkspaces"></ul>
-        <div class="dialog-actions">
-          <button id="cloudConnectionToggle" type="button">启动设备连接</button>
-          <a id="openCloudAgent" target="_blank" rel="noopener noreferrer">打开云端 Agent</a>
-        </div>
-      </section>
-      <p id="cloudDeviceError"></p>
-      <p id="cloudAccountStatus" role="status"></p>
     </dialog>
     <dialog id="projectDialog" aria-labelledby="projectTitle">
       <div class="project-header">

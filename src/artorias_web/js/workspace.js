@@ -34,7 +34,7 @@ export function setupWorkspace(current, handle, nativePicker) {
       const scope = device?.workspaces.find(item => item.id === selected?.id);
       $('workspaceHint').textContent = device
         ? `${device.online ? '设备在线' : '设备离线'} · ${scope?.access === 'write' ? '读写' : '只读'}`
-        : '在本地 Artorias 的「云端账户」连接设备并发布工作空间。';
+        : '在本地 Artorias 的「设置 → 设备管理」绑定设备并发布工作空间。';
       $('saveWorkspace').disabled = busy || !selected;
       syncInlineSelects();
       return;

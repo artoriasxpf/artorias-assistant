@@ -1,8 +1,7 @@
 import { setupInlineSelects } from './inline-select.js';
 import { loadSessionModels } from './model-settings.js';
-import { setupCloudAccount } from './cloud-account.js';
 import { api, bootstrap, headers, isCloud } from './api.js';
-import { setupCloud } from './cloud.js';
+import { setupAccount } from './cloud.js';
 import { watch } from './events.js';
 import { showReplyMarkdown } from './reply-markdown.js';
 import { setupWorkspace, showWorkspace } from './workspace.js';
@@ -1092,12 +1091,8 @@ let sessionStorageKey = 'artoriasSession';
 (async () => {
   setupInlineSelects();
   const settings = await bootstrap();
-  if (isCloud()) {
-    const user = await setupCloud();
-    sessionStorageKey = 'artoriasCloudSession:' + user.id;
-  } else {
-    setupCloudAccount();
-  }
+  const user = await setupAccount();
+  if (isCloud()) sessionStorageKey = 'artoriasCloudSession:' + user.id;
   setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
   sessions = await api('sessions');
   const id = sessions.find(session => session.id === localStorage[sessionStorageKey])?.id ?? sessions[0]?.id;

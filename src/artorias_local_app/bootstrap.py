@@ -91,6 +91,7 @@ def create_app(data=None, runtime_factory=None):
         search_client = runtime.repo.search.index.client
     scheduler = Scheduler(store, runtime)
     from artorias_device.folder_picker import pick_folder
+    from .cloud_account import cloud_account_router
     from .cloud_device import CloudDevice
 
     folder_picker = pick_folder if sys.platform == 'darwin' else None
@@ -122,5 +123,5 @@ def create_app(data=None, runtime_factory=None):
     app = create_http_app(data, store, commands, workspace_registry=registry,
         web_root=Path(artorias_web.__file__).parent, lifespan=lifespan,
         folder_picker=folder_picker)
-    app.include_router(cloud_device.router())
+    app.include_router(cloud_account_router(cloud_device))
     return app

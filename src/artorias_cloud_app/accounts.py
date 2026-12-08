@@ -4,29 +4,12 @@ import hmac
 import re
 import secrets
 import time
-from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Response, status
-from pydantic import BaseModel, Field, StringConstraints
-
+from artorias_shared.cloud_accounts import Login, Registration
 from artorias_shared.ids import uid
 
 TOKEN_LIFETIME = 8 * 60 * 60
-Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64,
-                                            pattern=r'^[\w.-]+$')]
-Password = Annotated[str, Field(min_length=1, max_length=256, repr=False)]
-
-
-class Registration(BaseModel):
-    username: Username
-    email: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=254,
-                                            pattern=r'^[^\s@]+@[^\s@]+\.[^\s@]+$')]
-    password: Password
-
-
-class Login(BaseModel):
-    identifier: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=254)]
-    password: Password
 
 
 def password_digest(password: str, salt: bytes) -> bytes:

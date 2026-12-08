@@ -31,7 +31,9 @@ export async function api(path, body, signal, method = body === undefined ? 'GET
     const message = await response.text();
     let detail;
     try { detail = JSON.parse(message).detail; } catch { /* Non-JSON response */ }
-    throw Error(typeof detail === 'string' ? detail : message);
+    const error = Error(typeof detail === 'string' ? detail : `请求失败（HTTP ${response.status}）`);
+    error.status = response.status;
+    throw error;
   }
   return response.json();
 }
