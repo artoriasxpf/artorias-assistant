@@ -1,6 +1,4 @@
 name: artorias-split
-include:
-  - ../../services/search/compose.yaml
 
 x-process: &process
   build:
@@ -15,14 +13,18 @@ x-runtime: &runtime
     ARTORIAS_DATA: /state
     ARTORIAS_RUNTIME_TOKEN: ${ARTORIAS_RUNTIME_TOKEN:?}
     ARTORIAS_GATEWAY_RUNTIME_TOKEN: ${ARTORIAS_GATEWAY_RUNTIME_TOKEN:?}
+    ARTORIAS_GATEWAY_URL: http://127.0.0.1:18769
     ARTORIAS_GATEWAY_LOCATIONS: '["demo-vm"]'
     ARTORIAS_RUNNER_ROUTES: /config/runners.json
     ARTORIAS_USER_IDENTITIES: /config/identities.json
+    ARTORIAS_CLOUD_REGISTRATION: "1"
+    ARTORIAS_PROVIDER_VAULT_SECRET:
     ARTORIAS_USER_WORKSPACES: /config/workspaces.json
     ARTORIAS_RUNTIME_LEASED: "1"
     ARTORIAS_SEARCH_MODE: remote
-    ARTORIAS_SEARCH_URL: http://127.0.0.1:8766
+    ARTORIAS_SEARCH_URL: http://127.0.0.1:18766
     ARTORIAS_SEARCH_TOKEN: ${ARTORIAS_SEARCH_TOKEN:?}
+    ARTORIAS_COMMAND_SHELL: ${ARTORIAS_COMMAND_SHELL:-0}
     ARTORIAS_MODEL_PROVIDER:
     ARTORIAS_MODEL:
     DEEPSEEK_API_KEY:
@@ -37,12 +39,29 @@ x-runtime: &runtime
     search:
       condition: service_healthy
 services:
+  search:
+    build:
+      context: ../../services/search
+    command: ["/app/.venv/bin/artorias-search", "--host", "0.0.0.0", "--port", "18766"]
+    ports:
+      - "127.0.0.1:18766:18766"
+    environment:
+      ARTORIAS_SEARCH_TOKEN: ${ARTORIAS_SEARCH_TOKEN:?Set ARTORIAS_SEARCH_TOKEN}
+      ARTORIAS_SEARCH_COLLECTIONS: ${ARTORIAS_SEARCH_COLLECTIONS:-tasks}
+    volumes:
+      - search-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:18766/readyz', headers={'Authorization':'Bearer '+os.environ['ARTORIAS_SEARCH_TOKEN']}), timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
   runtime-a:
     <<: *runtime
-    command: [artorias-server, --factory, artorias_cloud_app.remote_app:create_runtime_app, --port, "8767"]
+    command: [artorias-server, --factory, artorias_cloud_app.remote_app:create_runtime_app, --port, "18767"]
   runtime-b:
     <<: *runtime
-    command: [artorias-server, --factory, artorias_cloud_app.remote_app:create_runtime_app, --port, "8768"]
+    command: [artorias-server, --factory, artorias_cloud_app.remote_app:create_runtime_app, --port, "18768"]
   runtime-router:
     image: nginx:stable-alpine
     network_mode: host
@@ -51,18 +70,23 @@ services:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
   api:
     <<: *process
-    command: [artorias-server, --factory, artorias_cloud_app.api:create_app]
+    command: [artorias-server, --factory, artorias_cloud_app.api:create_app, --port, "18765"]
     environment:
+      ARTORIAS_DATA: /state
+      ARTORIAS_CLOUD_REGISTRATION: "1"
+      ARTORIAS_PROVIDER_VAULT_SECRET:
       ARTORIAS_USER_IDENTITIES: /config/identities.json
       ARTORIAS_RUNTIME_TOKEN: ${ARTORIAS_RUNTIME_TOKEN:?}
-      ARTORIAS_RUNTIME_URL: http://127.0.0.1:8770
+      ARTORIAS_RUNTIME_URL: http://127.0.0.1:18770
     volumes:
+      - server-data:/state
       - ./identities.json:/config/identities.json:ro
   gateway:
     <<: *process
-    command: [artorias-server, --factory, artorias_cloud_app.gateway:create_app, --port, "8769"]
+    command: [artorias-server, --factory, artorias_cloud_app.gateway:create_app, --port, "18769"]
     environment:
       ARTORIAS_DATA: /state
+      ARTORIAS_CLOUD_REGISTRATION: "1"
       ARTORIAS_GATEWAY_ROUTES: /config/gateway.json
       ARTORIAS_GATEWAY_RUNTIME_TOKEN: ${ARTORIAS_GATEWAY_RUNTIME_TOKEN:?}
       ARTORIAS_DEVICE_TOKEN: ${ARTORIAS_DEVICE_TOKEN:?}
@@ -81,6 +105,7 @@ services:
       - device-data:/device-state
       - workspace:/workspace
 volumes:
+  search-data:
   server-data:
   device-data:
   workspace:

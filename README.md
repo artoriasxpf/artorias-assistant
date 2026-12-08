@@ -143,16 +143,16 @@ uv run --locked --extra dev pytest -q
 
 ```bash
 # 终端 1
-uv run artorias-server --factory artorias_cloud_app.remote_app:create_runtime_app --port 8767
+uv run artorias-server --factory artorias_cloud_app.remote_app:create_runtime_app --port 18767
 # 终端 2
-uv run artorias-server --factory artorias_cloud_app.api:create_app --port 8765
+uv run artorias-server --factory artorias_cloud_app.api:create_app --port 18765
 ```
 
-浏览器打开 http://127.0.0.1:8765 。API 默认通过 http://127.0.0.1:8767 调用 Runtime，可以用 ARTORIAS_RUNTIME_URL 修改。启动器默认监听回环地址。此配置使用本机浏览器认证与 SQLite，适用于同机联调。All-in-One 继续使用 `uv run artorias-assistant`。
+浏览器打开 http://127.0.0.1:18765 。API 默认通过 http://127.0.0.1:18767 调用 Runtime，可以用 ARTORIAS_RUNTIME_URL 修改。启动器默认监听回环地址。此配置使用本机浏览器认证与 SQLite，适用于同机联调。All-in-One 继续使用 `uv run artorias-assistant`。
 
 ### 同机多 Runtime 与多用户 API
 
-在独立 Runtime 入口开启 `ARTORIAS_RUNTIME_LEASED=1` 后，可在同一台机器上分别用 8767、8768 两个端口启动 Runtime。两者指向同一个本地磁盘上的 `ARTORIAS_DATA`。API 的 `ARTORIAS_RUNTIME_URL` 指向其中一个实例或内部负载均衡器。检查点与队列共用 app.sqlite，便于在写入时校验租约。切换模式请先排空旧队列，备份数据。旧模式的 checkpoints.sqlite 含有待恢复执行时应先在原模式完成这些执行。
+在独立 Runtime 入口开启 `ARTORIAS_RUNTIME_LEASED=1` 后，可在同一台机器上分别用 18767、18768 两个端口启动 Runtime。两者指向同一个本地磁盘上的 `ARTORIAS_DATA`。API 的 `ARTORIAS_RUNTIME_URL` 指向其中一个实例或内部负载均衡器。检查点与队列共用 app.sqlite，便于在写入时校验租约。切换模式请先排空旧队列，备份数据。旧模式的 checkpoints.sqlite 含有待恢复执行时应先在原模式完成这些执行。
 
 启用多用户 JSON/SSE 接口时，API 和每个 Runtime 均设置 `ARTORIAS_USER_IDENTITIES`，指向管理员管理的 JSON 文件。格式为 `{"<随机用户令牌的 SHA-256 十六进制摘要>":"<稳定用户 ID>"}`。每个用户使用独立高熵随机令牌，服务凭证 `ARTORIAS_RUNTIME_TOKEN` 另行配置。身份文件由进程启动时加载，轮换后需重启所有副本。为此形态指定全新的数据目录；一经初始化，启动器会检查目录的身份模式。
 

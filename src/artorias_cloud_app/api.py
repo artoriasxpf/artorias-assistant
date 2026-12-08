@@ -8,14 +8,14 @@ import artorias_web
 from artorias_api.app import create_http_app
 from artorias_api.runtime_client import RuntimeCommandClient
 from artorias_runtime.storage.sqlite import Store
-from .config import data_directory, runtime_token, user_identities
+from .config import cloud_accounts, data_directory, open_cloud_store, registration_enabled, runtime_token, user_identities
 
 
 def create_app():
     from dotenv import load_dotenv
     load_dotenv()
     identities = user_identities()
-    client = httpx.Client(base_url=os.environ.get('ARTORIAS_RUNTIME_URL', 'http://127.0.0.1:8767'),
+    client = httpx.Client(base_url=os.environ.get('ARTORIAS_RUNTIME_URL', 'http://127.0.0.1:18767'),
                           headers={'Authorization': 'Bearer ' + runtime_token()},
                           timeout=httpx.Timeout(35, connect=3), trust_env=False)
 
@@ -25,6 +25,30 @@ def create_app():
             yield
         finally:
             client.close()
+
+    if registration_enabled():
+        from artorias_api.user_app import user_app
+        from .devices import DeviceDirectory
+        from .model_credentials import credentials_router
+
+        store = open_cloud_store(data_directory() / 'app.sqlite')
+        identities = cloud_accounts(store, identities)
+        app = user_app(RuntimeCommandClient(client), identities, lifespan)
+        app.include_router(identities.router())
+        app.include_router(DeviceDirectory(store).router(identities))
+        app.include_router(credentials_router(store, identities))
+
+        from fastapi.responses import FileResponse
+        from fastapi.staticfiles import StaticFiles
+
+        web = Path(artorias_web.__file__).parent
+        app.mount('/cloud-assets', StaticFiles(directory=web), name='cloud-assets')
+
+        @app.get('/')
+        def cloud_home():
+            return FileResponse(web / 'cloud.html')
+
+        return app
 
     if identities:
         from artorias_api.user_app import user_app

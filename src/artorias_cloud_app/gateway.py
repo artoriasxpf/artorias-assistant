@@ -1,14 +1,26 @@
-"""Compose a Gateway with the deployment's shared mailbox storage."""
+"""Compose the Gateway with the Cloud account and mailbox stores."""
+import hmac
 import os
-from pathlib import Path
 
 from artorias_device_gateway.app import create_app as create_gateway
 
+from .config import data_directory, gateway_runtime_token, open_cloud_store, registration_enabled
+
 
 def create_app():
-    if dsn := os.getenv('ARTORIAS_POSTGRES_DSN'):
-        from artorias_runtime.storage.postgres.store import PostgresStore
+    if registration_enabled():
+        from .devices import DeviceDirectory
 
-        path = Path(os.getenv('ARTORIAS_DATA', 'data')) / 'app.sqlite'
-        return create_gateway(store=PostgresStore(dsn, path))
+        store = open_cloud_store(data_directory() / 'app.sqlite')
+        directory = DeviceDirectory(store)
+        runtime_header = ('Bearer ' + gateway_runtime_token()).encode()
+
+        def authenticate(location, role, authorization):
+            if role == 'device':
+                return directory.authenticate(location, authorization)
+            return hmac.compare_digest(runtime_header, authorization.encode()) and directory.exists(location)
+
+        return create_gateway(store=store, authenticate_registered=authenticate)
+    if os.getenv('ARTORIAS_POSTGRES_DSN'):
+        return create_gateway(store=open_cloud_store(data_directory() / 'app.sqlite'))
     return create_gateway()

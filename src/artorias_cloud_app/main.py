@@ -8,7 +8,7 @@ def main():
     parser = argparse.ArgumentParser(description='Start a configured server application')
     parser.add_argument('--factory', required=True, help='module:callable returning an ASGI app')
     parser.add_argument('--host', default='127.0.0.1')
-    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--port', type=int, default=18765)
     args = parser.parse_args()
     module, name = args.factory.split(':', 1)
     app = getattr(importlib.import_module(module), name)()

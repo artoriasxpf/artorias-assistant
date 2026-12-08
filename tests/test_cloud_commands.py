@@ -86,22 +86,42 @@ def launch(factory, env, probe):
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='uvicorn socket descriptor handoff uses POSIX')
-def test_api_and_runtime_as_separate_processes(tmp_path):
+@pytest.mark.parametrize("registration", [False, True])
+def test_api_and_runtime_as_separate_processes(tmp_path, registration):
     root = Path(__file__).resolve().parents[1]
     routes = tmp_path/'routes.json'
     routes.write_text(json.dumps([{'kind': 'device_fs', 'location_id': 'mac',
                                    'url': 'http://127.0.0.1:1', 'token_env': 'TEST_RUNNER_TOKEN'}]))
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [root/'src', root/'services/search/src'])),
                ARTORIAS_DATA=str(tmp_path/'data'), ARTORIAS_RUNTIME_TOKEN='a'*32,
-               ARTORIAS_RUNNER_ROUTES=str(routes), TEST_RUNNER_TOKEN='b'*32, ARTORIAS_SEARCH_MODE='embedded')
+               ARTORIAS_RUNNER_ROUTES=str(routes), TEST_RUNNER_TOKEN='b'*32, ARTORIAS_SEARCH_MODE='embedded',
+               ARTORIAS_CLOUD_REGISTRATION='1' if registration else '0')
     with launch('artorias_cloud_app.remote_app:create_runtime_app', env,
                 lambda c: c.post('/sessions').status_code == 401) as (url, _):
+        def ready(client):
+            if registration:
+                return client.get('/api/sessions').status_code == 401
+            return client.get('/bootstrap').is_success
+
         with launch('artorias_cloud_app.api:create_app', dict(env, ARTORIAS_RUNTIME_URL=url),
-                    lambda c: c.get('/bootstrap').is_success) as (_, client):
-            headers = {'x-artorias-token': client.get('/bootstrap').json()['token']}
+                    ready) as (_, client):
+            if registration:
+                assert 'Artorias Cloud' in client.get('/').raise_for_status().text
+                assert client.get('/cloud-assets/js/cloud.js').is_success
+                account = client.post('/api/auth/register', json={
+                    'username': 'alice', 'email': 'alice@example.com', 'password': 'test password',
+                }).raise_for_status().json()
+                headers = {'Authorization': 'Bearer ' + account['access_token']}
+            else:
+                headers = {'x-artorias-token': client.get('/bootstrap').json()['token']}
             session = client.post('/api/sessions', headers=headers).raise_for_status().json()['id']
             rows = client.get('/api/sessions', headers=headers).raise_for_status().json()
             assert [row['id'] for row in rows] == [session]
+            if registration:
+                assert client.post(
+                    f'/api/sessions/{session}/messages', headers=headers,
+                    json={'text': 'hello', 'request_key': 'one'},
+                ).status_code == 403
 
 
 def test_resume_retry_after_lost_response(tmp_path):

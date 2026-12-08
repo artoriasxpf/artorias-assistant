@@ -209,7 +209,7 @@ def build_tools(ws, emit, *, execution_service=None):
              project_delete, project_move, project_mkdir, project_change_plan,
              project_change_apply, project_authorize, run_python]
     from .workspace_execution import runner_for
-    if execution_service is not None and getattr(execution_service,'runners',{}):
+    if execution_service is not None:
         bound = runner_for(execution_service,ws)
         if bound:
             available = bound.capabilities()['commands']

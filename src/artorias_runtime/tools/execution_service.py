@@ -4,12 +4,17 @@ from artorias_runtime.storage.executions import ExecutionRepository
 
 
 class ExecutionService:
-    def __init__(self, data, store, runners: dict[tuple[str, str], WorkspaceRunnerPort] | None = None):
+    def __init__(self, data, store, runners: dict[tuple[str, str], WorkspaceRunnerPort] | None = None, *, resolve_runner=None):
         self.repo = ExecutionRepository(store)
         from artorias_runtime.workspace.connectors.runner import configured_runners
+        self.resolve_runner = resolve_runner
         self.runners = dict(configured_runners() if runners is None else runners)
 
     runners: dict[tuple[str, str], WorkspaceRunnerPort]
+
+    def runner(self, kind, location):
+        runner = self.runners.get((kind, location))
+        return runner if runner is not None or self.resolve_runner is None else self.resolve_runner(kind, location)
 
     async def recover(self, workspace_factory):
         """Reconcile runner-owned executions; never replay uncertain commands."""
@@ -21,7 +26,7 @@ class ExecutionService:
                 continue
             plan = row['plan']
             if 'runner' in plan:
-                runner = self.runners.get((plan['kind'], plan['location_id']))
+                runner = self.runner(plan['kind'], plan['location_id'])
                 if runner and not (isinstance(runner, WorkspaceRunnerUpdatesPort) and runner.deferred):
                     try:
                         result = await runner.status(plan['id'])

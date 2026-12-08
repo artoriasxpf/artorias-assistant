@@ -231,7 +231,7 @@ class Device:
         return False
 
 
-async def serve(config):
+async def serve(config, *, on_connection=None):
     url = config['gateway_url']
     transport = config.get('transport', 'websocket')
     if transport not in ('http', 'websocket'):
@@ -247,7 +247,8 @@ async def serve(config):
         with closing(sqlite3.connect(device.path)) as db, db:
             db.execute('UPDATE delivery_receipts SET receipt=? WHERE receipt IS NULL',
                        (json.dumps({'status':409,'body':{'detail':'设备中断，操作结果需核对'}}),))
-        headers = {'Authorization': 'Bearer '+os.environ[config['token_env']]}
+        token = config.get('device_token') or os.environ[config['token_env']]
+        headers = {'Authorization': 'Bearer ' + token}
         if transport == 'http':
             async with httpx.AsyncClient(base_url=url, trust_env=False, headers=headers) as client:
                 delay = 1
@@ -270,9 +271,13 @@ async def serve(config):
                     async with connect(address, additional_headers=headers, proxy=None,
                                        max_size=MAX_FRAME_BYTES, open_timeout=10) as socket:
                         started = time.monotonic()
+                        if on_connection:
+                            on_connection(True)
                         try:
                             await device.socket_session(socket)
                         finally:
+                            if on_connection:
+                                on_connection(False)
                             if time.monotonic() - started > 10:
                                 delay = 1
                 except InvalidStatus as exc:
@@ -285,5 +290,9 @@ async def serve(config):
 
 
 def main():
-    config = json.loads(Path(os.environ['ARTORIAS_RUNNER_CONFIG']).read_text())
-    asyncio.run(serve(config))
+    from .enrollment import parse_cli
+
+    path = parse_cli(None)
+    if path is not None:
+        config = json.loads(path.read_text())
+        asyncio.run(serve(config))

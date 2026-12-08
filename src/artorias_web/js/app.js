@@ -1,5 +1,6 @@
 import { setupInlineSelects } from './inline-select.js';
 import { loadSessionModels } from './model-settings.js';
+import { setupCloudAccount } from './cloud-account.js';
 import { api, bootstrap, headers } from './api.js';
 import { watch } from './events.js';
 import { showReplyMarkdown } from './reply-markdown.js';
@@ -1090,6 +1091,7 @@ $('cancel').onclick = handle(async () => {
   setupInlineSelects();
   const settings = await bootstrap();
   setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
+  setupCloudAccount();
   sessions = await api('sessions');
   const id = sessions.find(session => session.id === localStorage.artoriasSession)?.id ?? sessions[0]?.id;
   if (id) await selectSession(id);

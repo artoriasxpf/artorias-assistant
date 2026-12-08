@@ -7,6 +7,7 @@ x-postgres: &postgres
     ARTORIAS_POSTGRES_DSN: ${ARTORIAS_POSTGRES_DSN:?Set the shared PostgreSQL DSN}
 
 services:
+  api: *postgres
   runtime-a: *postgres
   runtime-b: *postgres
   gateway: *postgres

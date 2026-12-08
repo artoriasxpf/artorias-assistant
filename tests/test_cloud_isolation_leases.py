@@ -223,3 +223,45 @@ def test_scheduler_takes_over_root_after_worker_is_killed(tmp_path):
                 process.join()
         receiver.close()
         sender.close()
+
+
+def test_open_registration_and_login_scope_cloud_sessions(tmp_path):
+    from artorias_cloud_app.accounts import CloudAccounts
+
+    path = tmp_path / 'app.sqlite'
+    store = Store(path)
+    WorkspaceCatalog(store)
+    api_identities = CloudAccounts(store, 'shared service credential')
+    runtime_identities = CloudAccounts(Store(path), 'shared service credential')
+    commands = UserCommands(store, AssistantService(store))
+    with TestClient(command_app(commands, 'service', identities=runtime_identities)) as internal:
+        internal.headers['authorization'] = 'Bearer service'
+        app = user_app(RuntimeCommandClient(internal), api_identities)
+        app.include_router(api_identities.router())
+        with TestClient(app) as client:
+            alice = {'username': 'Alice', 'email': 'alice@example.com', 'password': 'alice password'}
+            first = client.post('/api/auth/register', json=alice)
+            assert first.status_code == 201
+            profile = first.json()
+            other = client.post('/api/auth/register', json={
+                'username': 'Bob', 'email': 'bob@example.com', 'password': 'bob password',
+            }).raise_for_status().json()
+            assert client.post('/api/auth/register', json={**alice, 'email': 'another@example.com'}).status_code == 409
+            assert client.post('/api/auth/login', json={
+                'identifier': 'Alice', 'password': 'wrong',
+            }).status_code == 401
+            login = client.post('/api/auth/login', json={
+                'identifier': 'ALICE@EXAMPLE.COM', 'password': alice['password'],
+            }).raise_for_status().json()
+            assert login['user']['id'] == profile['user']['id']
+            assert 'password' not in login['user']
+            alice_headers = {'Authorization': 'Bearer ' + login['access_token']}
+            bob_headers = {'Authorization': 'Bearer ' + other['access_token']}
+            sid = client.post('/api/sessions', headers=alice_headers).raise_for_status().json()['id']
+            assert client.get('/api/sessions', headers=bob_headers).json() == []
+            assert client.get(f'/api/sessions/{sid}/events', headers=bob_headers).status_code == 404
+            assert client.get('/api/sessions', headers={'Authorization': bob_headers['Authorization'] + 'x'}).status_code == 401
+            owner = store.query('SELECT principal FROM session_owners WHERE session=?', (sid,))[0]
+            assert owner['principal'] == profile['user']['id']
+            stored = store.query('SELECT password_hash FROM users WHERE id=?', (owner['principal'],))[0]
+            assert alice['password'] not in stored['password_hash']

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Artorias Cloud</title>
+  <link rel="stylesheet" href="/cloud-assets/cloud.css">
+  <script type="module" src="/cloud-assets/js/cloud.js"></script>
+</head>
+<body>
+  <main>
+    <header><strong>Artorias Cloud</strong><span id="account"></span></header>
+    <form id="auth">
+      <h1>登录云端</h1>
+      <label><span id="identifier-label">用户名或邮箱</span><input name="identifier" autocomplete="username" required></label>
+      <label id="email-label" hidden>邮箱<input name="email" type="email" autocomplete="email"></label>
+      <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+      <div class="row"><button>继续</button><button id="auth-mode" type="button">创建账号</button></div>
+    </form>
+    <section id="workspace-app" hidden>
+      <section id="device-link" hidden>
+        <h2>连接本地 Artorias</h2>
+        <p id="device-link-origin"></p>
+        <button id="confirm-device-link" type="button">确认连接此设备</button>
+      </section>
+      <details>
+        <summary>模型与设备设置</summary>
+        <form id="credential-form">
+          <label>Provider<select id="provider" required></select></label>
+          <label>个人 API Key<input name="api_key" type="password" required autocomplete="off"></label>
+          <button>保存凭证</button>
+        </form>
+        <p>要连接一台 Mac，请在那台 Mac 上打开本地 Artorias 的「云端账户」，登录并选择要发布的目录。</p>
+        <button id="refresh" type="button">刷新工作空间</button>
+        <p id="devices"></p>
+        <details>
+          <summary>命令行登记</summary>
+          <button id="copy-token" type="button">复制设备注册用账户令牌</button>
+        </details>
+      </details>
+      <div class="row controls">
+        <label>会话<select id="sessions"></select></label>
+        <button id="create-session" type="button">新会话</button>
+        <label>工作空间<select id="workspaces"></select></label>
+        <label>模型<select id="models"></select></label>
+      </div>
+      <section id="timeline" aria-label="会话消息"></section>
+      <form id="message-form" class="composer">
+        <label>消息<textarea name="text" rows="3" required></textarea></label>
+        <button>发送</button>
+      </form>
+    </section>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>

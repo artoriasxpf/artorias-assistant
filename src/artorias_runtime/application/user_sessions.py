@@ -5,8 +5,9 @@ from artorias_shared.identity import principal
 
 
 class UserCommands:
-    def __init__(self, store, commands, *, registry=None):
+    def __init__(self, store, commands, *, registry=None, before_submit=None):
         self.registry = registry
+        self.before_submit = before_submit
         self.store = store
         self.commands = commands
 
@@ -113,6 +114,8 @@ class UserCommands:
 
     def submit_message(self, session, text, request_key):
         self.require_session(session)
+        if self.before_submit is not None:
+            self.before_submit(principal.get(), session)
         return self.commands.submit_message(session, text, request_key)
 
     def cancel_run(self, run):

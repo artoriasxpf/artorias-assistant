@@ -90,6 +90,12 @@ def create_app(data=None, runtime_factory=None):
         search_sync = SearchSyncWorker(runtime.repo.search)
         search_client = runtime.repo.search.index.client
     scheduler = Scheduler(store, runtime)
+    from artorias_device.folder_picker import pick_folder
+    from .cloud_device import CloudDevice
+
+    folder_picker = pick_folder if sys.platform == 'darwin' else None
+    cloud_device = CloudDevice(data, folder_picker)
+
     @asynccontextmanager
     async def lifespan(app):
         with sqlite_scheduler_owner(store):
@@ -98,8 +104,10 @@ def create_app(data=None, runtime_factory=None):
             worker = asyncio.create_task(scheduler.loop())
             sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
             try:
+                cloud_device.restore()
                 yield
             finally:
+                await cloud_device.close()
                 workers = [worker] + ([sync_worker] if sync_worker else [])
                 for task in workers:
                     task.cancel()
@@ -109,9 +117,10 @@ def create_app(data=None, runtime_factory=None):
                 if search_client:
                     search_client.close()
     import artorias_web
-    from artorias_device.folder_picker import pick_folder
     from artorias_runtime.application.service import AssistantService
     commands = AssistantService(store, scheduler, getattr(getattr(runtime, 'repo', None), 'search', None))
-    return create_http_app(data, store, commands, workspace_registry=registry,
+    app = create_http_app(data, store, commands, workspace_registry=registry,
         web_root=Path(artorias_web.__file__).parent, lifespan=lifespan,
-        folder_picker=pick_folder if sys.platform == 'darwin' else None)
+        folder_picker=folder_picker)
+    app.include_router(cloud_device.router())
+    return app

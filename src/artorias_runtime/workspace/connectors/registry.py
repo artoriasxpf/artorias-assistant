@@ -3,9 +3,10 @@ from artorias_shared.workspace import ChangeLookup, Connector, ConnectorUnavaila
 
 
 class ConnectorRegistry:
-    def __init__(self, *, changes: ChangeLookup | None = None):
+    def __init__(self, *, changes: ChangeLookup | None = None, resolve=None):
         self.adapters: dict[tuple[str, str], Connector] = {}
         self.changes = changes
+        self.resolve = resolve
 
     def register(self, kind, location_id, connector: Connector):
         self.adapters[kind, location_id] = connector
@@ -14,7 +15,10 @@ class ConnectorRegistry:
         try:
             return self.adapters[kind, location_id]
         except KeyError:
-            raise ConnectorUnavailable('目标设备或存储连接器不可用；不会改存其他空间') from None
+            connector = self.resolve(kind, location_id) if self.resolve else None
+            if connector is None:
+                raise ConnectorUnavailable('目标设备或存储连接器不可用；不会改存其他空间') from None
+            return connector
 
     def find_change(self, change_id, session_id):
         if self.changes is None:

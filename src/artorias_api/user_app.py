@@ -1,6 +1,6 @@
 """Authenticated JSON/SSE surface. Each resource lookup includes the caller."""
 import asyncio
-from fastapi import Depends, FastAPI, HTTPException, Request, Query, Header
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Query, Header
 from fastapi.responses import StreamingResponse
 
 from artorias_shared.identity import principal, credential
@@ -26,7 +26,7 @@ def user_app(commands, identities, lifespan=None):
             credential.reset(secret)
             principal.reset(actor)
 
-    app = FastAPI(dependencies=[Depends(authenticate)], lifespan=lifespan, docs_url=None,
+    app = FastAPI(lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url=None)
     from fastapi.responses import JSONResponse
     def handler(status):
@@ -36,50 +36,52 @@ def user_app(commands, identities, lifespan=None):
     for error, status in [(KeyError,404),(ValueError,409),(ConnectorUnavailable,503),(PermissionError,403)]:
         app.add_exception_handler(error, handler(status))
 
-    @app.get('/api/sessions')
+    api = APIRouter(dependencies=[Depends(authenticate)])
+
+    @api.get('/api/sessions')
     def sessions():
         return commands.sessions()
 
-    @app.post('/api/sessions')
+    @api.post('/api/sessions')
     def create():
         return commands.create_session()
 
-    @app.get('/api/workspaces')
+    @api.get('/api/workspaces')
     def workspaces():
         return commands.workspaces()
 
-    @app.post('/api/sessions/{sid}/workspace')
+    @api.post('/api/sessions/{sid}/workspace')
     def select_workspace(sid: str, body: WorkspaceSelection):
         return commands.select_workspace(sid,body.workspace_id)
 
-    @app.get('/api/sessions/{sid}/workspace')
+    @api.get('/api/sessions/{sid}/workspace')
     def workspace(sid: str):
         return commands.workspace(sid)
 
-    @app.get('/api/sessions/{sid}/changes')
+    @api.get('/api/sessions/{sid}/changes')
     def changes(sid: str):
         return commands.changes(sid)
 
-    @app.post('/api/sessions/{sid}/changes/{cid}/revert')
+    @api.post('/api/sessions/{sid}/changes/{cid}/revert')
     def revert(sid: str, cid: str):
         return commands.revert_change(sid,cid)
 
-    @app.get('/api/sessions/{sid}/changes/{cid}/content/{version}')
+    @api.get('/api/sessions/{sid}/changes/{cid}/content/{version}')
     def content(sid: str,cid: str,version: str):
         from fastapi.responses import Response
         return Response(commands.change_content(sid,cid,version),media_type='application/octet-stream',
                         headers={'X-Content-Type-Options':'nosniff'})
 
-    @app.get('/api/sessions/{sid}/timeline')
+    @api.get('/api/sessions/{sid}/timeline')
     def timeline(sid: str, before: int | None = Query(None, ge=1), limit: int = Query(1, ge=1, le=10)):
         return commands.timeline(sid,before,limit)
 
-    @app.get('/api/sessions/{sid}/timeline/{rid}/events')
+    @api.get('/api/sessions/{sid}/timeline/{rid}/events')
     def turn_events(sid: str, rid: str, through: int = Query(ge=0),
                     after: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=500)):
         return commands.turn_events(sid,rid,after,through,limit)
 
-    @app.get('/api/sessions/{sid}/events')
+    @api.get('/api/sessions/{sid}/events')
     async def events(sid: str, request: Request, after: int = Query(0, ge=0),
                      last_event_id: int = Header(default=0, ge=0, alias='Last-Event-ID')):
         cursor = max(after, last_event_id)
@@ -88,23 +90,24 @@ def user_app(commands, identities, lifespan=None):
                                  media_type='text/event-stream',
                                  headers={'Cache-Control':'no-cache', 'X-Accel-Buffering':'no'})
 
-    @app.post('/api/sessions/{sid}/messages')
+    @api.post('/api/sessions/{sid}/messages')
     def submit(sid: str, body: Input):
         return commands.submit_message(sid,body.text,body.request_key)
 
-    @app.post('/api/runs/{rid}/cancel')
+    @api.post('/api/runs/{rid}/cancel')
     def cancel(rid: str):
         return commands.cancel_run(rid)
 
-    @app.post('/api/runs/{rid}/decision')
+    @api.post('/api/runs/{rid}/decision')
     def decide(rid: str, body: dict):
         return commands.decide(rid,body.get('decisions',body.get('decision')),body.get('request_seq'))
 
-    @app.post('/api/sessions/{sid}/reviews/{rid}/decision')
+    @api.post('/api/sessions/{sid}/reviews/{rid}/decision')
     def review(sid: str, rid: str, body: Decision):
         return commands.review(sid,rid,body)
 
-    @app.post('/api/sessions/{sid}/execution-steps/{step_id}/resume')
+    @api.post('/api/sessions/{sid}/execution-steps/{step_id}/resume')
     def resume(sid: str, step_id: str, body: WorkResume):
         return commands.resume_execution(sid,step_id,body.generation,body.additional_calls,body.request_key)
+    app.include_router(api)
     return app

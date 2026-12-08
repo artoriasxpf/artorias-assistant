@@ -16,7 +16,7 @@ from artorias_runtime.workspace.authorization import WorkspaceAuthorizationPort
 
 def runner_for(service, ws: WorkspaceFilesPort) -> WorkspaceRunnerPort | None:
     binding = ws.describe()
-    return service.runners.get((binding['kind'], binding['location_id']))
+    return service.runner(binding['kind'], binding['location_id'])
 
 
 class WorkspaceExecutionDispatcher:

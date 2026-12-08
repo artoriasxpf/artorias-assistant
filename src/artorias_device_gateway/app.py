@@ -135,7 +135,7 @@ class Mailbox:
                 raise HTTPException(409,'Unknown or conflicting receipt')
 
 
-def gateway_app(mailbox, credentials, *, timeout=20):
+def gateway_app(mailbox, credentials, *, timeout=20, authenticate_registered=None):
     app = FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     devices: dict[str, asyncio.Event] = {}
     requests: dict[tuple[str, str], set[asyncio.Event]] = {}
@@ -148,8 +148,10 @@ def gateway_app(mailbox, credentials, *, timeout=20):
 
     def authenticated(location, role, request):
         token = credentials.get(location, {}).get(role)
-        return token and hmac.compare_digest(request.headers.get('authorization', '').encode(),
-                                             ('Bearer ' + token).encode())
+        header = request.headers.get('authorization', '')
+        if token:
+            return hmac.compare_digest(header.encode(), ('Bearer ' + token).encode())
+        return authenticate_registered is not None and authenticate_registered(location, role, header)
 
     def authorize(location, role, request):
         if not authenticated(location, role, request):
@@ -339,16 +341,19 @@ def gateway_app(mailbox, credentials, *, timeout=20):
     return app
 
 
-def create_app(*, store: MailboxStore | None = None):
-    with open(os.environ['ARTORIAS_GATEWAY_ROUTES']) as handle:
-        routes = json.load(handle)
+def create_app(*, store: MailboxStore | None = None, authenticate_registered=None):
+    routes = []
+    if path := os.getenv('ARTORIAS_GATEWAY_ROUTES'):
+        with open(path) as handle:
+            routes = json.load(handle)
     credentials = {route['location_id']:{role:os.environ[route[role+'_token_env']]
                     for role in ('runtime','device')} for route in routes}
     tokens = [v for pair in credentials.values() for v in pair.values()]
-    if not tokens or len(credentials)!=len(routes) or min(map(len,tokens))<32 or len(set(tokens))!=len(tokens):
+    if ((not tokens and authenticate_registered is None) or len(credentials) != len(routes)
+            or any(len(token) < 32 for token in tokens) or len(set(tokens)) != len(tokens)):
         raise ValueError('Gateway requires unique locations and distinct credentials of at least 32 characters')
     path = Path(os.environ.get('ARTORIAS_DATA','data'))/'app.sqlite'
     path.parent.mkdir(parents=True, exist_ok=True)
     if store is None and os.getenv('ARTORIAS_POSTGRES_DSN'):
         raise ValueError('Launch PostgreSQL Gateway with artorias_cloud_app.gateway:create_app')
-    return gateway_app(Mailbox(path, store=store), credentials)
+    return gateway_app(Mailbox(path, store=store), credentials, authenticate_registered=authenticate_registered)

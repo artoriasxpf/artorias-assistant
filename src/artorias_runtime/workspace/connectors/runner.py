@@ -35,7 +35,7 @@ class GatewayRunnerClient(WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort):
     def workspace_rpc(self, body, request_id=None):
         if self.socket is not None:
             result = self.socket.rpc_sync('workspace', body, request_id)
-            return httpx.Response(result['status'], json=result['body'])
+            return httpx.Response(result['status'], content=json.dumps(result['body']))
         headers = dict(self.headers)
         if request_id is not None:
             headers['X-Request-ID'] = request_id

@@ -122,7 +122,7 @@ class GatewayWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, Workspace
             except httpx.RequestError as exc:
                 raise ConnectorUnavailable('设备操作未收到回执') from exc
         else:
-            response = httpx.Response(receipt['status'], json=receipt['body'])
+            response = httpx.Response(receipt['status'], content=json.dumps(receipt['body']))
         if response.status_code>=500:
             raise ConnectorUnavailable(response.text[:500])
         if response.status_code==403:
@@ -182,8 +182,8 @@ class GatewayChanges:
         return rows[0] if rows else None
 
 
-def gateway_registry(store, routes):
-    registry = ConnectorRegistry(changes=GatewayChanges(store))
+def gateway_registry(store, routes, *, resolve=None):
+    registry = ConnectorRegistry(changes=GatewayChanges(store), resolve=resolve)
     for kind, location, runner in routes:
         registry.register(kind,location,GatewayWorkspaceConnector(runner,store))
     return registry

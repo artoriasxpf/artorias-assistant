@@ -2,6 +2,17 @@
 
 此清单适用于支持 host 网络的单台 Linux Docker 宿主机，要求 Docker Compose 2.20+。API、Gateway、Search 各一个服务，两个 Runtime 共享本机 server-data 卷。内部 Nginx 把 API 请求分配给两个 Runtime。所有监听端口绑定回环。多用户入口使用 Bearer，提供 JSON 与 SSE。
 
+
+Cloud 使用独立端口。本地 All-in-One 继续使用 `8765`，默认本地 Search 使用 `8766`。同一台 Mac 上可将 VM 内的 Cloud API 和 Gateway 分别通过 SSH 转发到 Mac 的 `18765`、`18769`。
+
+| 云端服务 | 端口 |
+| --- | --- |
+| API / SSE | 18765 |
+| Search | 18766 |
+| Runtime A / B | 18767 / 18768 |
+| Gateway / WebSocket | 18769 |
+| Runtime Router | 18770 |
+
 ## 首次运行
 
 在本目录运行以下命令。初始化脚本生成独立随机令牌与 demo 身份摘要，仅需执行一次。随后可在本目录的 .env 加入模型服务商及其密钥供 Runtime 使用。
@@ -13,18 +24,25 @@ docker compose --env-file .env --profile demo-device up --build -d
 set -a
 . ./.env
 set +a
-curl -fsS -H "Authorization: Bearer $ARTORIAS_GATEWAY_RUNTIME_TOKEN" http://127.0.0.1:8769/routes/demo-vm/presence
-curl -fsS -H "Authorization: Bearer $ARTORIAS_DEMO_USER_TOKEN" http://127.0.0.1:8765/api/workspaces
+curl -fsS -H "Authorization: Bearer $ARTORIAS_GATEWAY_RUNTIME_TOKEN" http://127.0.0.1:18769/routes/demo-vm/presence
+curl -fsS -H "Authorization: Bearer $ARTORIAS_DEMO_USER_TOKEN" http://127.0.0.1:18765/api/workspaces
 ```
 
 创建会话后选择已配置设备上的工作区，再提交任务。默认 personal 空间需要单独配置执行位置。Shell 能力取决于设备沙箱和 Runtime 的 ARTORIAS_COMMAND_SHELL 配置，示例设备容器可直接验证文件读写。
 
 ```bash
-api=http://127.0.0.1:8765/api
+api=http://127.0.0.1:18765/api
 auth="Authorization: Bearer $ARTORIAS_DEMO_USER_TOKEN"
 sid=$(curl -fsS -X POST -H "$auth" "$api/sessions" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 curl -fsS -H "$auth" -H 'Content-Type: application/json' -d '{"workspace_id":"demo-project"}' "$api/sessions/$sid/workspace"
 ```
+
+
+## 验证自助注册
+
+Cloud Compose 已在 API 和 Runtime 启用 `ARTORIAS_CLOUD_REGISTRATION=1`。手工启动服务时，需要在两端设置同一开关、同一 Runtime 服务令牌，并连接同一 app.sqlite 或 PostgreSQL。公开接口 `POST /api/auth/register` 接收 `username`、`email`、`password`。已有账户通过 `POST /api/auth/login` 提交 `identifier` 和 `password`，identifier 支持用户名和邮箱。响应中的 `access_token` 可作为 Bearer 凭证请求 `/api/sessions`。
+
+自助账户可以创建和查看自己的会话。发消息前先在 Cloud 模型设置配置个人 Provider 凭证。管理员预配置的 demo Bearer 验收路径继续使用原部署配置。
 
 ## 连接独立设备
 
@@ -65,3 +83,27 @@ docker compose --env-file .env -f compose.yaml -f postgres.yaml --profile demo-d
 ### Gateway WebSocket
 
 设备和 Runtime 的 Gateway 路由默认使用 WebSocket。代理需保留 Authorization 头并转发 `/devices/{location}/ws` 与 `/routes/{location}/ws` 的协议升级。先升级 Gateway，再升级设备与 Runtime。需要回滚传输时，在设备配置和相应 Runner 路由条目中分别设置 `"transport": "http"`。详见 [Gateway WebSocket 传输](../../docs/design/gateway_websocket.md)。
+
+## 使用自助账号执行本机 Workspace 任务
+
+1. 在 Mac 打开本地 Artorias 网页（默认 `http://127.0.0.1:8765`），点击「云端账户」。选择可访问的 Cloud API 和 Gateway 地址。联调默认分别为 `http://127.0.0.1:18765` 与 `http://127.0.0.1:18769`，也可以用 `ARTORIAS_LOCAL_CLOUD_URL` 和 `ARTORIAS_LOCAL_GATEWAY_URL` 设置界面预填值。
+2. 点击「到云端登录并连接此 Mac」。在弹出的云端网页注册或登录，再点击「确认连接此设备」。本地 Artorias 自动登记并启动设备连接。同一账户重新连接会保留已发布的工作空间。
+3. 回到本地 Artorias，选择「只读」或「读写」，点击「选择并发布工作空间」，在 macOS 系统选择器中选定目录。设备连接随本地 Artorias 进程运行，关闭浏览器后仍在线。退出本地进程后设备离线，重启时会恢复上次的启停设置。
+4. 在任意支持访问 Cloud API 的浏览器登录同一账户，在云端「模型与设备设置」保存个人 Provider API Key，刷新工作空间，再新建云端会话并选择已发布目录。可用模型由云端管理员目录和账户已配置的 Provider 共同决定。
+
+独立运行 API 和 Runtime 时，两端使用同一个 `ARTORIAS_RUNTIME_TOKEN`。可另外配置相同的 `ARTORIAS_PROVIDER_VAULT_SECRET`（至少 32 字符）来加密用户模型凭证。Runtime 到 Gateway 的内部地址通过 `ARTORIAS_GATEWAY_URL` 配置。需要验证 Shell 时可启用 `ARTORIAS_COMMAND_SHELL=1`，实际可用能力和审批由 Device 的执行后端决定。
+
+### 命令行备选入口
+
+在云端「模型与设备设置」展开「命令行登记」复制账户令牌。注册时根据提示粘贴该令牌。以下地址适用于前文的 SSH 隧道，HTTPS 部署填写设备能访问的地址。
+
+```bash
+uv run --locked artorias-device register \
+  --api-url http://127.0.0.1:18765 \
+  --gateway-url http://127.0.0.1:18769 \
+  --name 'My Mac'
+uv run --locked artorias-device workspace --access write
+uv run --locked artorias-device run
+```
+
+省略 `--folder` 时在 macOS 打开系统选择器。也可以用 `--folder /absolute/path` 明确指定目录。访问级别默认为只读 `read`。Device token 与真实路径保存在本机配置，云端登记只接收 Workspace 名称、ID 和访问级别。修改工作空间时先停止 Device，按同一目录再次发布可沿用原 Workspace ID。
