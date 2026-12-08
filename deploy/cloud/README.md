@@ -45,6 +45,8 @@ docker compose --env-file .env up --build -d
 
 云端数据库保存账号、设备归属、设备凭证摘要、Workspace ID、名称及访问级别。网页登录后从数据库列出该账号已发布的工作空间，Runtime 按设备和 Workspace ID 向 Gateway 派发。
 
+`devices.owner_user_id` 是设备归属的来源。`workspace_locations.device_id` 将设备位置与注册记录关联，`workspaces.location_id` 指向位置，`device_workspace_access` 保存目录发布时的访问级别。Runtime 本地和云端共用绑定、权限检查与工具派发。会话及 Run 记录绑定范围，设备发布权限在每次操作时检查。云端通过 Gateway 调用设备，Mac 端同时检查本机发布权限。
+
 Mac 上的 `cloud-device` 保存设备凭证、Workspace ID 到本机绝对路径的映射、连接设置和 Runner 状态。连接设置目前保存在本地应用自动生成的配置中，执行回执属于设备自己的 SQLite。Mac 重启后用这些数据恢复连接，原始工作文件留在用户选中的目录。
 
 ## 模型目录与凭证
@@ -61,6 +63,8 @@ Cloud Compose 固定启用自助注册。公开接口 `POST /api/auth/register` 
 ## 升级、故障与验收
 
 升级前停止写入进程，按实际部署备份数据卷或绑定目录、外部 PostgreSQL 和 `.env`。启动时 Search 就绪后启动 Runtime，Runtime A 就绪后启动 API。停机使用与启动时相同的 `-f` 文件组合执行 `docker compose down`，保留卷。回退有数据结构变更的版本时同时还原对应版本的数据快照。
+
+本次设备表名迁移需要一起升级 API、Runtime 和 Gateway。启动时自动迁移已有自助注册数据、配对票据、设备在线记录与能力缓存，并保留设备 ID、Workspace ID 和本机凭证。旧 `ARTORIAS_USER_WORKSPACES` 静态导入入口已下线。仅通过旧静态配置登记的目录需从本机重新发布，目录文件仍保存在原位置。
 
 从仓库根目录执行以下验收。测试覆盖真实进程、SQLite 租约接管、SSE 游标重放、设备文件版本下载与撤回、身份隔离、Search 生命周期与同步；模型接口使用测试替身。设置 ARTORIAS_TEST_POSTGRES_DSN 并安装 postgres extra 后可额外运行 PostgreSQL 迁移、跨 Runtime 续跑、租约写入限制和 SSE 测试。
 

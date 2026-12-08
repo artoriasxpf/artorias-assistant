@@ -80,10 +80,6 @@ CREATE TABLE IF NOT EXISTS deployment_identity_mode (
  id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS device_location_owners (
- location TEXT PRIMARY KEY, principal TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS device_waits (
     resource TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_id TEXT, location TEXT NOT NULL, request_id TEXT NOT NULL
 );

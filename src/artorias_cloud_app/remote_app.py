@@ -78,10 +78,6 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     engine = DeepAgentRuntime(data,store,checkpoint_provider=checkpoint,workspace_factory=WorkspaceFactory(store,workspace_registry),
                               tool_factory=partial(build_tools,execution_service=service))
     tasks = TaskRuntime(data,store,engine=engine)
-    if multi_user and os.getenv('ARTORIAS_USER_WORKSPACES'):
-        import json
-        from artorias_runtime.workspace.provisioning import provision
-        provision(store,json.loads(Path(os.environ['ARTORIAS_USER_WORKSPACES']).read_text()))
     scheduler = Scheduler(store,tasks,leased=leased)
 
     index = tasks.repo.search.index

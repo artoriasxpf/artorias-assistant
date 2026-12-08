@@ -6,6 +6,7 @@ from artorias_shared.ids import uid
 from artorias_runtime.model_provider.metadata import initialize_model_metadata
 
 from artorias_runtime.scheduler import leases
+from .device_schema import initialize_devices
 from .migrations import ensure_timestamps, rename_business_tasks
 
 class StoreConnection(sqlite3.Connection):
@@ -65,6 +66,7 @@ class Store:
         with self.tx() as c:
             rename_business_tasks(c)
             initialize_model_metadata(c, seed_provider_keys=self.seed_provider_keys)
+            initialize_devices(c)
 
     @contextmanager
     def tx(self):
@@ -105,7 +107,7 @@ class Store:
     def submit(self,s,text,key):
         self.require(s)
         from artorias_runtime.workspace.catalog import WorkspaceCatalog
-        workspace=WorkspaceCatalog(self).current(s)
+        WorkspaceCatalog(self).current(s)
         with self.tx() as c:
             old=c.execute('SELECT * FROM runs WHERE session=? AND request_key=?',(s,key)).fetchone()
             if old:
@@ -115,7 +117,8 @@ class Store:
             c.execute('INSERT INTO runs(id,session,turn,status,input,request_key) VALUES(?,?,?,?,?,?)',(run,s,turn,'queued',text,key))
             c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',(uid(),s,run,'user',text))
             c.execute('INSERT INTO jobs(id,run,status) VALUES(?,?,?)',(uid(),run,'queued'))
-            c.execute('INSERT INTO run_workspace_bindings(run,task,workspace_id) VALUES(?,?,?)',(run,'',workspace['id']))
+            c.execute('''INSERT INTO run_workspace_bindings(run,task,workspace_id,access)
+                      SELECT ?,'',workspace_id,access FROM session_workspaces WHERE session=?''',(run,s))
             c.execute('INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',(s,run,'message.accepted',json.dumps({'text':text})))
         return {'id':run,'turn':turn,'status':'queued'}
     def emit(self,s,run,kind,payload):

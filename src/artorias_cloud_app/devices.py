@@ -37,28 +37,15 @@ class LinkExchange(DeviceRegistration):
 class DeviceDirectory:
     def __init__(self, store):
         self.store = store
-        with store.tx() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS cloud_devices(
-                id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL,
-                credential_hash TEXT NOT NULL
-            )""")
-            db.execute("""CREATE TABLE IF NOT EXISTS cloud_device_links(
-                ticket_hash TEXT PRIMARY KEY, owner TEXT NOT NULL, challenge TEXT NOT NULL,
-                expires INTEGER NOT NULL
-            )""")
-            db.execute("""CREATE TABLE IF NOT EXISTS cloud_device_workspaces(
-                workspace_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, access TEXT NOT NULL
-            )""")
 
     @staticmethod
     def _register(db, owner, name):
         location = uid()
         token = secrets.token_urlsafe(32)
-        db.execute('INSERT INTO cloud_devices(id,owner,name,credential_hash) VALUES(?,?,?,?)',
+        db.execute('INSERT INTO devices(id,owner_user_id,name,credential_hash) VALUES(?,?,?,?)',
                    (location, owner, name, hashlib.sha256(token.encode()).hexdigest()))
-        db.execute("INSERT INTO workspace_locations(id,kind,root,blob_root) VALUES(?,'device_fs','/','')",
-                   (location,))
-        db.execute('INSERT INTO device_location_owners(location,principal) VALUES(?,?)', (location, owner))
+        db.execute("INSERT INTO workspace_locations(id,kind,root,blob_root,device_id) VALUES(?,'device_fs','/','',?)",
+                   (location, location))
         return {'device_id': location, 'location_id': location, 'name': name, 'device_token': token}
 
     def register(self, owner, name):
@@ -68,8 +55,8 @@ class DeviceDirectory:
     def issue_link(self, owner, challenge):
         ticket = secrets.token_urlsafe(32)
         with self.store.tx() as db:
-            db.execute('DELETE FROM cloud_device_links WHERE expires<=?', (int(time.time()),))
-            db.execute('INSERT INTO cloud_device_links(ticket_hash,owner,challenge,expires) VALUES(?,?,?,?)',
+            db.execute('DELETE FROM device_link_tickets WHERE expires<=?', (int(time.time()),))
+            db.execute('INSERT INTO device_link_tickets(ticket_hash,owner_user_id,challenge,expires) VALUES(?,?,?,?)',
                        (hashlib.sha256(ticket.encode()).hexdigest(), owner, challenge, int(time.time()) + 300))
         return ticket
 
@@ -77,48 +64,56 @@ class DeviceDirectory:
         ticket_hash = hashlib.sha256(form.ticket.encode()).hexdigest()
         challenge = hashlib.sha256(form.verifier.encode()).hexdigest()
         with self.store.tx() as db:
-            row = db.execute("""DELETE FROM cloud_device_links
+            row = db.execute("""DELETE FROM device_link_tickets
                 WHERE ticket_hash=? AND challenge=? AND expires>?
-                RETURNING owner""", (ticket_hash, challenge, int(time.time()))).fetchone()
+                RETURNING owner_user_id""", (ticket_hash, challenge, int(time.time()))).fetchone()
             if row is None:
                 raise HTTPException(401, '设备连接授权无效或已过期')
-            user = db.execute('SELECT id,username FROM users WHERE id=?', (row['owner'],)).fetchone()
+            user = db.execute('SELECT id,username FROM users WHERE id=?', (row['owner_user_id'],)).fetchone()
             if user is None:
                 raise HTTPException(401, '云端账号不可用')
-            previous = db.execute('SELECT id,name,credential_hash FROM cloud_devices WHERE id=? AND owner=?',
+            previous = db.execute('SELECT d.id,d.name,d.credential_hash,l.id AS location_id FROM devices d JOIN workspace_locations l ON l.device_id=d.id WHERE d.id=? AND d.owner_user_id=?',
                                   (form.previous_device, user['id'])).fetchone()
             if previous and form.previous_token and hmac.compare_digest(
                 previous['credential_hash'], hashlib.sha256(form.previous_token.encode()).hexdigest(),
             ):
-                device = {'location_id': previous['id'], 'name': previous['name'],
+                device = {'device_id': previous['id'], 'location_id': previous['location_id'], 'name': previous['name'],
                           'device_token': form.previous_token}
             else:
                 device = self._register(db, user['id'], form.name)
             return {**device, 'user': dict(user)}
 
     def exists(self, location):
-        return bool(self.store.query('SELECT 1 FROM cloud_devices WHERE id=?', (location,)))
+        return self.device_at(location) is not None
+
+    def device_at(self, location):
+        rows = self.store.query('''SELECT d.id,d.credential_hash FROM workspace_locations l
+            JOIN devices d ON d.id=l.device_id WHERE l.id=?''', (location,))
+        return rows[0] if rows else None
 
     def authenticate(self, location, authorization):
         scheme, _, token = authorization.partition(' ')
         if scheme.lower() != 'bearer' or not token:
             return False
-        rows = self.store.query('SELECT credential_hash FROM cloud_devices WHERE id=?', (location,))
-        return bool(rows) and hmac.compare_digest(
-            rows[0]['credential_hash'], hashlib.sha256(token.encode()).hexdigest(),
+        device = self.device_at(location)
+        return device is not None and hmac.compare_digest(
+            device['credential_hash'], hashlib.sha256(token.encode()).hexdigest(),
         )
 
     def publish_workspace(self, location, workspace_id, form):
         with self.store.tx() as db:
+            device = db.execute('SELECT device_id FROM workspace_locations WHERE id=?', (location,)).fetchone()
+            if device is None or device['device_id'] is None:
+                raise HTTPException(404, '设备位置不存在')
             db.execute("""INSERT OR IGNORE INTO workspaces(id,location_id,name,root) VALUES(?,?,?,?)""",
                        (workspace_id, location, form.name, workspace_id))
             binding = db.execute('SELECT location_id,root FROM workspaces WHERE id=?', (workspace_id,)).fetchone()
             if binding[0] != location or binding[1] != workspace_id:
                 raise HTTPException(409, 'Workspace ID 已被使用')
             db.execute('UPDATE workspaces SET name=? WHERE id=?', (form.name, workspace_id))
-            db.execute("""INSERT INTO cloud_device_workspaces(workspace_id,device_id,access) VALUES(?,?,?)
+            db.execute("""INSERT INTO device_workspace_access(workspace_id,device_id,access) VALUES(?,?,?)
                 ON CONFLICT(workspace_id) DO UPDATE SET access=excluded.access""",
-                (workspace_id, location, form.access))
+                (workspace_id, device['device_id'], form.access))
         return {'id': workspace_id, 'location_id': location, 'name': form.name, 'access': form.access}
 
     def router(self, identities):
@@ -148,18 +143,19 @@ class DeviceDirectory:
         @router.get('')
         def devices(authorization: str = Header(default='')):
             owner = require_owner(authorization)
-            rows = self.store.query('SELECT id AS device_id,name FROM cloud_devices WHERE owner=? ORDER BY name,id',
+            rows = self.store.query('SELECT id AS device_id,name FROM devices WHERE owner_user_id=? ORDER BY name,id',
                                     (owner,))
-            workspaces = self.store.query("""SELECT w.id,w.name,ww.access,ww.device_id FROM cloud_device_workspaces ww
-                JOIN workspaces w ON w.id=ww.workspace_id JOIN cloud_devices d ON d.id=ww.device_id
-                WHERE d.owner=? ORDER BY w.name,w.id""", (owner,)) if rows else []
+            workspaces = self.store.query("""SELECT w.id,w.name,ww.access,ww.device_id FROM device_workspace_access ww
+                JOIN workspaces w ON w.id=ww.workspace_id JOIN devices d ON d.id=ww.device_id
+                WHERE d.owner_user_id=? ORDER BY w.name,w.id""", (owner,)) if rows else []
             by_device = {row['device_id']: [] for row in rows}
             for workspace in workspaces:
                 by_device[workspace.pop('device_id')].append(workspace)
             seen = {}
-            if rows and self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_devices'"):
-                seen = {row['location']: row['last_seen'] for row in self.store.query("""SELECT g.location,g.last_seen
-                    FROM gateway_devices g JOIN cloud_devices d ON d.id=g.location WHERE d.owner=?""", (owner,))}
+            if rows and self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_presence'"):
+                seen = {row['device_id']: row['last_seen'] for row in self.store.query("""SELECT d.id AS device_id,g.last_seen FROM device_presence g
+                    JOIN workspace_locations l ON l.id=g.location JOIN devices d ON d.id=l.device_id
+                    WHERE d.owner_user_id=?""", (owner,))}
             cutoff = time.time() - 15
             return [{**row, 'online': seen.get(row['device_id'], 0) > cutoff, 'workspaces': by_device[row['device_id']]}
                     for row in rows]

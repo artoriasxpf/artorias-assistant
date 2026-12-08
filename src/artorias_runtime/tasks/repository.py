@@ -157,7 +157,8 @@ class TaskRepository:
         else:
             c.execute("INSERT INTO tasks(id,session,source_task,goal,constraints,criteria,status,revision) VALUES(?,?,?,?,?,?,'open',?)",
                 (tid,run['session'],item.task_id,goal,constraints,criteria,applied))
-            c.execute('INSERT INTO task_workspaces(task,workspace_id) VALUES(?,?)',(tid,default['id']))
+            c.execute('INSERT INTO task_workspaces(task,workspace_id,access) VALUES(?,?,?)',
+                      (tid,default['id'],default['binding_access']))
         if not reused or applied != revision:
             from .reviews import supersede
             supersede(c, tid, effective["criteria"])

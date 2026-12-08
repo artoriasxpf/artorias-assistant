@@ -152,8 +152,10 @@ class GatewayWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, Workspace
                                             (path,self.context.session_id)).fetchone()
                         if source:
                             path = source[0]
-                    db.execute("""INSERT OR IGNORE INTO gateway_file_changes(id,session,workspace_id,path,before_hash,after_hash)
-                        VALUES(?,?,?,?,?,?)""",(key,self.context.session_id,self.workspace['id'],path,packet.get('before_hash'),packet.get('after_hash')))
+                    db.execute("""INSERT OR IGNORE INTO gateway_file_changes
+                        (id,session,workspace_id,path,before_hash,after_hash,run,task_id) VALUES(?,?,?,?,?,?,?,?)""",
+                               (key,self.context.session_id,self.workspace['id'],path,packet.get('before_hash'),
+                                packet.get('after_hash'),self.context.run_id,self.context.task_id))
         return result
 
 
@@ -172,13 +174,21 @@ class GatewayChanges:
         self.store = store
         with store.tx() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS gateway_file_changes (
-                id TEXT PRIMARY KEY,session TEXT NOT NULL,workspace_id TEXT NOT NULL,path TEXT NOT NULL,before_hash TEXT,after_hash TEXT)""")
+                id TEXT PRIMARY KEY,session TEXT NOT NULL,workspace_id TEXT NOT NULL,path TEXT NOT NULL,
+                before_hash TEXT,after_hash TEXT,run TEXT,task_id TEXT)""")
+            columns = {row[1] for row in db.execute('PRAGMA table_info(gateway_file_changes)')}
+            for name in ('run', 'task_id'):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE gateway_file_changes ADD COLUMN {name} TEXT')
 
     def list_changes(self, session_id: str) -> list[dict]:
-        return self.store.query('SELECT * FROM gateway_file_changes WHERE session=? ORDER BY rowid DESC',(session_id,))
+        return self.store.query('''SELECT id,session,workspace_id,path,before_hash,after_hash,created_at,updated_at
+            FROM gateway_file_changes WHERE session=? ORDER BY rowid DESC''', (session_id,))
 
     def find_change(self, change_id: str, session_id: str) -> dict | None:
-        rows = self.store.query('SELECT *,1 AS gateway FROM gateway_file_changes WHERE session=? AND id=?',(session_id,change_id))
+        rows = self.store.query('''SELECT c.*,w.root,w.location_id,l.kind AS backend,l.blob_root
+            FROM gateway_file_changes c JOIN workspaces w ON w.id=c.workspace_id
+            JOIN workspace_locations l ON l.id=w.location_id WHERE c.session=? AND c.id=?''', (session_id, change_id))
         return rows[0] if rows else None
 
 

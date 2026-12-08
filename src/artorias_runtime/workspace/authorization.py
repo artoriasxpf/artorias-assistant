@@ -14,7 +14,6 @@ class WorkspaceAuthorizationPort(WorkspaceFilesPort, Protocol):
     task: str | None
     step: str | None
     unit: str | None
-    user_scoped: bool
     once: ContextVar[Any]
     permissions: Permissions
 
@@ -22,3 +21,4 @@ class WorkspaceAuthorizationPort(WorkspaceFilesPort, Protocol):
     def _authorize(self, workspace: dict, target: Path, action: str,
                    directory: bool = False, *, check_canonical: bool = True) -> dict: ...
     def check_grant_root(self, root: str) -> str: ...
+    def authorize_execution(self, required_access: str) -> None: ...

@@ -105,6 +105,7 @@ export function setupWorkspace(current, handle, nativePicker) {
       else $('cloudRoots').append(new Option(workspace.root, workspace.root));
     }
     kind.value = selected.kind;
+    $('workspaceAccess').value = selected.access || 'write';
     localInput.value = selected.kind === 'device_fs' ? selected.root : '';
     cloud.value = selected.kind === 'cloud_storage' ? selected.root : '';
     showError('');
@@ -136,11 +137,10 @@ export function setupWorkspace(current, handle, nativePicker) {
           kind: kind.value, root, persistent: false, name: root.split('/').filter(Boolean).pop() || root,
         });
         workspaceId = workspace.id;
-        await api(`sessions/${sessionId}/permissions/workspace`, {
-          workspace_id: workspaceId, access: $('workspaceAccess').value,
-        });
       }
-      await api(`sessions/${sessionId}/workspace`, { workspace_id: workspaceId });
+      const binding = { workspace_id: workspaceId };
+      if (!isCloud()) binding.access = $('workspaceAccess').value;
+      await api(`sessions/${sessionId}/workspace`, binding);
       await showWorkspace(sessionId, current);
       dialog.close();
     });

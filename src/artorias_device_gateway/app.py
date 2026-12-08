@@ -14,6 +14,8 @@ from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocke
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from artorias_shared.schema import rename_table
+
 OPERATIONS = {'prepare', 'start', 'cancel', 'status', 'workspace'}
 
 
@@ -32,16 +34,18 @@ class Mailbox:
         self.path = path
         self.store = store
         with self.transaction() as db:
+            rename_table(db, 'gateway_devices', 'device_presence')
+            rename_table(db, 'gateway_capabilities', 'device_capabilities')
             db.execute("""CREATE TABLE IF NOT EXISTS gateway_commands (
                 location TEXT NOT NULL,id TEXT NOT NULL, operation TEXT NOT NULL,
                 payload TEXT NOT NULL, deadline REAL NOT NULL, next_delivery REAL NOT NULL DEFAULT 0,
                 receipt TEXT, PRIMARY KEY(location,id))""")
             db.execute("""CREATE INDEX IF NOT EXISTS gateway_pending ON gateway_commands
                 (location,next_delivery,deadline) WHERE receipt IS NULL""")
-            db.execute("""CREATE TABLE IF NOT EXISTS gateway_devices (
+            db.execute("""CREATE TABLE IF NOT EXISTS device_presence (
                 location TEXT PRIMARY KEY, last_seen REAL NOT NULL)""")
 
-            db.execute("""CREATE TABLE IF NOT EXISTS gateway_capabilities (
+            db.execute("""CREATE TABLE IF NOT EXISTS device_capabilities (
                 location TEXT PRIMARY KEY, bash INTEGER NOT NULL, live INTEGER NOT NULL)""")
 
     @contextmanager
@@ -84,9 +88,9 @@ class Mailbox:
 
     def presence(self, location, bash, live):
         with self.transaction() as db:
-            db.execute("""INSERT INTO gateway_devices(location,last_seen) VALUES(?,?)
+            db.execute("""INSERT INTO device_presence(location,last_seen) VALUES(?,?)
                 ON CONFLICT(location) DO UPDATE SET last_seen=excluded.last_seen""", (location,time.time()))
-            db.execute('INSERT INTO gateway_capabilities(location,bash,live) VALUES(?,?,?) '
+            db.execute('INSERT INTO device_capabilities(location,bash,live) VALUES(?,?,?) '
                        'ON CONFLICT(location) DO UPDATE SET bash=excluded.bash,live=excluded.live',
                        (location,int(bash),int(live)))
 
@@ -113,7 +117,7 @@ class Mailbox:
         # Advertise the last reported capabilities. A disconnected device may
         # still accept queued jobs once it reconnects.
         with self.transaction() as db:
-            row = db.execute('SELECT bash,live FROM gateway_capabilities WHERE location=?',
+            row = db.execute('SELECT bash,live FROM device_capabilities WHERE location=?',
                              (location,)).fetchone()
         return {'commands': ['bash'] if row and row[0] else [],
                 'live_modes': ['workspace_ro', 'workspace_rw'] if row and row[1] else []}
@@ -318,7 +322,7 @@ def gateway_app(mailbox, credentials, *, timeout=20, authenticate_registered=Non
     def presence(location: str,request: Request):
         authorize(location,'runtime',request)
         with mailbox.transaction() as db:
-            row = db.execute('SELECT last_seen FROM gateway_devices WHERE location=?',(location,)).fetchone()
+            row = db.execute('SELECT last_seen FROM device_presence WHERE location=?',(location,)).fetchone()
         seen = row[0] if row else None
         return {'location_id':location,'last_seen':seen,'online':seen is not None and time.time()-seen<15}
 

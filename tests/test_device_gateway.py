@@ -5,6 +5,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from artorias_device.channel import Device
@@ -186,17 +187,17 @@ def test_local_cli_sigterm_reaps_managed_search(tmp_path):
             proc.wait(timeout=10)
 
 
-def test_device_workspace_provision_is_user_scoped(tmp_path):
+def test_published_device_workspace_is_user_scoped(tmp_path):
+    from artorias_cloud_app.devices import DeviceDirectory, WorkspaceRegistration
     from artorias_runtime.application.user_sessions import UserCommands
-    from artorias_runtime.workspace.provisioning import provision
     from artorias_runtime.workspace.catalog import WorkspaceCatalog
     from artorias_shared.identity import principal
 
     store = Store(tmp_path/'app.sqlite')
     WorkspaceCatalog(store)
-    entry = dict(user='alice', workspace_id='project', location_id='vm-1',
-                 kind='cloud_storage', root='project')
-    provision(store, [entry])
+    devices = DeviceDirectory(store)
+    device = devices.register('alice', 'Mac')
+    devices.publish_workspace(device['location_id'], 'project', WorkspaceRegistration(name='Project', access='read'))
     commands = UserCommands(store, None)
     token = principal.set('alice')
     try:
@@ -209,8 +210,9 @@ def test_device_workspace_provision_is_user_scoped(tmp_path):
             commands.select_workspace(bob,'project')
         with pytest.raises(KeyError):
             commands.select_workspace(sid,'project')
-        with pytest.raises(ValueError, match='其他用户'):
-            provision(store, [dict(entry,user='bob')])
+        other = devices.register('bob', 'Other Mac')
+        with pytest.raises(HTTPException, match='Workspace ID 已被使用'):
+            devices.publish_workspace(other['location_id'], 'project', WorkspaceRegistration(name='Project', access='write'))
     finally:
         principal.reset(token)
 
@@ -231,6 +233,44 @@ def test_gateway_restart_recovers_unconfirmed_command_and_receipt(tmp_path):
     reopened.confirm('device',key,receipt)
     assert reopened.result('device',key) == receipt.model_dump()
     assert reopened.poll('device') is None
+
+
+def test_existing_device_tables_migrate_and_preserve_registration(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    from artorias_cloud_app.devices import DeviceDirectory
+    from artorias_runtime.workspace.catalog import WorkspaceCatalog
+
+    path = tmp_path / 'app.sqlite'
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE cloud_devices(id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, credential_hash TEXT NOT NULL);
+            INSERT INTO cloud_devices VALUES('mac','alice','Mac','saved-digest');
+            CREATE TABLE cloud_device_links(ticket_hash TEXT PRIMARY KEY,owner TEXT NOT NULL,challenge TEXT NOT NULL,expires INTEGER NOT NULL);
+            INSERT INTO cloud_device_links VALUES('ticket','alice','challenge',1);
+            CREATE TABLE cloud_device_workspaces(workspace_id TEXT PRIMARY KEY,device_id TEXT NOT NULL,access TEXT NOT NULL);
+            INSERT INTO cloud_device_workspaces VALUES('docs','mac','read');
+            CREATE TABLE device_location_owners(location TEXT PRIMARY KEY,principal TEXT NOT NULL);
+            INSERT INTO device_location_owners VALUES('mac','alice'),('static','alice');
+            CREATE TABLE workspace_locations(id TEXT PRIMARY KEY,kind TEXT NOT NULL,root TEXT NOT NULL,blob_root TEXT NOT NULL);
+            INSERT INTO workspace_locations VALUES('mac','device_fs','/',''),('static','cloud_storage','/','');
+            CREATE TABLE workspaces(id TEXT PRIMARY KEY,location_id TEXT NOT NULL,name TEXT NOT NULL,root TEXT NOT NULL,UNIQUE(location_id,root));
+            INSERT INTO workspaces VALUES('docs','mac','Docs','docs'),('legacy','static','Legacy','legacy');
+            CREATE TABLE gateway_devices(location TEXT PRIMARY KEY,last_seen REAL NOT NULL);
+            INSERT INTO gateway_devices VALUES('mac',12345);
+            CREATE TABLE gateway_capabilities(location TEXT PRIMARY KEY,bash INTEGER NOT NULL,live INTEGER NOT NULL);
+            INSERT INTO gateway_capabilities VALUES('mac',1,1);
+        """)
+    store = Store(path)
+    mailbox = Mailbox(path, store=store)
+    assert DeviceDirectory(store).device_at('mac') == {'id': 'mac', 'credential_hash': 'saved-digest'}
+    assert [workspace['id'] for workspace in WorkspaceCatalog(store).for_owner('alice')] == ['docs']
+    assert mailbox.capabilities('mac') == {'commands': ['bash'], 'live_modes': ['workspace_ro', 'workspace_rw']}
+    assert store.query('SELECT last_seen FROM device_presence')[0]['last_seen'] == 12345
+    assert store.query('SELECT owner_user_id FROM device_link_tickets') == [{'owner_user_id': 'alice'}]
+    names = {row['name'] for row in Store(path).query("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert not names & {'cloud_devices', 'cloud_device_links', 'cloud_device_workspaces', 'device_location_owners',
+                        'gateway_devices', 'gateway_capabilities'}
 
 
 def test_websocket_push_request_correlation_and_receipt_replay(tmp_path):

@@ -41,6 +41,18 @@ def test_task_inherits_submission_snapshot_and_refine_stays(tmp_path,monkeypatch
     assert WorkspaceService(db,sid,run['id'],task['id']).describe()['id']==local['id']
 
 
+def test_queued_run_keeps_its_read_only_workspace_after_switch(tmp_path, monkeypatch):
+    db, sid, catalog, local, cloud = setup(tmp_path, monkeypatch)
+    catalog.select(sid, local['id'], access='read')
+    run = db.submit(sid, 'Inspect project', 'read-only')
+    catalog.select(sid, cloud['id'])
+    workspace = WorkspaceService(db, sid, run['id'])
+    assert workspace.describe()['id'] == local['id']
+    assert workspace.describe()['access'] == 'read'
+    with pytest.raises(PermissionError, match='仅授权读取'):
+        workspace.write('file.txt', 'forbidden')
+
+
 def test_cloud_logical_write_read_backup_and_revert_after_switch(tmp_path,monkeypatch):
     db,sid,cat,local,cloud=setup(tmp_path,monkeypatch)
     cat.select(sid,cloud['id'])

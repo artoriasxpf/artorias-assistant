@@ -117,6 +117,71 @@ def test_workspace_file_contract(workspace):
     assert not files.files()
 
 
+def test_runtime_workspace_policy_and_revert_contract(workspace, tmp_path, monkeypatch):
+    from artorias_cloud_app.devices import DeviceDirectory, WorkspaceRegistration
+    from artorias_local_app.bootstrap import build_registry
+    from artorias_runtime.application.user_sessions import UserCommands
+    from artorias_runtime.workspace.catalog import WorkspaceCatalog
+    from artorias_runtime.workspace.connectors.gateway import gateway_registry
+    from artorias_runtime.workspace.routing import WorkspaceService
+    from artorias_shared.identity import principal
+
+    mode, files = workspace
+    root = tmp_path / 'project'
+    if mode == 'local':
+        monkeypatch.delenv('ARTORIAS_WORKSPACE', raising=False)
+        data = tmp_path / 'runtime-state'
+        data.mkdir()
+        store = Store(data / 'app.sqlite')
+        catalog = WorkspaceCatalog(store)
+        registry = build_registry(store)
+        sid = store.session()
+        original = catalog.register('Original', str(root), persistent=False)['id']
+        other = catalog.register('Other', str(tmp_path / 'other'))['id']
+
+        def set_access(access):
+            catalog.select(sid, original, access)
+    else:
+        store = files.store
+        catalog = WorkspaceCatalog(store)
+        registry = gateway_registry(store, [('device_fs', LOCATION, files.route)])
+        owner = principal.set('owner')
+        try:
+            commands = UserCommands(store, None)
+            sid = commands.create_session()['id']
+            other = commands.workspace(sid)['id']
+        finally:
+            principal.reset(owner)
+        with store.tx() as db:
+            db.execute('INSERT INTO devices(id,owner_user_id,name,credential_hash) VALUES(?,?,?,?)',
+                       (LOCATION, 'owner', 'Mac', 'hash'))
+            db.execute("INSERT INTO workspace_locations(id,kind,root,blob_root,device_id) VALUES(?,'device_fs','/','',?)",
+                       (LOCATION, LOCATION))
+        original = 'ws'
+        devices = DeviceDirectory(store)
+
+        def set_access(access):
+            devices.publish_workspace(LOCATION, original, WorkspaceRegistration(name='Original', access=access))
+            catalog.select(sid, original)
+
+    (root / 'file.txt').write_text('original')
+    set_access('read')
+    readonly = WorkspaceService(store, sid, registry=registry)
+    assert readonly.read('file.txt') == 'original'
+    readonly.authorize_execution('read')
+    with pytest.raises(PermissionError, match='仅授权读取'):
+        readonly.write('file.txt', 'blocked')
+    with pytest.raises(PermissionError, match='仅授权读取'):
+        readonly.authorize_execution('write')
+    set_access('write')
+    active = WorkspaceService(store, sid, 'write-run', registry=registry)
+    active.authorize_execution('write')
+    changed = active.write('file.txt', 'changed')['change_id']
+    catalog.select(sid, other)
+    assert WorkspaceService(store, sid, registry=registry).revert(changed)
+    assert (root / 'file.txt').read_text() == 'original'
+
+
 def test_workspace_optional_contract(workspace):
     mode, files = workspace
     assert isinstance(files, WorkspaceAnalysisPort)

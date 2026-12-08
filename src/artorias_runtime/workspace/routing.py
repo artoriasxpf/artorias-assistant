@@ -23,16 +23,10 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
         self.once = ContextVar("operation_file_permission", default=None)
         self.registry=registry or ConnectorRegistry()
         w=self.catalog.task_binding(task,session) if task else self.catalog.current(session)
-        self.workspace=self.catalog.snapshot_run(run,session,task or '',w['id']) if run else w
-        self.root=self.workspace['root']
-        self.user_scoped = bool(store.query('SELECT 1 FROM session_owners WHERE session=?', (session,)))
-        if self.user_scoped:
-            import hashlib
-            user = store.query('SELECT principal FROM session_owners WHERE session=?',(session,))[0]['principal']
-            location = self.workspace['location_id']
-            if location != 'cloud-user-' + hashlib.sha256(user.encode()).hexdigest() and not store.query(
-                    'SELECT 1 FROM device_location_owners WHERE principal=? AND location=?',(user,location)):
-                raise PermissionError('任务工作空间归属不一致')
+        self.workspace = self.catalog.snapshot_run(run, session, task or '', w) if run else w
+        self.root = self.workspace['root']
+        self.owner = self.catalog.owner(session)
+        self.access = self.catalog.access_for(self.workspace, self.owner)
         self.interaction_roots = tuple(
             Path(path) for location in interaction_locations
             if location.get('device_id') in (None, self.catalog.device_id)
@@ -43,7 +37,8 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
             and not any(char in path for char in ('\\', '\x00'))
         )
     def describe(self):
-        return {k:self.workspace[k] for k in ('id','name','kind','location_id','root')}
+        return {**{k:self.workspace[k] for k in ('id','name','kind','location_id','root')},
+                'access': 'read' if self.workspace.get('binding_access') == 'read' or self.access.access == 'read' else 'write'}
     def _target(self, path: str, *, directory: bool = False) -> tuple[dict, Path]:
         if not isinstance(path,str) or not path or '\x00' in path:raise ValueError('路径不能为空')
         w: dict = self.workspace
@@ -51,12 +46,12 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
             wid,sep,path=path[len('workspace://'):].partition('/')
             if not sep:raise ValueError('必须指定空间内的文件路径')
             if not path and not directory:raise ValueError('必须指定空间内的文件路径')
-            if self.user_scoped and wid != self.workspace['id']:
+            if not self.access.allow_external and wid != self.workspace['id']:
                 raise PermissionError('超出用户工作空间')
             w=self.catalog.get(wid)
             if Path(path).is_absolute():raise ValueError('空间引用只能使用相对路径')
         elif Path(path).is_absolute():
-            if self.user_scoped:
+            if not self.access.allow_external:
                 raise PermissionError('请使用用户工作空间内的相对路径')
             target = Path(path)
             if w['kind'] != 'device_fs' or not target.is_relative_to(Path(w['root'])):
@@ -88,11 +83,21 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
         # An exact file intent never broadens the read scope to its parent.
         return {'root': str(root), 'resource_kind': 'file' if target == root and not directory else 'directory'}
 
-    def _authorize(self, workspace, target, action, directory=False, *, check_canonical=True):
-        if self.user_scoped:
-            if workspace.get('id') != self.workspace['id'] or not target.is_relative_to(Path(self.root)):
-                raise PermissionError('超出用户工作空间')
-            return {'root': self.root, 'resource_kind': 'directory'}
+    def _authorize(self, workspace, target, action, directory=False, *, check_canonical=True, binding=None):
+        binding = self.workspace if binding is None else binding
+        root = Path(binding['root'])
+        within_binding = workspace['location_id'] == binding['location_id'] and target.is_relative_to(root)
+        inside = within_binding and workspace.get('id') is not None and workspace['id'] == binding['id']
+        policy = self.catalog.access_for(workspace, self.owner)
+        if not inside and not policy.allow_external:
+            raise PermissionError('超出用户工作空间')
+        if action == 'write' and within_binding and (policy.access == 'read' or binding.get('binding_access') == 'read'
+                                                     or self._binding_read_only(binding['id'])):
+            raise PermissionError('工作空间仅授权读取')
+        if inside:
+            if check_canonical and workspace['kind'] == 'device_fs' and root.is_absolute() and target.resolve() != target:
+                raise ValueError('工作区路径不能经过符号链接')
+            return {'root': str(root), 'resource_kind': 'directory'}
         resource = dict(location_id=workspace['location_id'], workspace_id=workspace.get('id'),
                         action=action, root=str(target),
                         resource_kind='directory' if directory else 'file')
@@ -108,10 +113,6 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
                 return candidate
         if grant:
             return grant
-        if workspace.get('id') == self.workspace['id'] and target.is_relative_to(Path(self.root)):
-            if check_canonical and workspace['kind'] == 'device_fs' and target.resolve() != target:
-                raise ValueError('工作区路径不能经过符号链接')
-            return {'root': self.root, 'resource_kind': 'directory'}
         scoped_read = self._interaction_read(workspace, target, action, directory, check_canonical)
         if scoped_read:
             return scoped_read
@@ -123,6 +124,10 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
                 if check_canonical and target.resolve() != target:
                     raise ValueError('请直接使用规范路径，不能授权符号链接') from exc
             raise MissingPermission(resource) from exc
+
+    def _binding_read_only(self, workspace_id):
+        return bool(self.store.query('''SELECT 1 FROM session_workspaces
+            WHERE session=? AND workspace_id=? AND access='read' ''', (self.session, workspace_id)))
 
     def _resolve(self, path, action, *, directory=False, create_default=False):
         w, target = self._target(path, directory=directory)
@@ -159,6 +164,9 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
 
     def check_access(self, path, action='read'):
         self._resolve(path, action)
+
+    def authorize_execution(self, required_access):
+        self._authorize(self.workspace, Path(self.root), required_access, directory=True, check_canonical=False)
 
     def mkdir(self, path, *, parents=False):
         ws, relative, space, _ = self._resolve(path, 'write', directory=True)
@@ -230,19 +238,6 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
     def revert(self,cid):
         record=self.registry.find_change(cid,self.session)
         if not record:raise ValueError('变更不存在')
-        if record.get('gateway'):
-            workspace = self.catalog.get(record['workspace_id'])
-            if self.user_scoped:
-                # The session can select another workspace after this change was made.
-                if not self.store.query('''SELECT 1 FROM device_location_owners d JOIN session_owners s
-                        ON s.principal=d.principal WHERE s.session=? AND d.location=?''',
-                        (self.session, workspace['location_id'])):
-                    raise PermissionError('变更所属设备未授权')
-            else:
-                self._authorize(workspace, Path(workspace['root'])/record['path'], 'write')
-            endpoint = self.registry.get(workspace['kind'],workspace['location_id']).open(
-                workspace, WorkspaceContext(self.session,self.run,self.task,self.step))
-            return endpoint.revert(cid)
         if record.get('move_data'):
             if record['status'] != 'committed':
                 raise ValueError('只能撤销已完成的移动')
@@ -252,24 +247,30 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
             result = self.move(details['destination']['path'], details['source']['path'],
                                expected_source_version=details['version'], reverts=cid)
             return str(result['change_id'])
-        backend = record['backend'] or 'device_fs'
-        location = record['location_id'] or self.catalog.device_id
+        workspace = self.catalog.get(record['workspace_id']) if record.get('workspace_id') else None
+        backend = record.get('backend') or 'device_fs'
+        location = record.get('location_id') or self.catalog.device_id
+        if workspace and (workspace['kind'], workspace['location_id']) != (backend, location):
+            raise PermissionError('变更记录的位置与原工作空间不一致')
         root = Path(record['root'])
-        target = root / record['path']
-        # Original root and blob location are authoritative, including pre-v0.5 records.
-        original = dict(id=record['workspace_id'], kind=backend, location_id=location,
-                        root=str(root), blob_root=record['blob_root'] or str(self.catalog.data/'blobs'))
+        original = dict(workspace or {}, id=record.get('workspace_id'), kind=backend, location_id=location,
+                        root=str(root), blob_root=record.get('blob_root') or str(self.catalog.data/'blobs'))
         if backend == 'cloud_storage':
-            loc = self.store.query('SELECT * FROM workspace_locations WHERE id=?', (location,))[0]
-            location_root = Path(loc['root'])
-            self._authorize(original, target.relative_to(location_root), 'write')
-            original.update(location_root=str(location_root), root=root.relative_to(location_root).as_posix())
-        else:
-            self._authorize(original, target, 'write')
+            if 'location_root' not in original:
+                original['location_root'] = self.store.query(
+                    'SELECT root FROM workspace_locations WHERE id=?', (location,))[0]['root']
+            if root.is_absolute():
+                root = root.relative_to(Path(original['location_root']))
+            original['root'] = str(root)
+        target = root / record['path']
+        binding = self.catalog.binding_for_change(record, workspace, self.owner)
+        self._authorize(original, target, 'write', binding=binding)
         connector = self.registry.get(backend, location)
-        ws=connector.open(original,WorkspaceContext(self.session,self.run,record['task_id'],self.step))
+        ws = connector.open(original, WorkspaceContext(self.session, self.run, record.get('task_id'), self.step))
         return ws.revert(cid)
     def check_grant_root(self, root: str) -> str:
+        if not self.access.allow_external:
+            raise PermissionError('当前工作空间不支持授权额外目录')
         self.catalog._safe_root(root)
         return self.catalog.device_id
 
@@ -279,8 +280,7 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
         Trusted application entry point, never expose directly as an unapproved tool.
         Endpoint authorization remains enforced on subsequent operations.
         """
-        if self.user_scoped:
-            raise PermissionError('云端用户不能授权共享主机目录')
+        self.check_grant_root(path)
         if access not in ('read', 'write'):
             raise ValueError('access 必须为 read 或 write')
         return self.catalog.grant(path, access, self.run)

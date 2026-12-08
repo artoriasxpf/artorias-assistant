@@ -2,6 +2,7 @@
 import hashlib
 from pathlib import Path
 from artorias_runtime.permissions import Permissions
+from artorias_runtime.workspace.catalog import WorkspaceCatalog, personal_location
 from artorias_shared.ids import uid
 from artorias_shared.identity import principal
 
@@ -13,6 +14,7 @@ class UserCommands:
         self.store = store
         self.commands = commands
         self.grants = Permissions(store)
+        self.catalog = WorkspaceCatalog(store)
 
     def require_session(self, sid):
         if not self.store.query('SELECT 1 FROM session_owners WHERE session=? AND principal=?',
@@ -32,24 +34,19 @@ class UserCommands:
 
     def workspace(self, sid):
         self.require_session(sid)
-        return self.store.query("""SELECT w.id,w.name,w.location_id,w.root,l.kind FROM session_workspaces s
-            JOIN workspaces w ON w.id=s.workspace_id JOIN workspace_locations l ON l.id=w.location_id
-            WHERE s.session=?""", (sid,))[0]
+        workspace = self.catalog.current(sid)
+        self.catalog.access_for(workspace, principal.get())
+        return {key: workspace[key] for key in ('id', 'name', 'location_id', 'root', 'kind')}
 
     def workspaces(self):
-        user = principal.get()
-        personal = 'cloud-user-' + hashlib.sha256(user.encode()).hexdigest()
-        return self.store.query("""SELECT w.id,w.location_id,w.root,w.name,l.kind FROM workspaces w
-            JOIN workspace_locations l ON l.id=w.location_id
-            LEFT JOIN device_location_owners o ON o.location=w.location_id
-            WHERE o.principal=? OR w.location_id=? ORDER BY w.name,w.id""",(user,personal))
+        return self.catalog.for_owner(principal.get())
 
     def select_workspace(self, sid, wid):
         self.require_session(sid)
-        if not any(item['id']==wid for item in self.workspaces()):
-            raise KeyError(wid)
-        from artorias_runtime.workspace.catalog import WorkspaceCatalog
-        WorkspaceCatalog(self.store).select(sid,wid)
+        try:
+            self.catalog.select(sid, wid)
+        except PermissionError as exc:
+            raise KeyError(wid) from exc
         return self.workspace(sid)
 
     def _workspace_registry(self, sid):
@@ -156,7 +153,7 @@ class UserCommands:
         if not user:
             raise PermissionError('缺少用户身份')
         sid = uid()
-        location = 'cloud-user-' + hashlib.sha256(user.encode()).hexdigest()
+        location = personal_location(user)
         root = 'personal'
         with self.store.tx() as db:
             db.execute('INSERT INTO sessions(id) VALUES(?)', (sid,))

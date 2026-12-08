@@ -7,7 +7,7 @@ import httpx
 
 from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob, digest, execution_result
-from artorias_runtime.permissions import fingerprint
+from artorias_runtime.permissions import MissingPermission, fingerprint
 from artorias_shared.ports.execution import WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort
 from artorias_shared.workspace import WorkspaceFilesPort
 
@@ -26,8 +26,6 @@ class WorkspaceExecutionDispatcher:
         self.service = service
 
     async def run(self, ws: WorkspaceAuthorizationPort, call_id, req, approve, emit, name):
-        if ws.user_scoped and (req.read_roots or req.write_roots):
-            raise PermissionError('执行范围必须限定在用户工作空间内')
         binding = ws.describe()
         runner = runner_for(self.service, ws)
         if runner is None:
@@ -52,7 +50,7 @@ class WorkspaceExecutionDispatcher:
                         raise DirectoryAccessError(path, access, 'protected_directory', str(error)) from error
                     try:
                         ws._authorize(workspace, target, access, directory=True, check_canonical=False)
-                    except PermissionError:
+                    except MissingPermission:
                         approval.append({'path': path, 'access': access,
                                          'root': str(target), 'location_id': binding['location_id'],
                                          'workspace_id': binding['id']})
@@ -74,6 +72,9 @@ class WorkspaceExecutionDispatcher:
         row = repo.get(eid)
         if row is not None and request_hash != row['request_hash']:
             raise ValueError('同一工具调用参数或绑定位置发生变化')
+        required_access = 'write' if req.mode == 'workspace_rw' else 'read'
+        if row is None or row['status'] == 'awaiting_approval':
+            ws.authorize_execution(required_access)
         try:
             additional_access = row['plan'].get('additional_directory_access', []) if row else directories()
         except DirectoryAccessError as error:
@@ -114,6 +115,7 @@ class WorkspaceExecutionDispatcher:
                 row = repo.get(eid)
             else:
                 try:
+                    ws.authorize_execution(required_access)
                     for item in directories():
                         if item not in additional_access:
                             raise DirectoryAccessError(item['path'], item['access'], 'directory_authorization_changed',

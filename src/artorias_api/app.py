@@ -251,7 +251,7 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
                                 persistent=body.get('persistent', True) is True)
     @app.post('/api/sessions/{sid}/workspace')
     def select_workspace(sid:str,body:dict):
-        return catalog.select(sid,body['workspace_id'])
+        return catalog.select(sid,body['workspace_id'],body.get('access'))
     from artorias_runtime.permissions import Permissions
     permissions = Permissions(store)
 
