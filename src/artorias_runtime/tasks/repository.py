@@ -6,6 +6,7 @@ from artorias_runtime.integrations.search.tasks.indexing import TaskSearch
 from .errors import CriterionReferenceError, PlanInstallError
 from .requirements import requirements_for, initial_requirements, apply_patch
 from .models import Plan, TaskDefinition, stored_review_rules
+from .ordering import ordered_steps, task_group
 from pathlib import Path
 from .memory import refresh, deliver_result
 
@@ -37,7 +38,7 @@ class TaskRepository:
         keys = [i.key for i in plan.items]
         if len(keys)!=len(set(keys)) or (plan.kind=='tasks') != bool(keys):
             raise ValueError('Invalid task count/keys')
-        owners = {i.key: i.task_group if i.task_group is not None else i.key for i in plan.items}
+        owners = {item.key: task_group(item) for item in plan.items}
         definitions = {}
         for item in plan.items:
             group = owners[item.key]
@@ -47,12 +48,7 @@ class TaskRepository:
             refs = [*item.depends_on, *(w.step_key for w in item.step_spec.wait_for)]
             if any(owners.get(key) != group for key in refs):
                 raise PlanInstallError('依赖步骤必须属于同一个任务', {'code': 'cross_task_dependency'})
-        ordered, remaining = [], list(plan.items)
-        while remaining:
-            ready = [i for i in remaining if (set(i.depends_on) | {w.step_key for w in i.step_spec.wait_for})<=set(x.key for x in ordered)]
-            if not ready: raise ValueError('Invalid or cyclic dependencies')
-            ordered.extend(ready)
-            remaining = [i for i in remaining if i not in ready]
+        ordered = ordered_steps(plan.items)
         for item in ordered:
             if item.relation == 'new':
                 if item.task_id: raise ValueError('New task cannot reference an existing ID')

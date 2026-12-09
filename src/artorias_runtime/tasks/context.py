@@ -6,10 +6,14 @@ from .verification import claim_scope
 class ContextBuilder:
     def __init__(self, repo, budget=24000):
         self.repo, self.budget = repo, budget
-    def build(self, run, step):
+    def build(self, run, step, *, isolated=False):
         store=self.repo.store
         old=store.query('SELECT body FROM context_snapshots WHERE run=? AND key=?',(run['id'],step['key']))
-        if old: return json.loads(old[0]['body'])
+        if old:
+            body = json.loads(old[0]['body'])
+            if isolated:
+                body['history'] = [entry for entry in body['history'] if entry['role'] == 'task_result']
+            return body
         task=store.query('SELECT * FROM tasks WHERE id=? AND session=?',(step['task'],run['session']))[0]
         scope=json.loads(step['scope'])
         dependencies=[]
@@ -29,7 +33,7 @@ class ContextBuilder:
         body={'effective_requirements':effective,'selection_policy':'task-memory-v2','task':task,'execution_scope':scope['step_spec'],'dependency_results':dependencies,'source_results':[],'history':[], 'accepted_dependencies':store.query("SELECT criterion_id,criterion_version,evidence_version,assessment_id FROM task_step_waits WHERE run=? AND consumer=? AND state='satisfied'",(run['id'],step['key']))}
         body["claim_scope"] = claim_scope(scope["step_spec"], effective["criteria"])
         # A character budget, intentionally not advertised as a token budget.
-        essential=len(json.dumps(body,ensure_ascii=False))+len(run['input'])
+        essential=len(json.dumps(body,ensure_ascii=False))+len(scope['step_spec']['goal'] if isolated else run['input'])
         if essential>self.budget: raise ValueError('Required context exceeds budget; refine the request')
         attempt = previous_attempt(store, run['session'], step['task'], run['id'])
         if not attempt and task['source_task']:
@@ -64,7 +68,7 @@ class ContextBuilder:
                         break
                 essential+=size
                 body['source_results'].append(with_preview)
-        recent=store.query("SELECT m.* FROM messages m JOIN runs r ON r.id=m.run WHERE m.role='user' AND m.session=? AND r.status='completed' AND m.run!=? ORDER BY m.rowid DESC LIMIT 6",(run['session'],run['id']))
+        recent=[] if isolated else store.query("SELECT m.* FROM messages m JOIN runs r ON r.id=m.run WHERE m.role='user' AND m.session=? AND r.status='completed' AND m.run!=? ORDER BY m.rowid DESC LIMIT 6",(run['session'],run['id']))
         related=store.query("SELECT run,key,result FROM task_steps WHERE task=? AND status='delivered' AND run!=? ORDER BY updated_at DESC,rowid DESC LIMIT 5",(step['task'],run['id']))
         related=[{'id':m['run']+':'+m['key'],'run':m['run'],'role':'task_result','content':m['result'][:4000], 'result_ref':{'run_id':m['run'],'step_key':m['key']}} for m in related]
         used=set()
@@ -78,5 +82,8 @@ class ContextBuilder:
         with store.tx() as c:
             c.execute('INSERT OR IGNORE INTO context_snapshots(run,key,body) VALUES(?,?,?)',
                       (run['id'], step['key'], json.dumps(body, ensure_ascii=False)))
-            return json.loads(c.execute('SELECT body FROM context_snapshots WHERE run=? AND key=?',
+            body = json.loads(c.execute('SELECT body FROM context_snapshots WHERE run=? AND key=?',
                                         (run['id'], step['key'])).fetchone()[0])
+        if isolated:
+            body['history'] = [entry for entry in body['history'] if entry['role'] == 'task_result']
+        return body

@@ -97,8 +97,13 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
     import artorias_runtime.agent.service as module
     from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles
+    model_requests = []
     class Model(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):return self
+
+        def _generate(self, messages, *args, **kwargs):
+            model_requests.append(messages)
+            return super()._generate(messages, *args, **kwargs)
     model=Model(disable_streaming=True,messages=iter([
         AIMessage(content='',tool_calls=[{'name':'project_write','args':{'path':'a.txt','content':'A'},'id':'a','type':'tool_call'}]),
         finish_message('A written. This step cannot write B.'),
@@ -117,6 +122,8 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
     async def collect():return [event async for event in runtime.execute(r)]
     events=asyncio.run(collect())
     assert events[-1][1]['text']=='已写入 a.txt 和 b.txt。'
+    assert [next(message.content for message in request if message.type == 'human')
+            for request in model_requests[:-1]] == ['写 A', '写 A', '写 B', '写 B']
     assert [p['text'] for kind, p in events if kind=='task.delivered']==[
         'A written. This step cannot write B.', 'B written',
     ]
@@ -281,3 +288,97 @@ def test_single_step_internal_references_are_composed_for_user(tmp_path, monkeyp
     events = asyncio.run(collect())
     assert events[-1] == ('assistant.final', {'text': '方案按回合保存执行状态，恢复时可避免重复执行。'})
     assert db.query('SELECT result FROM task_steps')[0]['result'] == draft
+
+
+@pytest.fixture(params=['local', 'leased_sqlite', 'leased_postgres'])
+def task_group_runtimes(request, tmp_path, monkeypatch):
+    if request.param != 'leased_postgres':
+        first = Store(tmp_path/'app.sqlite')
+        yield first, Store(first.path), request.param != 'local'
+        return
+
+    import os
+    from uuid import uuid4
+
+    dsn = os.getenv('ARTORIAS_TEST_POSTGRES_DSN')
+    if not dsn:
+        pytest.skip('ARTORIAS_TEST_POSTGRES_DSN not configured')
+    import psycopg
+    from psycopg import sql
+    from artorias_runtime.storage.postgres.store import PostgresStore
+
+    schema = 'test_group_' + uuid4().hex
+    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'remote')
+    monkeypatch.setenv('ARTORIAS_SEARCH_TOKEN', 'test')
+    monkeypatch.setenv('ARTORIAS_SEARCH_URL', 'http://127.0.0.1:1')
+    try:
+        yield (PostgresStore(dsn, tmp_path/'a'/'app.sqlite', schema=schema),
+               PostgresStore(dsn, tmp_path/'b'/'app.sqlite', schema=schema), True)
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as connection:
+            connection.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+
+
+def test_group_chain_stays_together_across_runtime_attempts(tmp_path, task_group_runtimes):
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.results import result_tool
+
+    first, second, leased = task_group_runtimes
+    session = first.session()
+    rid = first.submit(session, '分析项目，保存报告，再创建合同', 'grouped')['id']
+    analyze = plan_item(key='analyze', goal='分析项目')
+    save = plan_item(key='save_report', goal='保存报告', depends_on=['analyze'])
+    contract = plan_item(key='create_contract', goal='创建合同')
+    analyze.task_group = save.task_group = 0
+    save.initial_requirements = analyze.initial_requirements
+    plan = Plan(kind='tasks', items=[analyze, contract, save])
+    repo = TaskRepository(first)
+    run = first.query('SELECT * FROM runs WHERE id=?', (rid,))[0]
+    original_plan = plan.model_dump_json()
+    installed = repo.install(run, plan, [])
+    assert [item.key for item in installed.items] == ['analyze', 'save_report', 'create_contract']
+    # Legacy runs may already have the old breadth-first ordering persisted.
+    with first.tx() as db:
+        db.execute('UPDATE task_plans SET plan=? WHERE run=?', (original_plan, rid))
+        move_to_end = 'DEFAULT' if hasattr(first, 'dsn') else '(SELECT max(rowid)+1 FROM task_steps)'
+        db.execute(f"UPDATE task_steps SET rowid={move_to_end} WHERE run=? AND key='save_report'", (rid,))
+
+    calls = []
+
+    class Engine:
+        async def execute(self, scoped):
+            key = scoped['step_key']
+            calls.append((key, scoped['execution_request'], scoped['task_context']))
+            yield 'step.submitted', submission(key).model_dump()
+
+    workers = [Scheduler(store, TaskRuntime(tmp_path, store, Engine()), leased=leased)
+               for store in (first, second)]
+
+    async def drive():
+        for i in range(10):
+            worker = workers[i % len(workers)]
+            claim = worker.store.claim(worker.owner) if leased else worker.store.claim()
+            if not claim:
+                return
+            if leased:
+                await worker._leased_execute(claim)
+            else:
+                await worker.execute(claim)
+        pytest.fail('orchestration did not settle')
+
+    asyncio.run(drive())
+    assert first.query('SELECT status FROM runs WHERE id=?', (rid,))[0]['status'] == 'completed'
+    assert [(key, request) for key, request, _ in calls] == [
+        ('analyze', '分析项目'), ('save_report', '保存报告'), ('create_contract', '创建合同'),
+    ]
+    assert [entry['key'] for entry in calls[1][2]['dependency_results']] == ['analyze']
+    assert calls[2][2]['dependency_results'] == []
+    assert calls[2][2]['history'] == []
+    task = calls[1][2]['task']['id']
+    assert result_tool(first, session, task, rid, 'save_report').invoke({
+        'run_id': rid, 'step_key': 'analyze',
+    })['content'] == 'analyze'
+    with pytest.raises(ValueError, match='not a declared dependency'):
+        result_tool(first, session, task, rid, 'analyze').invoke({
+            'run_id': rid, 'step_key': 'save_report',
+        })

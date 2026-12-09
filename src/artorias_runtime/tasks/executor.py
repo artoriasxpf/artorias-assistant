@@ -1,4 +1,5 @@
 from .models import Plan, FinishStep
+from .ordering import ordered_steps
 from .verification import assess
 from .repository import TaskRepository
 from .context import ContextBuilder
@@ -43,7 +44,17 @@ class TaskRuntime:
             async with aclosing(self.engine.execute(run)) as events:
                 async for event in events:yield event
             return
-        steps=self.store.query('SELECT * FROM task_steps WHERE run=? ORDER BY rowid',(run['id'],))
+        by_key = {step['key']: step for step in self.store.query(
+            'SELECT * FROM task_steps WHERE run=?', (run['id'],))}
+        started = self.store.query(
+            "SELECT payload FROM events WHERE run=? AND kind='task.started' ORDER BY seq DESC LIMIT 1",
+            (run['id'],),
+        )
+        active_key = json.loads(started[0]['payload']).get('key') if started else None
+        steps = [by_key[item.key] for item in ordered_steps(plan.items, active_key=active_key)]
+        if run.get('decision') and not run.get('dispatch_work'):
+            # Resume the approval's graph before starting newly unblocked work.
+            steps.sort(key=lambda step: step['status'] != 'waiting')
         results=[]
         def record(step, text, outcome):
             scope = json.loads(step['scope'])
@@ -52,7 +63,10 @@ class TaskRuntime:
                 'dependencies': [*scope['depends_on'], *(item['step_key'] for item in scope['step_spec']['wait_for'])],
             })
 
-        delivered=set()
+        delivered = {
+            step['key'] for step in steps if step['status'] == 'delivered'
+            and json.loads(step['result_json'])['submitted']['step_outcome'] == 'completed'
+        }
         pending=False
         for step in steps:
             if step['status'] == 'failed' and run.get('dispatch_work'):
@@ -62,8 +76,6 @@ class TaskRuntime:
             if step['status']=='delivered':
                 outcome = json.loads(step['result_json'])['submitted']['step_outcome']
                 record(step, step['result'], outcome)
-                if outcome=='completed':
-                    delivered.add(step['key'])
                 continue
             gates=self.store.query('SELECT state FROM task_step_waits WHERE run=? AND consumer=?',(run['id'],step['key']))
             if any(g['state']=='needs_replan' for g in gates):
@@ -132,6 +144,9 @@ class TaskRuntime:
         if pending:
             yield 'task.awaiting_review',{}
             return
+        # Keep the final reply in plan order even when a resumed group ran first.
+        positions = {item.key: index for index, item in enumerate(ordered_steps(plan.items))}
+        results.sort(key=lambda result: positions[result['key']])
         model_factory = getattr(self.engine, 'model_factory', None)
         if hasattr(self.engine, 'session_model'):
             model_factory = lambda: self.engine.session_model(run['session'])
@@ -157,10 +172,13 @@ class TaskRuntime:
             user_texts = [run['input'], *(row['content'] for row in recent if row['role'] == 'user')]
             interaction_locations = [item for item in locations if item and item['intent'].strip()
                                      and any(item['intent'] in user_text for user_text in user_texts)]
+        isolated = bool(self.store.query('SELECT 1 FROM task_steps WHERE run=? AND key<>? LIMIT 1',
+                                         (run['id'], step['key'])))
         return dict(run, allowed_tool_groups=groups, interaction_locations=interaction_locations,
-                    step_key=step['key'],
-                    task_step_id=step['key'], task_id=step['task'],
-                    thread_id=run['id']+':'+step['key'], task_context=self.context.build(run, step))
+                    step_key=step['key'], task_step_id=step['key'], task_id=step['task'],
+                    thread_id=run['id']+':'+step['key'],
+                    task_context=self.context.build(run, step, isolated=isolated),
+                    execution_request=scope['step_spec']['goal'] if isolated else run['input'])
 
     async def execute_unit(self, run):
         step = self.store.query('SELECT * FROM task_steps WHERE run=? AND key=?',
