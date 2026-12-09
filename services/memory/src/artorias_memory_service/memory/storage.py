@@ -4,6 +4,7 @@ from contextlib import contextmanager
 
 from ..storage.database import SearchDatabase
 from .preferences import Preferences
+from .projects import migrate_projects
 
 
 class MemoryDatabase:
@@ -34,6 +35,7 @@ class MemoryDatabase:
             )''')
 
             Preferences.migrate(db)
+            migrate_projects(db)
 
     @property
     def lock(self):

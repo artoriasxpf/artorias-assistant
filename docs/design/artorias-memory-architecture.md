@@ -253,3 +253,11 @@ flowchart TD
 | 部署和测试起点 | src/artorias_local_app/{main,memory_process,bootstrap}.py；src/artorias_cloud_app/；tests/test_task_search.py、test_search_service.py、test_context_compaction.py、test_postgres_storage.py |
 
 [本次审阅的固定源码版本](https://github.com/artoriasxpf/artorias-assistant/tree/44f461212c8409596a591fcc083b31fe7c9cdf13)
+
+## P2 B/C 当前实现
+
+项目通过 `/project register <目录>` 显式确认。Runtime 登记同一用户、存储位置和项目根的稳定 ID。在 Step 或 Unit 解析资源之后，Runtime 用实际输入与输出位置匹配最深根，未明确提供路径时使用 Task 工作区。多位置未一致绑定时不注入项目记忆。
+
+`/project remember <目录> :: <约定>` 生成带来源 ID 的已确认事实。业务库保存项目登记、用户原消息归属及线程已选引用，Memory 库保存事实版本和撤销标记。显式撤销删除事实正文并保留旧 ID 的撤销标记。当前来源类型是用户显式确认消息，历史任务的自动归纳属于 P3。
+
+自动召回按 Step 或 Unit 目标和生效约束进行。主动检索的引用仅在签发它的线程内可以回读。每个模型请求复核当前作用域、原消息的归属、事实版本与撤销状态，然后在最多 2,000 tokens、模型窗口输入预算的 8% 和当次剩余预算内装配。事实正文通过请求投影传入模型，图状态仅记录工具引用。线程记录实际注入的 ID、版本、方式、偏移及估算 token 用量。恢复后的新请求重新计算这些条件。

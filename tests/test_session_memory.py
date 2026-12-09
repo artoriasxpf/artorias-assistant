@@ -60,7 +60,7 @@ def deployment(request, tmp_path, monkeypatch):
             with psycopg.connect(memory_dsn) as connection:
                 source = store.query('SELECT id FROM memory_identity')[0]['id']
                 for table in ('memory_inbox', 'memory_summary_jobs', 'memory_session_summaries',
-                              'memory_preferences', 'memory_preference_requests'):
+                              'memory_preferences', 'memory_preference_requests', 'memory_project_facts'):
                     connection.execute(SQL('DELETE FROM artorias_memory.{} WHERE source=%s').format(Identifier(table)),
                                        (source,))
             cleanup()
@@ -468,3 +468,108 @@ def test_memory_service_lifespan_recovers_from_offline_source(tmp_path, monkeypa
                          dict(body, kinds=['preference'])):
             assert memory.post('/v2/memory/search', json=filtered, headers=headers).json()['hits'] == []
         assert memory.post('/v2/memory/search', json=body).status_code == 401
+
+
+def test_project_registration_recall_handles_and_revocation(deployment, tmp_path):
+    from artorias_local_app.bootstrap import create_engine
+    from artorias_runtime.integrations.memory.projects import ProjectMemory
+    from artorias_runtime.integrations.memory.tools import project_memory_tools
+
+    store, client, _ = deployment
+    engine = create_engine(tmp_path, store)
+    projects = ProjectMemory(store, client, engine.workspace_factory)
+    first, second = store.session(), store.session()
+    for name in ('reports', 'other'):
+        (tmp_path/'workspaces'/'default'/name).mkdir(parents=True)
+
+    def command(session, text):
+        run = dict(store.submit(session, text, text), session=session, input=text)
+        reply = asyncio.run(projects.apply(run))
+        store.finish(run, 'completed', reply)
+        return run, reply
+
+    assert '已登记' in command(first, '/project register .')[1]
+    assert '已登记' in command(first, '/project register reports')[1]
+    _, remembered = command(first, '/project remember reports :: Render the project report as Markdown.')
+    ref = remembered.split()[-1].rstrip('。')
+    assert 'Render the project report' in command(second, '/project list reports')[1]
+    assert '尚无' in command(second, '/project list other')[1]
+
+    run = submit(store, second, 'report')
+    run['interaction_locations'] = [{'intent': 'reports'}]
+    worker = projects.execution(run, engine.workspace_factory(run), 'unit:report', 'render report')
+    sibling = projects.execution(run, engine.workspace_factory(run), 'unit:sibling', 'unrelated')
+    assert worker.current()[0]['id'] == ref
+    assert not sibling.current()
+    search, read = project_memory_tools(worker)
+    found = asyncio.run(search.ainvoke({'query': 'report', 'limit': 1}))
+    assert found['hits'] == [{'id': ref, 'version': 1}]
+    assert asyncio.run(project_memory_tools(sibling)[1].ainvoke({'ref': ref, 'version': 1}))['status'] == 'unavailable'
+    receipt = asyncio.run(read.ainvoke({'ref': ref, 'version': 1, 'limit': 10}))
+    assert receipt['status'] == 'queued_for_context' and receipt['has_more']
+    chosen = worker.current()
+    assert chosen[0]['mode'] == 'active' and chosen[0]['text'] == 'Render the'
+    worker.record(chosen)
+    row = store.query('SELECT body FROM memory_project_threads WHERE thread=?', ('unit:report',))[0]
+    assert json.loads(row['body'])['injected'][0]['id'] == ref
+    assert 'Render the' not in row['body']
+
+    unauthorized = dict(run, interaction_locations=[{'intent': 'other'}])
+    assert not projects.execution(unauthorized, engine.workspace_factory(unauthorized),
+                                  'unit:report', 'report').current()
+
+    assert '已撤销' in command(second, f'/project forget reports :: {ref}')[1]
+    restored = projects.execution(run, engine.workspace_factory(run), 'unit:report', 'report')
+    assert not restored.current() and restored.read(ref, 1, 0, 10)['status'] == 'unavailable'
+    assert '已被撤销' in command(first, '/project remember reports :: Render the project report as Markdown.')[1]
+
+
+def test_project_notes_are_request_only(deployment, tmp_path):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from artorias_local_app.bootstrap import create_engine
+    from artorias_runtime.integrations.memory.projects import ProjectMemory
+
+    store, client, _ = deployment
+    session = store.session()
+    requests = []
+
+    class Model(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            requests.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    model = Model(disable_streaming=True, messages=iter([]))
+    engine = create_engine(tmp_path, store, model_factory=lambda: model)
+    projects = engine.project_memory = ProjectMemory(store, client, engine.workspace_factory)
+    (tmp_path/'workspaces'/'default').mkdir(parents=True)
+
+    async def command(text):
+        run = dict(store.submit(session, text, text), session=session, input=text)
+        return await projects.apply(run)
+
+    async def execute(run):
+        return [event async for event in engine.execute(run)]
+
+    asyncio.run(command('/project register .'))
+    remembered = asyncio.run(command('/project remember . :: Report marker ORCHID-218.'))
+    ref = remembered.split()[-1].rstrip('。')
+    model.messages = iter([
+        AIMessage(content='', tool_calls=[{'name': 'search_memory', 'args': {'query': 'ORCHID'},
+                                         'id': 'search-1', 'type': 'tool_call'}]),
+        AIMessage(content='', tool_calls=[{'name': 'read_memory', 'args': {'ref': ref, 'version': 1},
+                                         'id': 'read-1', 'type': 'tool_call'}]),
+        AIMessage(content='done'), AIMessage(content='done'),
+    ])
+    run = dict(submit(store, session, 'project-request'), input='Make a report', step_key='s',
+               task_context={'execution_scope': {'goal': 'Report'}}, execution_request='Make a report')
+    assert asyncio.run(execute(run))
+    assert any(message.name == 'artorias_project_memory' and 'ORCHID-218' in message.content
+               and '"mode": "active"' in message.content for message in requests[-1])
+    assert not any('ORCHID-218' in str(message.content) for message in requests[-1] if message.type == 'tool')
+    asyncio.run(command(f'/project forget . :: {ref}'))
+    assert asyncio.run(execute(run))
+    assert not any('ORCHID-218' in str(message.content) for message in requests[-1])

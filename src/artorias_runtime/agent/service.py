@@ -176,12 +176,25 @@ class DeepAgentRuntime:
             f'结束当前执行时必须单独调用 {submission_tool}，参数必须按该工具的 Schema 构造。'
             if submission_tool else ''
         )
+        projects = getattr(self, 'project_memory', None)
+        project_execution = None
+        if projects and run.get('task_context'):
+            from artorias_runtime.integrations.memory.tools import project_memory_tools
+
+            goal = general.unit['goal'] if general else run['task_context']['execution_scope']['goal']
+            requirements = run['task_context'].get('effective_requirements', {})
+            constraints = requirements.get('constraints', {})
+            hints = [rule['text'] for rule in constraints.values()] if isinstance(constraints, dict) else constraints
+            query = '\n'.join([goal, *hints])
+            project_execution = projects.execution(run, ws, thread_id, None if general and not child and general.results else query)
+            tools.extend(project_memory_tools(project_execution))
         mode = compaction_mode()
         compaction = ContextCompaction(
             self.store, run['session'], thread_id, ws, mode=mode,
             can_summarize=general.can_summarize if general else None,
             reserve=general.reserve if general else None,
             user_preferences=(lambda: preferences.read(run)) if preferences else None,
+            project_memory=project_execution,
         )
         if mode != 'off' and compaction.allow_history and 'project_read' in tool_names:
             tools.append(history_tool())

@@ -29,6 +29,12 @@ class TaskRuntime:
                 item.pop('analysis', None)
             plan = Plan.model_validate(saved_plan)
         else:
+            projects = getattr(self, 'project_memory', None)
+            if projects:
+                reply = await projects.apply(run)
+                if reply is not None:
+                    yield 'assistant.final', {'text': reply}
+                    return
             preferences = getattr(self, 'user_preferences', None)
             if preferences:
                 reply = await preferences.apply(run)
@@ -183,6 +189,7 @@ class TaskRuntime:
         isolated = bool(self.store.query('SELECT 1 FROM task_steps WHERE run=? AND key<>? LIMIT 1',
                                          (run['id'], step['key'])))
         return dict(run, allowed_tool_groups=groups, interaction_locations=interaction_locations,
+                    project_locations_unresolved=len(interaction_locations) < sum(bool(item) for item in locations),
                     step_key=step['key'], task_step_id=step['key'], task_id=step['task'],
                     thread_id=run['id']+':'+step['key'],
                     task_context=self.context.build(run, step, isolated=isolated),

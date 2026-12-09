@@ -21,6 +21,16 @@ def migrate(db):
             PRIMARY KEY(session, ordinal)
         );
         CREATE TABLE IF NOT EXISTS memory_command_runs (run TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS memory_projects (
+            id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL,
+            location TEXT NOT NULL, root TEXT NOT NULL, UNIQUE(owner,location,root)
+        );
+        CREATE TABLE IF NOT EXISTS memory_project_sources (
+            id TEXT PRIMARY KEY, project TEXT NOT NULL, session TEXT NOT NULL, run TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS memory_project_threads (
+            thread TEXT PRIMARY KEY, project TEXT NOT NULL, body TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS memory_outbox (
             event_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0, retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,

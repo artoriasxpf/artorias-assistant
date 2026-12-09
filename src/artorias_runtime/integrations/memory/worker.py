@@ -8,6 +8,7 @@ from time import time
 
 from .client import MemoryClient, Unavailable
 from .preferences import UserPreferences
+from .projects import ProjectMemory
 from .sources import enabled
 from .summary import SessionMemory
 
@@ -63,6 +64,9 @@ def wire_memory(store, runtime):
         preferences = UserPreferences(store, client)
         runtime.user_preferences = preferences
         runtime.task_planner.user_preferences = runtime.engine.user_preferences = preferences
+        runtime.project_memory = runtime.engine.project_memory = ProjectMemory(
+            store, client, runtime.engine.workspace_factory,
+        )
         return MemoryRelay(store, client)
     except BaseException:
         client.close()

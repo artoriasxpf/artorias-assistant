@@ -33,3 +33,6 @@ class MemoryClient(SearchClient):
 
     def command_preference(self, command):
         return self.request('/v2/memory/commands', command)
+
+    def project_request(self, operation, scope, **fields):
+        return self.request(f'/v2/memory/projects/{operation}', dict(scope, **fields))
