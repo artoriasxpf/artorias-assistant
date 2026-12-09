@@ -306,7 +306,7 @@ def record_plan_review(store, run, round_id, update):
                 continue
             db.execute("""
                 INSERT INTO unit_plan_review_state(unit_id,last_round_id,facts,hint_reserved_at,trigger_reason)
-                VALUES (?,?,?,CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP END,?)
+                VALUES (?,?,?,CASE WHEN CAST(? AS TEXT) IS NOT NULL THEN CURRENT_TIMESTAMP END,?)
                 ON CONFLICT(unit_id) DO UPDATE SET last_round_id=excluded.last_round_id,
                     facts=excluded.facts, hint_reserved_at=excluded.hint_reserved_at,
                     trigger_reason=excluded.trigger_reason, updated_at=CURRENT_TIMESTAMP

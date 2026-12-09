@@ -75,7 +75,7 @@ class UserModelCredentials:
         candidates = self.store.query("""SELECT m.*,p.base_url,k.ciphertext
             FROM model_metadata m JOIN model_provider p ON p.id=m.provider_id
             JOIN user_model_credentials k ON k.provider_id=m.provider_id AND k.user_id=?
-            WHERE (? IS NULL OR m.model_id=?) AND m.context_window_tokens IS NOT NULL
+            WHERE (CAST(? AS TEXT) IS NULL OR m.model_id=?) AND m.context_window_tokens IS NOT NULL
             AND m.max_output_tokens IS NOT NULL AND m.body_mode IN ('json_object','json_schema')
             ORDER BY m.provider_id,m.model LIMIT 1""",
             (owner['id'], owner['selected_model'], owner['selected_model']))

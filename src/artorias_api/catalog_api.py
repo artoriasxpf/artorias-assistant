@@ -48,25 +48,36 @@ class Selection(BaseModel):
 
 
 def save_model(db, provider_id, model, identity):
-    values = model.model_dump()
-    values.update(provider_id=provider_id, model_id=identity, reasoning_levels=json.dumps(model.reasoning_levels))
     db.execute("""INSERT INTO model_metadata(provider,model,provider_id,model_id,protocol,
         context_window_tokens,max_output_tokens,supports_reasoning,reasoning_levels,body_mode,tool_mode)
-        VALUES(:provider_id,:model,:provider_id,:model_id,:protocol,:context_window_tokens,:max_output_tokens,
-        :supports_reasoning,:reasoning_levels,:body_mode,:tool_mode)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(model_id) DO UPDATE SET model=excluded.model,protocol=excluded.protocol,
         context_window_tokens=excluded.context_window_tokens,max_output_tokens=excluded.max_output_tokens,
         supports_reasoning=excluded.supports_reasoning,reasoning_levels=excluded.reasoning_levels,
-        body_mode=excluded.body_mode,tool_mode=excluded.tool_mode""", values)
-    db.execute("""UPDATE sessions SET reasoning_level=NULL WHERE selected_model=:model_id
-        AND reasoning_level NOT IN (SELECT value FROM json_each(:reasoning_levels))""", values)
+        body_mode=excluded.body_mode,tool_mode=excluded.tool_mode""",
+        (provider_id, model.model, provider_id, identity, model.protocol, model.context_window_tokens,
+         model.max_output_tokens, int(model.supports_reasoning), json.dumps(model.reasoning_levels),
+         model.body_mode, model.tool_mode))
+    update = 'UPDATE sessions SET reasoning_level=NULL WHERE selected_model=?'
+    if model.reasoning_levels:
+        placeholders = ','.join('?' for _ in model.reasoning_levels)
+        update += f' AND reasoning_level NOT IN ({placeholders})'
+    db.execute(update, (identity, *model.reasoning_levels))
 
 
 def catalog_router(store):
+    integrity_errors = (sqlite3.IntegrityError,)
+    try:
+        from psycopg import IntegrityError
+    except ImportError:
+        pass
+    else:
+        integrity_errors += (IntegrityError,)
+
     def catalog_errors():
         try:
             yield
-        except sqlite3.IntegrityError as exc:
+        except integrity_errors as exc:
             raise HTTPException(409, '名称或模型 ID 已存在，或字段不符合要求') from exc
 
     router = APIRouter(prefix='/api', dependencies=[Depends(catalog_errors)])
@@ -155,9 +166,11 @@ def catalog_router(store):
             require(db,'sessions','id',sid)
             if body.model_id:
                 require(db,'model_metadata','model_id',body.model_id)
-            if body.reasoning_level and not db.execute("""SELECT 1 FROM model_metadata,json_each(reasoning_levels)
-                WHERE model_id=? AND supports_reasoning AND value=?""",(body.model_id,body.reasoning_level)).fetchone():
-                raise ValueError('所选模型未启用该推理档位')
+            if body.reasoning_level:
+                row = db.execute("""SELECT reasoning_levels FROM model_metadata
+                    WHERE model_id=? AND supports_reasoning=1""", (body.model_id,)).fetchone()
+                if not row or body.reasoning_level not in json.loads(row['reasoning_levels']):
+                    raise ValueError('所选模型未启用该推理档位')
             db.execute('UPDATE sessions SET selected_model=?,reasoning_level=? WHERE id=?',
                        (body.model_id,body.reasoning_level,sid))
         return {}
