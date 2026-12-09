@@ -7,6 +7,7 @@ from functools import partial
 from time import time
 
 from .client import MemoryClient, Unavailable
+from .preferences import UserPreferences
 from .sources import enabled
 from .summary import SessionMemory, SessionSummarizer
 
@@ -85,6 +86,9 @@ def wire_memory(store, runtime):
         summarizer = SessionSummarizer(store, runtime.engine.session_model)
         memory = SessionMemory(store, client)
         runtime.task_planner.session_memory = runtime.engine.session_memory = memory
+        preferences = UserPreferences(store, client)
+        runtime.user_preferences = preferences
+        runtime.task_planner.user_preferences = runtime.engine.user_preferences = preferences
         return MemoryWorker(store, client, summarizer)
     except BaseException:
         client.close()

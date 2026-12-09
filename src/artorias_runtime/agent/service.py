@@ -56,6 +56,7 @@ class DeepAgentRuntime:
             self.store.emit(run['session'],run['id'],kind,{**payload,'task_id':run.get('task_id')})
         model=self.session_model(run["session"])
         scope_guidance = ''
+        preferences = None
         if run.get('task_context'):
             scope_guidance = (
                 '本轮只执行当前 execution_scope.goal 与本步约束。任务总目标和历史材料只提供背景。'
@@ -71,7 +72,13 @@ class DeepAgentRuntime:
                 {'role':'user', 'content':run.get('execution_request', run['input'])},
             ]
         else:
-            history=self.store.query("SELECT id,role,content FROM messages WHERE session=? AND (run=? OR run IN (SELECT id FROM runs WHERE status='completed')) ORDER BY rowid DESC LIMIT 30",(run['session'],run['id']))
+            preferences = getattr(self, 'user_preferences', None)
+            history = self.store.query(
+                '''SELECT id,role,content FROM messages WHERE session=?
+                AND (run=? OR run IN (SELECT id FROM runs WHERE status='completed'))
+                AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=messages.run)
+                ORDER BY rowid DESC LIMIT 30''', (run['session'], run['id']),
+            )
             history.reverse()
             memory = getattr(self, 'session_memory', None)
             summary, covered = await memory.read(run, [m['id'] for m in history]) if memory else (None, set())
@@ -174,6 +181,7 @@ class DeepAgentRuntime:
             self.store, run['session'], thread_id, ws, mode=mode,
             can_summarize=general.can_summarize if general else None,
             reserve=general.reserve if general else None,
+            user_preferences=(lambda: preferences.read(run)) if preferences else None,
         )
         if mode != 'off' and compaction.allow_history and 'project_read' in tool_names:
             tools.append(history_tool())

@@ -27,3 +27,9 @@ class MemoryClient(SearchClient):
     def settle_summary(self, job, *, action='done', summary=None, more=False):
         request = {key: job[key] for key in ('source', 'owner', 'session', 'lease', 'target')}
         self.request('/v2/memory/jobs/settle', dict(request, action=action, summary=summary, more=more))
+
+    def read_preferences(self, scope):
+        return self.request('/v2/memory/preferences/read', scope)['preferences']
+
+    def command_preference(self, command):
+        return self.request('/v2/memory/commands', command)

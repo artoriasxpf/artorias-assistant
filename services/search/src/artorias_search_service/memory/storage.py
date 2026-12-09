@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 
 from ..storage.database import SearchDatabase
+from .preferences import Preferences
 
 
 class MemoryDatabase:
@@ -31,6 +32,8 @@ class MemoryDatabase:
                 covered_ordinal BIGINT NOT NULL, version BIGINT NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY (source,owner,session)
             )''')
+
+            Preferences.migrate(db)
 
     @property
     def lock(self):

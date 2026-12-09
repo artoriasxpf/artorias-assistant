@@ -164,10 +164,11 @@ class Store:
                 return result
     def finish(self,run,status,text=None,*,approval=None):
         with self.tx() as c:
-            if status == 'completed' and text is not None and memory_sources.enabled() and c.execute(
-                'SELECT 1 FROM interaction_commits WHERE run=?', (run['id'],)
-            ).fetchone():
-                return
+            if status == 'completed' and text is not None and memory_sources.enabled():
+                if c.execute('''SELECT 1 FROM interaction_commits WHERE run=?
+                    UNION ALL SELECT 1 FROM messages m JOIN memory_command_runs c ON c.run=m.run
+                    WHERE m.run=? AND m.role='assistant' LIMIT 1''', (run['id'], run['id'])).fetchone():
+                    return
             if status == 'cancelled':
                 current = c.execute('SELECT status FROM runs WHERE id=?',(run['id'],)).fetchone()
                 if not current or current[0] not in ('queued','running','waiting','awaiting_review','work_waiting','work_active','device_waiting'):

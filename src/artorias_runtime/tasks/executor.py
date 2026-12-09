@@ -29,6 +29,12 @@ class TaskRuntime:
                 item.pop('analysis', None)
             plan = Plan.model_validate(saved_plan)
         else:
+            preferences = getattr(self, 'user_preferences', None)
+            if preferences:
+                reply = await preferences.apply(run)
+                if reply is not None:
+                    yield 'assistant.final', {'text': reply}
+                    return
             candidates=await asyncio.to_thread(self.repo.candidates, run['session'], run['input'])
             plan=await self.plan(run,candidates,install=self.repo.install)
             yield 'task.plan',plan.model_dump()
@@ -166,7 +172,9 @@ class TaskRuntime:
         if any(locations):
             recent = self.store.query(
                 """SELECT role,content FROM messages WHERE session=? AND
-                   rowid < (SELECT rowid FROM messages WHERE id=?) ORDER BY rowid DESC LIMIT 6""",
+                   rowid < (SELECT rowid FROM messages WHERE id=?)
+                   AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=messages.run)
+                   ORDER BY rowid DESC LIMIT 6""",
                 (run['session'], step['source_message_id']),
             )
             user_texts = [run['input'], *(row['content'] for row in recent if row['role'] == 'user')]

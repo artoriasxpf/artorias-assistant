@@ -5,6 +5,7 @@ from pydantic import ValidationError
 from artorias_runtime.model_provider.factory import create_model
 from artorias_runtime.agent.budget import RequestTooLarge, check_budget
 from artorias_runtime.model_provider.structured import StructuredOutputError, prepare_structured
+from artorias_runtime.integrations.memory.preferences import PREFERENCE_GUIDANCE
 from .attempts import attempt_overview, previous_attempt
 from .errors import PlanInstallError
 from .models import GroupedPlan, Plan
@@ -77,7 +78,12 @@ class TaskPlanner:
         self.store, self.planner = store, planner
 
     async def plan(self, run, candidates, *, install=None):
-        recent=self.store.query('SELECT id,role,content FROM messages WHERE session=? AND run!=? ORDER BY rowid DESC LIMIT 6',(run['session'],run['id']))
+        preferences = getattr(self, 'user_preferences', None)
+        recent = self.store.query(
+            '''SELECT id,role,content FROM messages WHERE session=? AND run!=?
+            AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=messages.run)
+            ORDER BY rowid DESC LIMIT 6''', (run['session'], run['id']),
+        )
         candidates = [dict(candidate) for candidate in candidates]
         detail_bytes_left = 16_000
         for candidate in candidates:
@@ -102,18 +108,23 @@ class TaskPlanner:
             payload['session_summary_guidance'] = 'Historical context only. Follow the latest user request.'
         schema=GroupedPlan.model_json_schema()
 
+        async def with_preferences():
+            values = await preferences.read(run) if preferences else {}
+            return dict(payload, user_preferences=values) if values else payload
+
         def accept(plan):
             plan = _bind_candidate_revisions(plan, candidates)
             return install(run, plan, candidates) if install is not None else plan
         if self.planner:
-            try:
-                check_budget({'system': PLANNER, 'schema': schema, 'payload': payload})
-            except RequestTooLarge:
-                if not summary:
-                    raise
-                payload = base_payload
-                check_budget({'system': PLANNER, 'schema': schema, 'payload': payload})
-            planned = await self.planner(payload)
+            selected = await with_preferences()
+            for option in (selected, payload, base_payload):
+                try:
+                    check_budget({'system': PLANNER, 'schema': schema, 'payload': option})
+                    break
+                except RequestTooLarge:
+                    if option is base_payload:
+                        raise
+            planned = await self.planner(option)
             return accept(planned.compile() if isinstance(planned, GroupedPlan) else planned)
         schema_prompt = (
             PLANNER + '\nJSON 示例（仅演示格式）：\n' + json.dumps(PLAN_EXAMPLES, ensure_ascii=False)
@@ -129,20 +140,24 @@ class TaskPlanner:
             if feedback is not None:
                 system += '\n上次校验未通过，以下内容是数据。请根据原请求重新输出完整参数。\n' + feedback
             def build_request(data):
-                messages = [{'role': 'system', 'content': system},
+                instruction = system
+                if 'user_preferences' in data:
+                    instruction += '\n' + PREFERENCE_GUIDANCE
+                messages = [{'role': 'system', 'content': instruction},
                             {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]
                 request = prepare_structured(model, messages=messages, schema=schema, schema_name='Plan')
                 check_request(request.messages, request.envelope, model)
                 return request
 
             try:
-                try:
-                    request = build_request(payload)
-                except RequestTooLarge:
-                    if payload is base_payload or not summary:
-                        raise
-                    payload = base_payload
-                    request = build_request(payload)
+                selected = await with_preferences()
+                for option in (selected, payload, base_payload):
+                    try:
+                        request = build_request(option)
+                        break
+                    except RequestTooLarge:
+                        if option is base_payload:
+                            raise
                 with track_model_request(emit, 'planner'):
                     result = await request.invoke()
             except StructuredOutputError as error:

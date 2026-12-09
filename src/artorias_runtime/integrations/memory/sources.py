@@ -20,6 +20,7 @@ def migrate(db):
             accepted_order BIGINT NOT NULL,
             PRIMARY KEY(session, ordinal)
         );
+        CREATE TABLE IF NOT EXISTS memory_command_runs (run TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS memory_outbox (
             event_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0, retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -74,6 +75,8 @@ def publish(db, session, kind, run, *, step=None, version=None, ordinal=None):
 
 
 def complete_interaction(db, session, run, final_message_id):
+    if db.execute('SELECT 1 FROM memory_command_runs WHERE run=?', (run,)).fetchone():
+        return
     user = db.execute("""
         SELECT id,rowid FROM messages WHERE session=? AND run=? AND role='user'
         ORDER BY rowid LIMIT 1

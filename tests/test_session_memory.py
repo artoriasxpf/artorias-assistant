@@ -56,7 +56,8 @@ def deployment(request, tmp_path, monkeypatch):
         if cleanup:
             with psycopg.connect(dsn) as connection:
                 source = store.query('SELECT id FROM memory_identity')[0]['id']
-                for table in ('memory_inbox', 'memory_summary_jobs', 'memory_session_summaries'):
+                for table in ('memory_inbox', 'memory_summary_jobs', 'memory_session_summaries',
+                              'memory_preferences', 'memory_preference_requests'):
                     connection.execute(SQL('DELETE FROM artorias_memory.{} WHERE source=%s').format(Identifier(table)),
                                        (source,))
             cleanup()
@@ -228,3 +229,152 @@ def test_chat_injects_summary_but_scoped_execution_does_not(deployment, tmp_path
 
     assert any(kind == 'step.submitted' for kind, _ in asyncio.run(execute_step()))
     assert not any('Earlier decision' in str(message.content) for message in requests[1])
+
+
+def test_explicit_preferences_across_sessions(deployment, tmp_path):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from artorias_runtime.agent.service import DeepAgentRuntime
+    from artorias_runtime.application.user_sessions import UserCommands
+    from artorias_shared.identity import principal
+    from artorias_runtime.agent.checkpoints import SQLiteCheckpointProvider
+    from artorias_runtime.integrations.memory.preferences import UserPreferences
+    from artorias_runtime.integrations.search.outbox import OutboxTextIndex
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.executor import TaskRuntime
+
+    store, client, _ = deployment
+    store.bind_identity_mode(True)
+    users = UserCommands(store, None)
+
+    def create_session(owner):
+        token = principal.set(owner)
+        try:
+            return users.create_session()['id']
+        finally:
+            principal.reset(token)
+
+    first, second, foreign = (create_session(owner) for owner in ('owner', 'owner', 'other'))
+    requests, plan_requests = [], []
+
+    class Model(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            requests.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    model = Model(disable_streaming=True, messages=iter([AIMessage(content='收到') for _ in range(4)]))
+    class Workspace:
+        def describe(self):
+            return {}
+
+    engine = DeepAgentRuntime(
+        tmp_path, store, model_factory=lambda: model,
+        checkpoint_provider=SQLiteCheckpointProvider(tmp_path/'pref-checkpoints.sqlite'),
+        workspace_factory=lambda _: Workspace(), tool_factory=lambda *_: [],
+    )
+
+    async def plan(payload):
+        plan_requests.append(payload)
+        return Plan(kind='chat')
+
+    runtime = TaskRuntime(tmp_path, store, engine=engine, planner=plan, text_index=OutboxTextIndex(client))
+    prefs = UserPreferences(store, client)
+    runtime.user_preferences = runtime.task_planner.user_preferences = engine.user_preferences = prefs
+    runtime.repo.candidates = lambda *_: []
+    scheduler = Scheduler(store, runtime)
+
+    def send(session, text, key):
+        store.submit(session, text, key)
+        run = store.claim()
+        assert run['session'] == session
+        asyncio.run(scheduler.execute(run))
+        replies = store.query("SELECT content FROM messages WHERE run=? AND role='assistant'", (run['id'],))
+        return run, replies[0]['content']
+
+    remembered, reply = send(first, '以后用中文', 'remember')
+    assert reply == '已更新偏好。'
+    assert not plan_requests and not requests
+    assert not store.query('SELECT * FROM interaction_commits WHERE run=?', (remembered['id'],))
+    send(second, '这次用英文', 'override')
+    assert plan_requests[-1]['user_preferences'] == {'language': '中文'}
+    assert plan_requests[-1]['input'] == '这次用英文'
+    assert '中文' in next(message.content for message in requests[-1] if message.name == 'artorias_user_preferences')
+    send(foreign, '你好', 'foreign')
+    assert 'user_preferences' not in plan_requests[-1]
+    assert all(message.name != 'artorias_user_preferences' for message in requests[-1])
+    send(second, '纠正：语言=英文', 'correct')
+    send(first, '请继续', 'followup')
+    assert plan_requests[-1]['user_preferences'] == {'language': '英文'}
+    assert not any('以后用中文' in str(message.content) for message in requests[-1])
+    forgotten, reply = send(first, '忘记：语言', 'forget')
+    assert reply == '已忘记这项偏好。'
+    assert '随后' in asyncio.run(prefs.apply(remembered))
+    store.finish(forgotten, 'completed', '已忘记这项偏好。')
+    assert len(store.query("SELECT id FROM messages WHERE run=? AND role='assistant'", (forgotten['id'],))) == 1
+    send(second, '请回答', 'verify-revoked')
+    assert 'user_preferences' not in plan_requests[-1]
+    assert all(message.name != 'artorias_user_preferences' and '纠正：语言=英文' not in str(message.content)
+               for message in requests[-1])
+
+
+def test_preference_conflicts_and_delayed_source(deployment):
+    store, client, _ = deployment
+    scope = ScopeResolver(store).resolve(store.session())
+    scope.pop('session')
+    first = dict(scope, name='tone', action='remember', value='formal', source_order=2,
+                 expected_version=0, request_id='first')
+    assert client.command_preference(first)['version'] == 1
+    with pytest.raises(SearchProtocolError, match='request_conflict'):
+        client.command_preference(dict(first, value='casual'))
+    forgotten = dict(first, action='forget', value=None, source_order=4,
+                     expected_version=1, request_id='forget')
+    assert client.command_preference(forgotten)['version'] == 2
+    assert client.command_preference(first)['superseded']
+    with pytest.raises(SearchProtocolError, match='stale_source'):
+        client.command_preference(dict(first, source_order=3, expected_version=2, request_id='late'))
+    with pytest.raises(SearchProtocolError, match='stale_version'):
+        client.command_preference(dict(first, source_order=5, request_id='stale'))
+    assert client.read_preferences(scope) == [{'name': 'tone', 'version': 2, 'value': None}]
+
+
+@pytest.mark.skipif(os.getenv('ARTORIAS_TEST_REAL_MEMORY') != '1', reason='configured provider opt-in required')
+def test_real_model_summarizes_new_session(deployment):
+    from artorias_runtime.model_provider.factory import create_model
+    from artorias_runtime.model_provider.settings import ModelSettings
+    from artorias_runtime.model_provider.tokens import count_input_tokens
+
+    settings = ModelSettings.from_env()
+    store, client, _ = deployment
+    session = store.session()
+    fact = 'WILLOW-1729'
+    covered = store.submit(
+        session,
+        f'会议已确认交付编号为 {fact}。'
+        + '以下是已归档的会议记录，重复说明仅用于归档。' * 60,
+        'accepted',
+    )
+    store.finish(dict(covered, session=session), 'completed', f'记录已确认的交付编号 {fact}。')
+    other = store.submit(session, '最后一轮保留原文，专用标记 TAIL-2029。', 'tail')
+    store.finish(dict(other, session=session), 'completed', '留作原文。')
+    worker = MemoryWorker(store, client, SessionSummarizer(
+        store, lambda session: create_model(settings, store=store, session=session), keep=1, threshold=1,
+    ))
+    while worker.relay_once():
+        pass
+    assert asyncio.run(worker.summarize_once())
+    run = submit(store, session, 'continue')
+    messages = store.query('SELECT id,role,content FROM messages WHERE session=? AND run=?',
+                           (session, covered['id']))
+    refs = {message['id'] for message in messages}
+    summary, covered_refs = asyncio.run(SessionMemory(store, client).read(run, list(refs)))
+    assert summary, 'Provider did not produce a usable persisted summary'
+    assert summary['covered_ordinal'] == 1 and covered_refs == refs
+    assert any(fact in entry['text'] and set(entry['message_ids']) <= refs for entry in summary['entries'])
+    assert 'TAIL-2029' not in json.dumps(summary)
+    raw_tokens = count_input_tokens([{'role': row['role'], 'content': row['content']} for row in messages]).tokens
+    summary_tokens = count_input_tokens([{'role': 'system', 'content': json.dumps(summary, ensure_ascii=False)}]).tokens
+    assert summary_tokens < raw_tokens
+    print(f'Finished new-session summary evaluation: raw={raw_tokens} tokens, summary={summary_tokens} tokens.')

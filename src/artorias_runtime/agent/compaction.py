@@ -238,7 +238,7 @@ def history_tool():
 
 
 class ContextCompaction(AgentMiddleware):
-    def __init__(self, store, session, thread, workspace, *, mode, can_summarize=None, reserve=None):
+    def __init__(self, store, session, thread, workspace, *, mode, can_summarize=None, reserve=None, user_preferences=None):
         self.store = store
         self.session = session
         self.thread = thread
@@ -246,6 +246,7 @@ class ContextCompaction(AgentMiddleware):
         self.mode = mode
         self.can_summarize = can_summarize
         self.reserve = reserve
+        self.user_preferences = user_preferences
         self.summary_attempted = False
         self.allow_history = hasattr(workspace, '_resolve')
 
@@ -364,6 +365,17 @@ class ContextCompaction(AgentMiddleware):
             if summary:
                 messages = project(source, envelope, request.model,
                                    allow_history=self.allow_history, summary=summary, mode=self.mode)
+        if self.user_preferences:
+            from artorias_runtime.integrations.memory.preferences import PREFERENCE_GUIDANCE
+
+            values = await self.user_preferences()
+            if values:
+                # Request-only so a checkpoint cannot restore a revoked preference.
+                preference = SystemMessage(name='artorias_user_preferences',
+                                           content=PREFERENCE_GUIDANCE + '\n' + json.dumps(values, ensure_ascii=False))
+                enriched = [preference, *messages]
+                if usage(enriched, envelope, request.model)['pressure'] <= 1:
+                    messages = enriched
         metrics = check_request(messages, envelope, request.model)
         get_stream_writer()({'kind': 'runtime.request_metrics', 'payload': {
             **metrics, 'uncompacted_request_bytes': before['request_bytes'], 'compaction_mode': self.mode,

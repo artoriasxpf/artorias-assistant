@@ -1,11 +1,24 @@
 from fastapi import APIRouter, HTTPException
 
-from .schemas import Claim, Event, Scope, Settle
+from .preferences import Conflict as PreferenceConflict, Preferences
+from .schemas import Claim, Event, PreferenceCommand, Scope, Settle, UserScope
 from .service import Conflict
 
 
 def router(service):
     api = APIRouter(prefix='/v2/memory')
+    preferences = Preferences(service.database)
+
+    @api.post('/preferences/read')
+    def read_preferences(scope: UserScope):
+        return {'preferences': preferences.read(scope)}
+
+    @api.post('/commands')
+    def preference_command(command: PreferenceCommand):
+        try:
+            return preferences.command(command)
+        except PreferenceConflict as error:
+            raise HTTPException(409, str(error)) from error
 
     @api.post('/events')
     def accept(event: Event):

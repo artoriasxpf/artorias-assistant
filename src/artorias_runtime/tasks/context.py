@@ -68,7 +68,7 @@ class ContextBuilder:
                         break
                 essential+=size
                 body['source_results'].append(with_preview)
-        recent=[] if isolated else store.query("SELECT m.* FROM messages m JOIN runs r ON r.id=m.run WHERE m.role='user' AND m.session=? AND r.status='completed' AND m.run!=? ORDER BY m.rowid DESC LIMIT 6",(run['session'],run['id']))
+        recent=[] if isolated else store.query("SELECT m.* FROM messages m JOIN runs r ON r.id=m.run WHERE m.role='user' AND m.session=? AND r.status='completed' AND m.run!=? AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=m.run) ORDER BY m.rowid DESC LIMIT 6",(run['session'],run['id']))
         related=store.query("SELECT run,key,result FROM task_steps WHERE task=? AND status='delivered' AND run!=? ORDER BY updated_at DESC,rowid DESC LIMIT 5",(step['task'],run['id']))
         related=[{'id':m['run']+':'+m['key'],'run':m['run'],'role':'task_result','content':m['result'][:4000], 'result_ref':{'run_id':m['run'],'step_key':m['key']}} for m in related]
         used=set()

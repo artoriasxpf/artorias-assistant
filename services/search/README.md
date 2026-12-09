@@ -71,3 +71,29 @@ uv run --locked --extra dev pytest
 - **服务间通信**。Memory 默认跟随 Search URL 和凭证。可使用 `ARTORIAS_MEMORY_URL` 让 Runtime 连接独立的地址。设置 `ARTORIAS_MEMORY_TOKEN` 时需在 Runtime 和 Memory 服务两端配置相同的值。仅向受信 Runtime 暴露内部接口。
 - **摘要触发**。默认保留最近 4 个已完成交互，较早的未摘要来源达到约 12,000 字符时开始提炼。可在 Runtime 修改 `ARTORIAS_MEMORY_RECENT_PAIRS` 和 `ARTORIAS_MEMORY_SUMMARY_CHARS`。摘要来自功能开启后提交的完整交互。它进入 Planner 和普通 Chat，不进入 Step 或 Unit 模型上下文。
 - **恢复与积压**。业务库 `memory_outbox` 持久化待投递来源引用，已确认投递从 Outbox 移除。暂时失败会退避，达到 8 次时保留记录以供排查。Memory 摘要待办使用有期限的租约，未发布的摘要可接管。恢复故障后，运营人员可在业务库中为已核对的失败事件重置 `failed`、`attempts` 和 `retry_at`。摘要待办达到重试上限后，可由同一会话下一次完成交互重新激活。
+
+## 用户级显式偏好（P2 A）
+
+开启 `ARTORIAS_MEMORY_ENABLED=1` 后，可以发送以下独立消息。命令在 Planner 之前执行，保存结果由服务确认。
+
+| 操作 | 示例 |
+| --- | --- |
+| 设置默认语言 | `以后用中文` |
+| 记住偏好 | `记住：语气=直接` 或 `/memory remember tone=direct` |
+| 纠正已有偏好 | `纠正：语言=英文` |
+| 忘记偏好 | `忘记：语言` 或 `/memory forget language` |
+
+支持语言、语气、详略和格式。Planner 和普通 Chat 读取同一用户的确认值，本轮明确要求优先。运行时按已认证用户和来源库确定作用域。本地单用户使用部署身份。一次指令只处理一个偏好。
+
+变更按原始用户消息做幂等与版本校验。忘记会清除存储值并保留版本和来源序号以拒绝延迟的旧写入。偏好在模型请求组装时读取，命令及其确认消息不参与会话摘要和自动历史注入。原始会话记录由会话系统管理。
+
+### 新会话真实模型验证（F）
+
+配置 `ARTORIAS_MODEL_PROVIDER`、`ARTORIAS_MODEL` 和对应供应商的 API key。项目现有模型目录需要能识别该模型。使用项目已安装的测试环境运行：
+
+```bash
+ARTORIAS_TEST_REAL_MEMORY=1 uv run --extra dev pytest -q -s \
+  tests/test_session_memory.py -k 'real_model and sqlite'
+```
+
+测试用临时数据库和新建会话，将合成的交互文本发给配置的供应商。它检查摘要中的关键事实和来源引用、最近一轮的保留边界，并报告压缩前后的估算 token。测试范围为本次创建的样本。

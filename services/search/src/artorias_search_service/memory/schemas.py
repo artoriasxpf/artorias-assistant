@@ -74,3 +74,31 @@ class Settle(Scope):
         if self.summary and self.summary.covered_ordinal > self.target:
             raise ValueError('Summary cannot advance beyond the leased target')
         return self
+
+
+class UserScope(Contract):
+    source: Identifier
+    owner: Identifier
+
+    def key(self):
+        return self.source, self.owner
+
+
+class PreferenceCommand(UserScope):
+    request_id: Identifier
+    source_order: int = Field(ge=1)
+    expected_version: int = Field(ge=0)
+    action: Literal['remember', 'correct', 'forget', 'set_language']
+    name: Literal['language', 'tone', 'verbosity', 'format']
+    value: str | None = Field(default=None, min_length=1, max_length=300)
+
+    @model_validator(mode='after')
+    def check_value(self):
+        if self.action == 'set_language' and self.name != 'language':
+            raise ValueError('Set language requires the language preference')
+        if self.action == 'forget':
+            if self.value is not None:
+                raise ValueError('Forget requires no value')
+        elif not self.value or not self.value.strip():
+            raise ValueError('Remember and correct require a preference value')
+        return self
