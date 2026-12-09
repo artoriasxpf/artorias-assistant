@@ -3,7 +3,7 @@
 ## 拆分决策（实施前方案）
 
 搜索服务独立进程、独立 SQLite 数据目录，不挂载 assistant 的 app.sqlite。
-`services/search/` 拥有独立的依赖、分词、FTS5、HTTP 与部署配置。
+`services/memory/` 拥有独立的依赖、分词、FTS5、HTTP 与部署配置。
 Assistant 通过 `artorias_server/integrations/search/` 调用，默认运行不安装搜索引擎。
 进程内实现通过 `search` extra 按需安装，供测试和显式兼容模式使用。
 
@@ -55,8 +55,8 @@ Assistant 通过 `artorias_server/integrations/search/` 调用，默认运行不
 
 | 模块 | 职责 |
 | --- | --- |
-| `services/search/src/artorias_search_service/api/app.py` | Bearer 鉴权、集合白名单、API 校验、独立数据库事务、消费游标 |
-| `services/search/src/artorias_search_service/main.py` | `artorias-search` 启动入口 |
+| `services/memory/src/artorias_memory_service/api/app.py` | Bearer 鉴权、集合白名单、API 校验、独立数据库事务、消费游标 |
+| `services/memory/src/artorias_memory_service/main.py` | `artorias-memory` 启动入口 |
 | `artorias_server/integrations/search/client.py` | HTTP 连接池、超时、错误分类；不使用环境代理 |
 | `artorias_server/integrations/search/outbox.py` | 本地事务内的投影事件写入；不执行网络请求 |
 | `artorias_server/integrations/search/tasks/` | 生成 Task 投影、快照、远端召回后回表与候选融合 |
@@ -79,14 +79,14 @@ Assistant 通过 `artorias_server/integrations/search/` 调用，默认运行不
 
 ```bash
 export ARTORIAS_SEARCH_TOKEN='replace-with-your-service-secret'
-docker compose -f services/search/compose.yaml up -d --build
+docker compose -f services/memory/compose.yaml up -d --build
 uv sync --locked
 export ARTORIAS_SEARCH_MODE=remote
 export ARTORIAS_SEARCH_URL=http://127.0.0.1:8766
 uv run artorias-assistant
 ```
 
-镜像从 `services/search/` 构建，按服务自己的锁文件安装独立包。仓库根目录的 `docker compose up --build` 可以同时启动两个进程，适合联调 HTTP 和索引同步。容器中的 Assistant 使用自己的工作区和数据卷，未挂载宿主机文件或 Docker socket，需调用宿主机工具时使用下方的本机启动方式。
+镜像从 `services/memory/` 构建，按服务自己的锁文件安装独立包。仓库根目录的 `docker compose up --build` 可以同时启动两个进程，适合联调 HTTP 和索引同步。容器中的 Assistant 使用自己的工作区和数据卷，未挂载宿主机文件或 Docker socket，需调用宿主机工具时使用下方的本机启动方式。
 容器使用独立持久化卷和非 root 用户，默认仅映射主机 loopback 端口。生产跨主机部署使用
 内网服务地址和 TLS，并配置密钥管理。当前 SQLite 服务采用单副本持久化卷，不将多个
 不共享数据库的副本挂到负载均衡后；横向扩容需迁移存储实现。
@@ -94,11 +94,11 @@ uv run artorias-assistant
 不用 Docker 时，可在独立终端运行：
 
 ```bash
-cd services/search
+cd services/memory
 uv sync --locked
 export ARTORIAS_SEARCH_TOKEN='replace-with-your-service-secret'
 export ARTORIAS_SEARCH_DB=./search-data/search.sqlite
-uv run --locked artorias-search --host 127.0.0.1 --port 8766
+uv run --locked artorias-memory --host 127.0.0.1 --port 8766
 ```
 
 搜索入口读取环境变量，不隐式读取 assistant 的 `.env`。assistant 仍会读取 `.env`。

@@ -22,8 +22,9 @@ dependencies = [
 ]
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4", "langgraph-checkpoint-postgres>=3,<4"]
-dev = ["pytest", "httpx", "artorias-search-service"]
-search = ["artorias-search-service"]
+dev = ["pytest", "httpx", "artorias-memory-service"]
+memory = ["artorias-memory-service"]
+search = ["artorias-memory-service"]
 [project.scripts]
 artorias-device = "artorias_device.channel:main"
 artorias-migrate-postgres = "artorias_runtime.storage.postgres:main"
@@ -32,7 +33,7 @@ artorias-server = "artorias_cloud_app.main:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/artorias_shared", "src/artorias_device", "src/artorias_device_gateway", "src/artorias_runtime", "src/artorias_api", "src/artorias_cloud_app", "src/artorias_web", "src/artorias_local_app"]
 [tool.uv.sources]
-artorias-search-service = { path = "services/search" }
+artorias-memory-service = { path = "services/memory" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

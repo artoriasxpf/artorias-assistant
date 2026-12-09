@@ -1,4 +1,6 @@
 """Internal authenticated HTTP boundary."""
+import asyncio
+import contextlib
 import os
 import secrets
 from pathlib import Path
@@ -24,7 +26,30 @@ def create_app(path=None, *, token=None, collections=None, index=None, memory_ds
         if not secrets.compare_digest(authorization, f'Bearer {token}'):
             raise HTTPException(401, 'Invalid service credentials')
 
-    app = FastAPI(title='Artorias Search and Memory')
+    worker_enabled = os.getenv('ARTORIAS_MEMORY_ENABLED') == '1'
+    source_url = os.getenv('ARTORIAS_MEMORY_SOURCE_URL') if worker_enabled else None
+    source_token = os.getenv('ARTORIAS_MEMORY_SOURCE_TOKEN') if worker_enabled else None
+    if bool(source_url) != bool(source_token):
+        raise ValueError('Memory worker requires both a source URL and source token')
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        if not source_url:
+            yield
+            return
+        from ..memory.worker import RuntimeSource, SessionSummarizer, SummaryWorker
+
+        source = RuntimeSource(source_url, source_token)
+        async with source.http:
+            worker = asyncio.create_task(SummaryWorker(memory, source, SessionSummarizer(source)).run())
+            try:
+                yield
+            finally:
+                worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+
+    app = FastAPI(title='Artorias Memory', lifespan=lifespan)
     protected = APIRouter(dependencies=[Depends(authenticate)])
 
     @protected.get('/healthz')
@@ -49,6 +74,7 @@ def create_app(path=None, *, token=None, collections=None, index=None, memory_ds
     if not dsn and memory_path == path:
         raise ValueError('Memory requires a separate SQLite database')
     memory = MemoryService(MemoryDatabase(memory_path, dsn))
+    app.state.memory_service = memory
     memory_token = os.getenv('ARTORIAS_MEMORY_TOKEN') or token
 
     def authenticate_memory(authorization: str = Header(default='')):

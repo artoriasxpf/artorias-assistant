@@ -9,13 +9,15 @@ from fastapi.testclient import TestClient
 
 from artorias_runtime.integrations.memory.client import MemoryClient
 from artorias_runtime.integrations.memory.sources import ScopeResolver
-from artorias_runtime.integrations.memory.summary import SessionMemory, SessionSummarizer
-from artorias_runtime.integrations.memory.worker import MemoryWorker
+from artorias_runtime.integrations.memory.summary import SessionMemory
+from artorias_runtime.integrations.memory.summary_source import SummarySource, source_router
+from artorias_runtime.integrations.memory.worker import MemoryRelay
+from artorias_memory_service.memory.worker import RuntimeSource, SessionSummarizer, SummaryWorker
 from artorias_runtime.integrations.search.client import SearchProtocolError
 from artorias_runtime.storage.sqlite import Store
 from artorias_runtime.tasks.models import Plan
 from artorias_runtime.tasks.planner import TaskPlanner
-from artorias_search_service.api.app import create_app
+from artorias_memory_service.api.app import create_app
 
 
 @pytest.fixture(params=['sqlite', 'postgres'])
@@ -41,8 +43,9 @@ def deployment(request, tmp_path, monkeypatch):
                 connection.execute(SQL('DROP SCHEMA {} CASCADE').format(Identifier(schema)))
     else:
         store = Store(tmp_path/'app.sqlite')
+    memory_dsn = (os.getenv('ARTORIAS_TEST_MEMORY_POSTGRES_DSN') or dsn) if dsn else None
     try:
-        with TestClient(create_app(tmp_path/'search.sqlite', token='search-token', memory_dsn=dsn)) as http:
+        with TestClient(create_app(tmp_path/'search.sqlite', token='search-token', memory_dsn=memory_dsn)) as http:
             def dispatch(request):
                 reply = http.request(request.method, request.url.path, content=request.content, headers=request.headers)
                 return httpx.Response(reply.status_code, content=reply.content, headers=reply.headers)
@@ -54,7 +57,7 @@ def deployment(request, tmp_path, monkeypatch):
                 client.close()
     finally:
         if cleanup:
-            with psycopg.connect(dsn) as connection:
+            with psycopg.connect(memory_dsn) as connection:
                 source = store.query('SELECT id FROM memory_identity')[0]['id']
                 for table in ('memory_inbox', 'memory_summary_jobs', 'memory_session_summaries',
                               'memory_preferences', 'memory_preference_requests'):
@@ -71,11 +74,24 @@ def complete(store, run):
     store.finish(run, 'completed', f"answer {run['id']}")
 
 
-class Summarizer(SessionSummarizer):
-    async def summarize(self, session, previous, messages):
-        return {'entries': [
-            {'kind': 'decision', 'text': 'Earlier decision', 'message_ids': [messages[0]['id']]}
-        ]}
+async def run_worker(deployment, monkeypatch, *, invalid=False, model=None):
+    from fastapi import FastAPI
+
+    store, _, memory = deployment
+    app = FastAPI()
+    token = 'test-source-token'.ljust(32, '-')
+    app.include_router(source_router(store, model, token))
+    if model is None:
+        async def fake_draft(self, scope, previous):
+            rows = await asyncio.to_thread(self.pairs, **scope)
+            ref = 'foreign-id' if invalid else min(rows, key=lambda row: row['accepted_order'])['user_id']
+            return {'entries': [{'kind': 'decision', 'text': 'Earlier decision', 'message_ids': [ref]}]}
+
+        monkeypatch.setattr(SummarySource, 'infer', fake_draft)
+    source = RuntimeSource('http://runtime', token, transport=httpx.ASGITransport(app=app))
+    async with source.http:
+        return await SummaryWorker(memory.app.state.memory_service, source,
+                                   SessionSummarizer(source, keep=1, threshold=1)).once()
 
 
 def test_out_of_order_runs_and_lease_takeover(deployment, monkeypatch):
@@ -90,7 +106,6 @@ def test_out_of_order_runs_and_lease_takeover(deployment, monkeypatch):
     commits = store.query('SELECT run,ordinal FROM interaction_commits ORDER BY ordinal')
     assert [row['run'] for row in commits] == [newer['id'], older['id'], recent['id']]
     assert [row['ordinal'] for row in commits] == [1, 2, 3]
-    worker = MemoryWorker(store, client, Summarizer(store, None, keep=1, threshold=1))
     outbox = store.query('SELECT payload FROM memory_outbox ORDER BY rowid')
     # Deliver latest first. The committed earlier interactions are available by ordinal already.
     for row in [*reversed(outbox), outbox[0]]:
@@ -99,10 +114,10 @@ def test_out_of_order_runs_and_lease_takeover(deployment, monkeypatch):
     with ThreadPoolExecutor(2) as pool:
         claims = list(pool.map(client.claim_summary, [scope['source']]*2))
     [abandoned] = [claim for claim in claims if claim]
-    from artorias_search_service.memory import service
+    from artorias_memory_service.memory import service
     with monkeypatch.context() as clock:
         clock.setattr(service.MemoryService, '_now', lambda self, db: 10**10)
-        assert asyncio.run(worker.summarize_once())
+        assert asyncio.run(run_worker(deployment, monkeypatch))
         with pytest.raises(SearchProtocolError, match='stale_lease'):
             client.settle_summary(abandoned)
     assert client.read_summary(scope)['covered_ordinal'] == 2
@@ -118,7 +133,7 @@ def test_out_of_order_runs_and_lease_takeover(deployment, monkeypatch):
     assert not store.query('SELECT 1 FROM memory_outbox WHERE failed<>0')
 
 
-def test_transactional_publication_scope_and_planner(deployment):
+def test_transactional_publication_scope_and_planner(deployment, monkeypatch):
     store, client, server = deployment
     session = store.session()
     first, paused = [submit(store, session, key) for key in ('completed', 'paused')]
@@ -137,11 +152,11 @@ def test_transactional_publication_scope_and_planner(deployment):
     with pytest.raises(SearchProtocolError, match='event_conflict'):
         client.publish(event)
         client.publish(dict(event, ordinal=10))
-    worker = MemoryWorker(store, client, Summarizer(store, None, keep=1, threshold=1))
-    while worker.relay_once():
+    relay = MemoryRelay(store, client)
+    while relay.relay_once():
         pass
     assert not store.query('SELECT event_id FROM memory_outbox')
-    assert asyncio.run(worker.summarize_once())
+    assert asyncio.run(run_worker(deployment, monkeypatch))
     sent = []
 
     async def planner(payload):
@@ -159,22 +174,18 @@ def test_transactional_publication_scope_and_planner(deployment):
     assert {'role':'user','content':'question second'} in sent[1]['recent']
 
 
-def test_source_validation_leaves_job_pending(deployment):
+def test_source_validation_leaves_job_pending(deployment, monkeypatch):
     store, client, _ = deployment
     session = store.session()
     for key in ('source', 'tail'):
         complete(store, submit(store, session, key))
 
-    class BadSummary(Summarizer):
-        async def summarize(self, session, previous, messages):
-            return {'entries': [{'kind':'topic','text':'made up','message_ids':['foreign-id']}]}
-
-    worker = MemoryWorker(store, client, BadSummary(store, None, keep=1, threshold=1))
-    while worker.relay_once():
+    relay = MemoryRelay(store, client)
+    while relay.relay_once():
         pass
-    assert asyncio.run(worker.summarize_once())
+    assert asyncio.run(run_worker(deployment, monkeypatch, invalid=True))
     assert client.read_summary(ScopeResolver(store).resolve(session)) is None
-    assert client.claim_summary(worker.source) is None
+    assert client.claim_summary(ScopeResolver(store).resolve(session)['source']) is None
 
 
 def test_chat_injects_summary_but_scoped_execution_does_not(deployment, tmp_path, monkeypatch):
@@ -190,10 +201,10 @@ def test_chat_injects_summary_but_scoped_execution_does_not(deployment, tmp_path
     session = store.session()
     for key in ('past', 'tail'):
         complete(store, submit(store, session, key))
-    worker = MemoryWorker(store, client, Summarizer(store, None, keep=1, threshold=1))
-    while worker.relay_once():
+    relay = MemoryRelay(store, client)
+    while relay.relay_once():
         pass
-    assert asyncio.run(worker.summarize_once())
+    assert asyncio.run(run_worker(deployment, monkeypatch))
     requests = []
 
     class Model(GenericFakeChatModel):
@@ -321,12 +332,17 @@ def test_explicit_preferences_across_sessions(deployment, tmp_path):
 
 
 def test_preference_conflicts_and_delayed_source(deployment):
-    store, client, _ = deployment
-    scope = ScopeResolver(store).resolve(store.session())
+    store, client, server = deployment
+    search_scope = ScopeResolver(store).resolve(store.session())
+    scope = dict(search_scope)
     scope.pop('session')
     first = dict(scope, name='tone', action='remember', value='formal', source_order=2,
                  expected_version=0, request_id='first')
     assert client.command_preference(first)['version'] == 1
+    body = dict(search_scope, query='tone FORMAL', kinds=['preference'])
+    headers = {'Authorization': 'Bearer memory-token'}
+    result = server.post('/v2/memory/search', json=body, headers=headers)
+    assert result.json()['hits'] == [{'kind': 'preference', 'field': 'tone', 'text': 'formal', 'version': 1}]
     with pytest.raises(SearchProtocolError, match='request_conflict'):
         client.command_preference(dict(first, value='casual'))
     forgotten = dict(first, action='forget', value=None, source_order=4,
@@ -338,10 +354,11 @@ def test_preference_conflicts_and_delayed_source(deployment):
     with pytest.raises(SearchProtocolError, match='stale_version'):
         client.command_preference(dict(first, source_order=5, request_id='stale'))
     assert client.read_preferences(scope) == [{'name': 'tone', 'version': 2, 'value': None}]
+    assert server.post('/v2/memory/search', json=body, headers=headers).json()['hits'] == []
 
 
 @pytest.mark.skipif(os.getenv('ARTORIAS_TEST_REAL_MEMORY') != '1', reason='configured provider opt-in required')
-def test_real_model_summarizes_new_session(deployment):
+def test_real_model_summarizes_new_session(deployment, monkeypatch):
     from artorias_runtime.model_provider.factory import create_model
     from artorias_runtime.model_provider.settings import ModelSettings
     from artorias_runtime.model_provider.tokens import count_input_tokens
@@ -359,12 +376,11 @@ def test_real_model_summarizes_new_session(deployment):
     store.finish(dict(covered, session=session), 'completed', f'记录已确认的交付编号 {fact}。')
     other = store.submit(session, '最后一轮保留原文，专用标记 TAIL-2029。', 'tail')
     store.finish(dict(other, session=session), 'completed', '留作原文。')
-    worker = MemoryWorker(store, client, SessionSummarizer(
-        store, lambda session: create_model(settings, store=store, session=session), keep=1, threshold=1,
-    ))
-    while worker.relay_once():
+    relay = MemoryRelay(store, client)
+    while relay.relay_once():
         pass
-    assert asyncio.run(worker.summarize_once())
+    assert asyncio.run(run_worker(deployment, monkeypatch,
+                                  model=lambda session: create_model(settings, store=store, session=session)))
     run = submit(store, session, 'continue')
     messages = store.query('SELECT id,role,content FROM messages WHERE session=? AND run=?',
                            (session, covered['id']))
@@ -378,3 +394,77 @@ def test_real_model_summarizes_new_session(deployment):
     summary_tokens = count_input_tokens([{'role': 'system', 'content': json.dumps(summary, ensure_ascii=False)}]).tokens
     assert summary_tokens < raw_tokens
     print(f'Finished new-session summary evaluation: raw={raw_tokens} tokens, summary={summary_tokens} tokens.')
+
+
+def test_memory_service_lifespan_recovers_from_offline_source(tmp_path, monkeypatch):
+    from threading import Event
+    from time import monotonic, sleep
+
+    from fastapi import FastAPI
+    from artorias_memory_service.memory import worker
+
+    token = 'test-source-token'.ljust(32, '-')
+    monkeypatch.setenv('ARTORIAS_MEMORY_ENABLED', '1')
+    monkeypatch.setenv('ARTORIAS_MEMORY_SOURCE_URL', 'http://runtime')
+    monkeypatch.setenv('ARTORIAS_MEMORY_SOURCE_TOKEN', token)
+    monkeypatch.setenv('ARTORIAS_MEMORY_RECENT_PAIRS', '1')
+    monkeypatch.setenv('ARTORIAS_MEMORY_SUMMARY_CHARS', '1')
+    store = Store(tmp_path/'app.sqlite')
+    session = store.session()
+    complete(store, submit(store, session, 'first'))
+    complete(store, submit(store, session, 'tail'))
+
+    runtime = FastAPI()
+    runtime.include_router(source_router(store, None, token))
+    scope = ScopeResolver(store).resolve(session)
+
+    async def draft(self, scope, previous):
+        rows = await asyncio.to_thread(self.pairs, **scope)
+        return {'entries': [{'kind': 'topic', 'text': 'Draft from Runtime', 'message_ids': [rows[0]['user_id']]}]}
+
+    monkeypatch.setattr(SummarySource, 'infer', draft)
+    available = Event()
+    offline = Event()
+
+    class Transport(httpx.ASGITransport):
+        async def handle_async_request(self, request):
+            if not available.is_set():
+                offline.set()
+                raise httpx.ConnectError('Runtime unavailable', request=request)
+            return await super().handle_async_request(request)
+
+    monkeypatch.setattr(worker, 'RuntimeSource',
+                        lambda url, token: RuntimeSource(url, token, transport=Transport(app=runtime)))
+    with TestClient(runtime) as api:
+        body = dict(scope, after=0, through=1)
+        assert api.post('/internal/memory/source/pairs', json=body).status_code == 401
+        headers = {'Authorization': f'Bearer {token}'}
+        assert api.post('/internal/memory/source/pairs', json=dict(body, owner='other'),
+                        headers=headers).status_code == 404
+        assert api.post('/internal/memory/source/pairs', json=dict(body, source='other'),
+                        headers=headers).status_code == 404
+        assert api.post('/internal/memory/source/pairs', json=body, headers=headers).is_success
+
+    with TestClient(create_app(tmp_path/'search.sqlite', token='search-token')) as memory:
+        headers = {'Authorization': 'Bearer search-token'}
+        assert offline.wait(2)
+        for row in store.query('SELECT payload FROM memory_outbox'):
+            assert memory.post('/v2/memory/events', json=json.loads(row['payload']), headers=headers).is_success
+        endpoint = '/v2/memory/sessions/read'
+        assert memory.post(endpoint, json=scope, headers=headers).json()['summary'] is None
+        available.set()
+        until = monotonic() + 5
+        while monotonic() < until:
+            state = memory.post(endpoint, json=scope, headers=headers).json()['summary']
+            if state:
+                break
+            sleep(.05)
+        assert state and state['covered_ordinal'] == 1
+        body = dict(scope, query='ＲＵＮＴＩＭＥ', kinds=['summary'], limit=1)
+        results = memory.post('/v2/memory/search', json=body, headers=headers).json()['hits']
+        assert results[0]['text'] == 'Draft from Runtime'
+        assert results[0]['message_ids'] == state['entries'][0]['message_ids']
+        for filtered in (dict(body, owner='other'), dict(body, session='other'), dict(body, source='other'),
+                         dict(body, kinds=['preference'])):
+            assert memory.post('/v2/memory/search', json=filtered, headers=headers).json()['hits'] == []
+        assert memory.post('/v2/memory/search', json=body).status_code == 401

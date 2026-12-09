@@ -3,26 +3,28 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "artorias-search-service"
+name = "artorias-memory-service"
 version = "0.1.0"
-description = "Artorias standalone text search service"
+description = "Artorias memory generation, lookup and search service"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi==0.141.1",
     "uvicorn==0.52.1",
     "jieba==0.42.1",
     "pydantic>=2,<3",
+    "httpx>=0.27,<1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx>=0.27,<1"]
+dev = ["pytest"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 
 [project.scripts]
-artorias-search = "artorias_search_service.main:main"
+artorias-memory = "artorias_memory_service.main:main"
+artorias-search = "artorias_memory_service.main:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/artorias_search_service"]
+packages = ["src/artorias_memory_service"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

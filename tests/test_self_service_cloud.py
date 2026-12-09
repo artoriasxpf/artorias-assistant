@@ -68,7 +68,7 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
     root.mkdir()
 
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [Path('src').resolve(),
-                                                                Path('services/search/src').resolve()])))
+                                                                Path('services/memory/src').resolve()])))
     with TestClient(runtime_app) as internal, launch(
         'artorias_cloud_app.gateway:create_app', env,
         lambda client: client.get('/routes/probe/presence').status_code == 401,

@@ -4,6 +4,9 @@ import hashlib
 import json
 from time import time
 from uuid import uuid4
+from unicodedata import normalize
+
+from .preferences import Preferences
 
 
 class Conflict(ValueError):
@@ -56,6 +59,26 @@ class MemoryService:
         with self.database.transaction() as db:
             return self._read(db, scope.key())
 
+    def search(self, request):
+        terms = _search_text(request.query).split()
+        items = []
+        with self.database.transaction() as db:
+            if 'preference' in request.kinds:
+                for row in Preferences.read_for(db, (request.source, request.owner)):
+                    if row['value'] is not None:
+                        items.append({'kind': 'preference', 'field': row['name'],
+                                      'text': row['value'], 'version': row['version']})
+            if 'summary' in request.kinds and (summary := self._read(db, request.key())):
+                items.extend({'kind': 'summary', 'field': entry['kind'], 'text': entry['text'],
+                              'message_ids': entry['message_ids'], 'version': summary['version'],
+                              'covered_ordinal': summary['covered_ordinal']} for entry in summary['entries'])
+        hits = []
+        for item in items:
+            text = _search_text(item['field'] + ' ' + item['text'])
+            if all(term in text for term in terms):
+                hits.append(item)
+        return hits[:request.limit]
+
     @staticmethod
     def _read(db, key):
         row = db.execute('''SELECT body FROM memory_session_summaries
@@ -92,3 +115,7 @@ class MemoryService:
         if self.database.dsn:
             return float(db.execute('SELECT extract(epoch from clock_timestamp()) AS now').fetchone()['now'])
         return time()
+
+
+def _search_text(text):
+    return normalize('NFKC', text).casefold()

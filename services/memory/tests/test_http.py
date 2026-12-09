@@ -7,7 +7,7 @@ import time
 import httpx
 from fastapi.testclient import TestClient
 
-from artorias_search_service.api.app import create_app
+from artorias_memory_service.api.app import create_app
 
 
 def event(seq=1, **changes):
@@ -54,7 +54,7 @@ def test_standalone_process_over_real_http(tmp_path):
         port = sock.getsockname()[1]
     env = dict(os.environ, ARTORIAS_SEARCH_TOKEN='process-secret',
                ARTORIAS_SEARCH_DB=str(tmp_path / 'standalone.sqlite'))
-    process = subprocess.Popen([sys.executable, '-m', 'artorias_search_service.main',
+    process = subprocess.Popen([sys.executable, '-m', 'artorias_memory_service.main',
                                 '--port', str(port)], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

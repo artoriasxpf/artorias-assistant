@@ -1,11 +1,11 @@
 """Optional compatibility adapter for the in-process index."""
 try:
-    from artorias_search_service.engine.models import IndexUnavailable as EngineUnavailable
-    from artorias_search_service.engine.sqlite_index import SQLiteTextIndex
+    from artorias_memory_service.engine.models import IndexUnavailable as EngineUnavailable
+    from artorias_memory_service.engine.sqlite_index import SQLiteTextIndex
 except ModuleNotFoundError as exc:
-    if exc.name != 'artorias_search_service':
+    if exc.name != 'artorias_memory_service':
         raise
-    raise RuntimeError('Embedded search requires uv sync --extra search') from exc
+    raise RuntimeError('Embedded search requires uv sync --extra memory') from exc
 
 from .models import IndexUnavailable
 

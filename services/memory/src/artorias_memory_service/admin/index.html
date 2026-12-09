@@ -3,20 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Search Admin · Artorias</title>
+  <title>Memory Admin · Artorias</title>
   <link rel="stylesheet" href="admin/assets/style.css">
   <script defer src="admin/assets/admin.js"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-content">
-      <a class="brand" href="admin"><span class="brand-icon" aria-hidden="true">⌕</span> Artorias Search</a>
+      <a class="brand" href="admin"><span class="brand-icon" aria-hidden="true">⌕</span> Artorias Memory</a>
       <a class="docs" href="docs">OpenAPI 文档 ↗</a>
     </div>
   </header>
   <main>
     <div class="intro">
-      <h1>搜索服务调试台</h1>
+      <h1>记忆服务调试台</h1>
       <p>编辑 JSON 请求，检查索引状态、写入 Task 搜索文档，或查询匹配结果。</p>
     </div>
     <form id="request-form">
@@ -29,7 +29,8 @@
           <label for="endpoint">接口</label>
           <select id="endpoint">
             <option value="status">POST /v1/status · 索引状态</option>
-            <option value="search">POST /v1/search · 搜索</option>
+            <option value="search">POST /v1/search · 搜索 Task</option>
+            <option value="memorySearch">POST /v2/memory/search · 搜索记忆</option>
             <option value="events">POST /v1/events · 索引事件</option>
             <option value="health">GET /healthz · 存活检查</option>
             <option value="ready">GET /readyz · 就绪检查</option>
@@ -76,7 +77,7 @@
     <aside class="notice" aria-labelledby="sandbox-title">
       <h2 id="sandbox-title">在测试集合验证写入</h2>
       <p>示例使用 <code>tasks_sandbox</code>。启动服务前，将它追加到 <code>ARTORIAS_SEARCH_COLLECTIONS</code>。依次发送「初始化快照」「新增文档」「更新文档」，再用搜索模板验证。重复操作前，可从状态响应读取 <code>last_seq</code>，下一条增量事件使用 <code>last_seq + 1</code>。</p>
-      <p>在线 Assistant 管理 <code>tasks</code> 集合的消费游标。该集合适合用页面查询和查看状态。手工写入只改 Search Service 的索引，可能与 Assistant 的 outbox 冲突。</p>
+      <p>在线 Assistant 管理 <code>tasks</code> 集合的消费游标。该集合适合用页面查询和查看状态。手工写入只改 Memory Service 的 Task 索引，可能与 Assistant 的 outbox 冲突。</p>
     </aside>
   </main>
 </body>

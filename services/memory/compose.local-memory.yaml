@@ -1,0 +1,5 @@
+services:
+  memory:
+    environment:
+      ARTORIAS_MEMORY_SOURCE_URL: ${ARTORIAS_MEMORY_SOURCE_URL:-http://assistant:8765}
+      ARTORIAS_MEMORY_SOURCE_HOST: localhost

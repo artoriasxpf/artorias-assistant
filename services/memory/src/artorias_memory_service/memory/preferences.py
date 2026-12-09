@@ -27,8 +27,12 @@ class Preferences:
 
     def read(self, scope):
         with self.database.transaction() as db:
-            rows = db.execute('''SELECT name,value,version FROM memory_preferences
-                WHERE source=? AND owner=? AND version>0 ORDER BY name''', scope.key()).fetchall()
+            return self.read_for(db, scope.key())
+
+    @staticmethod
+    def read_for(db, key):
+        rows = db.execute('''SELECT name,value,version FROM memory_preferences
+            WHERE source=? AND owner=? AND version>0 ORDER BY name''', key).fetchall()
         return [dict(row) for row in rows]
 
     def command(self, command):

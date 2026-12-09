@@ -61,10 +61,10 @@ def test_gateway_auth_delivery_confirm_and_duplicate(tmp_path):
 
 def test_managed_search_lifecycle(tmp_path,monkeypatch):
     import os
-    from artorias_local_app.search_process import local_search
+    from artorias_local_app.memory_process import local_memory
     monkeypatch.setenv('ARTORIAS_SEARCH_MODE','remote')
     monkeypatch.delenv('ARTORIAS_SEARCH_URL',raising=False)
-    with local_search(tmp_path,'managed') as child:
+    with local_memory(tmp_path,'managed') as child:
         with httpx.Client(trust_env=False) as client:
             assert client.get(os.environ['ARTORIAS_SEARCH_URL']+'/readyz',headers={
                 'Authorization':'Bearer '+os.environ['ARTORIAS_SEARCH_TOKEN']}).is_success
@@ -95,7 +95,7 @@ def test_real_gateway_device_and_server_workspace(tmp_path):
     location = ws['location_id']
     cfg = tmp_path/'routes.json'
     cfg.write_text(json.dumps([dict(location_id=location,runtime_token_env='RT',device_token_env='DEV')]))
-    env = dict(os.environ,PYTHONPATH=os.pathsep.join(str(p.resolve()) for p in (Path('src'),Path('services/search/src'))),
+    env = dict(os.environ,PYTHONPATH=os.pathsep.join(str(p.resolve()) for p in (Path('src'),Path('services/memory/src'))),
                ARTORIAS_DATA=str(server_dir),ARTORIAS_GATEWAY_ROUTES=str(cfg),RT='r'*32,DEV='d'*32)
     with launch('artorias_device_gateway.app:create_app',env,
                 lambda c:c.get('/devices/x/next').status_code==401) as (url,client):
@@ -152,7 +152,7 @@ def test_local_cli_sigterm_reaps_managed_search(tmp_path):
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     env = dict(os.environ, ARTORIAS_SEARCH_MODE='remote',
-               PYTHONPATH=os.pathsep.join(str(p.resolve()) for p in (Path('src'), Path('services/search/src'))))
+               PYTHONPATH=os.pathsep.join(str(p.resolve()) for p in (Path('src'), Path('services/memory/src'))))
     log = tmp_path/'startup.log'
     with log.open('w') as output:
         proc = subprocess.Popen([sys.executable, '-c', 'from artorias_local_app.main import main; main()',

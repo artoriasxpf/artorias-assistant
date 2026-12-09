@@ -8,9 +8,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from artorias_search_service.engine.sqlite_index import SQLiteTextIndex
+from artorias_memory_service.engine.sqlite_index import SQLiteTextIndex
 from artorias_runtime.integrations.search.models import IndexUnavailable, Scope
-from artorias_search_service.api.app import create_app
+from artorias_memory_service.api.app import create_app
 from artorias_runtime.integrations.search.outbox import OutboxTextIndex
 from artorias_runtime.integrations.search.client import SearchClient
 from artorias_runtime.integrations.search.client import SearchProtocolError
@@ -212,7 +212,7 @@ def test_network_outside_business_transaction_and_default_remote(remote, monkeyp
 
 def test_client_import_does_not_load_tokenizer():
     result = subprocess.run([sys.executable, '-c',
-        "import sys; import artorias_runtime.integrations.search.client; assert 'artorias_search_service' not in sys.modules and 'jieba' not in sys.modules"], capture_output=True)
+        "import sys; import artorias_runtime.integrations.search.client; assert 'artorias_memory_service' not in sys.modules and 'jieba' not in sys.modules"], capture_output=True)
     assert result.returncode == 0, result.stderr
 
 

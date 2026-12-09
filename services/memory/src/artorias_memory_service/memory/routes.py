@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException
 
 from .preferences import Conflict as PreferenceConflict, Preferences
-from .schemas import Claim, Event, PreferenceCommand, Scope, Settle, UserScope
+from .schemas import Claim, Event, MemorySearch, PreferenceCommand, Scope, Settle, UserScope
 from .service import Conflict
 
 
@@ -30,6 +30,10 @@ def router(service):
     @api.post('/sessions/read')
     def read(scope: Scope):
         return {'summary': service.read(scope)}
+
+    @api.post('/search')
+    def search(request: MemorySearch):
+        return {'hits': service.search(request)}
 
     @api.post('/jobs/claim')
     def claim(request: Claim):

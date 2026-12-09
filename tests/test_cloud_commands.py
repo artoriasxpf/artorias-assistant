@@ -92,7 +92,7 @@ def test_api_and_runtime_as_separate_processes(tmp_path, registration):
     routes = tmp_path/'routes.json'
     routes.write_text(json.dumps([{'kind': 'device_fs', 'location_id': 'mac',
                                    'url': 'http://127.0.0.1:1', 'token_env': 'TEST_RUNNER_TOKEN'}]))
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [root/'src', root/'services/search/src'])),
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [root/'src', root/'services/memory/src'])),
                ARTORIAS_DATA=str(tmp_path/'data'), ARTORIAS_RUNTIME_TOKEN='a'*32,
                ARTORIAS_RUNNER_ROUTES=str(routes), TEST_RUNNER_TOKEN='b'*32, ARTORIAS_SEARCH_MODE='embedded',
                ARTORIAS_CLOUD_REGISTRATION='1' if registration else '0')
@@ -175,7 +175,7 @@ def test_two_real_runtime_replicas_share_user_sessions(tmp_path, backend):
     routes = tmp_path/'routes.json'
     routes.write_text(json.dumps([{'kind':'device_fs','location_id':'test',
                                    'url':'http://127.0.0.1:1','token_env':'TEST_RUNNER_TOKEN'}]))
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root/'src'), str(root/'services/search/src'),
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root/'src'), str(root/'services/memory/src'),
                                                       os.environ.get('PYTHONPATH','')]),
                ARTORIAS_DATA=str(tmp_path/'data'),ARTORIAS_RUNTIME_TOKEN='r'*32,ARTORIAS_RUNTIME_LEASED='1',
                ARTORIAS_USER_IDENTITIES=str(identities),ARTORIAS_RUNNER_ROUTES=str(routes),
@@ -188,7 +188,7 @@ def test_two_real_runtime_replicas_share_user_sessions(tmp_path, backend):
             from artorias_runtime.storage.postgres.store import PostgresStore
             search_token = 's'*32
             search_env = dict(env, ARTORIAS_SEARCH_TOKEN=search_token, ARTORIAS_SEARCH_DB=str(tmp_path/'search.sqlite'))
-            search_url, _ = stack.enter_context(launch('artorias_search_service.api.app:create_app',
+            search_url, _ = stack.enter_context(launch('artorias_memory_service.api.app:create_app',
                 search_env, lambda c: c.get('/readyz',headers={'Authorization':'Bearer '+search_token}).is_success))
             env.update(ARTORIAS_POSTGRES_DSN=dsn, ARTORIAS_SEARCH_MODE='remote',
                        ARTORIAS_SEARCH_TOKEN=search_token, ARTORIAS_SEARCH_URL=search_url)

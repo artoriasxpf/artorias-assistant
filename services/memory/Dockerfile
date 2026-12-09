@@ -12,4 +12,4 @@ RUN uv sync --locked --no-dev --extra postgres --no-editable && useradd --uid 10
 USER search
 VOLUME /data
 EXPOSE 8766
-CMD ["/app/.venv/bin/artorias-search", "--host", "0.0.0.0", "--port", "8766"]
+CMD ["/app/.venv/bin/artorias-memory", "--host", "0.0.0.0", "--port", "8766"]

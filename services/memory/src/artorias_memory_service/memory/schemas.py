@@ -102,3 +102,21 @@ class PreferenceCommand(UserScope):
         elif not self.value or not self.value.strip():
             raise ValueError('Remember and correct require a preference value')
         return self
+
+
+class SummaryDraft(Contract):
+    entries: list[SummaryEntry] = Field(max_length=20)
+
+
+class MemorySearch(Scope):
+    query: str = Field(min_length=1, max_length=256)
+    limit: int = Field(default=10, ge=1, le=24)
+    kinds: list[Literal['summary', 'preference']] = Field(
+        default_factory=lambda: ['summary', 'preference'], min_length=1, max_length=2,
+    )
+
+    @model_validator(mode='after')
+    def check_search(self):
+        if not self.query.strip() or not self.kinds:
+            raise ValueError('Search needs a non-blank query and at least one kind')
+        return self

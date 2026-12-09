@@ -106,13 +106,13 @@ def create_app(data=None, runtime_factory=None):
                 await execution_service.recover(lambda ctx:create_workspace(store,ctx['session'],ctx['run'],ctx['task'],registry=registry,step_key=ctx.get('step')))
             worker = asyncio.create_task(scheduler.loop())
             sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
-            memory_workers = [asyncio.create_task(memory.relay()), asyncio.create_task(memory.summarize())] if memory else []
+            memory_relay = asyncio.create_task(memory.relay()) if memory else None
             try:
                 cloud_device.restore()
                 yield
             finally:
                 await cloud_device.close()
-                workers = [worker, *memory_workers] + ([sync_worker] if sync_worker else [])
+                workers = [task for task in (worker, memory_relay, sync_worker) if task]
                 for task in workers:
                     task.cancel()
                 for task in workers:
@@ -129,4 +129,7 @@ def create_app(data=None, runtime_factory=None):
         web_root=Path(artorias_web.__file__).parent, lifespan=lifespan,
         folder_picker=folder_picker)
     app.include_router(cloud_account_router(cloud_device))
+    from artorias_runtime.integrations.memory.summary_source import mount_source
+    if memory:
+        mount_source(app, store, runtime)
     return app

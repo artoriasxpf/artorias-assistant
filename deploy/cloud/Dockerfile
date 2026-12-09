@@ -8,6 +8,6 @@ ENV UV_PYTHON_DOWNLOADS=never PATH=/app/.venv/bin:$PATH
 ARG UV_EXTRA=""
 COPY pyproject.toml uv.lock ./
 COPY src ./src
-COPY services/search/pyproject.toml ./services/search/
+COPY services/memory/pyproject.toml ./services/memory/
 RUN uv sync --locked --no-dev --no-editable ${UV_EXTRA} && useradd -u 10001 -m artorias && mkdir -p /state /workspace /device-state && chown artorias:artorias /state /workspace /device-state
 USER artorias

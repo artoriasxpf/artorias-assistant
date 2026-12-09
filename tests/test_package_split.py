@@ -23,7 +23,7 @@ def test_dependency_direction():
         'artorias_api': ('artorias_device', 'artorias_local_app', 'artorias_cloud_app', 'artorias_runtime.scheduler', 'artorias_runtime.agent'),
     }
     targets = [(root / package, prefixes) for package, prefixes in forbidden.items()]
-    service = root.parent / 'services/search/src/artorias_search_service'
+    service = root.parent / 'services/memory/src/artorias_memory_service'
     assistant_dependencies = ('artorias_runtime', 'artorias_api', 'artorias_cloud_app', 'artorias_device', 'artorias_local_app', 'langchain', 'deepagents')
     targets.extend([
         (service, assistant_dependencies),

@@ -26,14 +26,14 @@ Linux VM（Docker Compose）
 - 用户自助注册、发布本机 workspace、执行任务；
 - 数据卷、日志、停机恢复。
 
-> 本文只针对 macOS + Lima。生产多宿主机部署请使用 PostgreSQL、独立 Search 和真正的负载均衡。
+> 本文只针对 macOS + Lima。生产多宿主机部署请使用 PostgreSQL、独立 Memory 和真正的负载均衡。
 
 ## 1. 端口
 
 | 服务 | 端口 |
 |---|---|
 | API / SSE | 18765 |
-| Search | 18766 |
+| Memory | 18766 |
 | Runtime A / B | 18767 / 18768 |
 | Gateway / WebSocket | 18769 |
 | Runtime Router | 18770 |
@@ -139,7 +139,7 @@ Failed to extract archive: ... I/O operation failed during extraction
 network timeout. Try increasing UV_HTTP_TIMEOUT
 ```
 
-当前仓库的 Dockerfile 只提高了超时，不包含代理配置。需要构建容器走代理时，**临时**在 `deploy/cloud/Dockerfile` 和 `services/search/Dockerfile` 中分别增加：
+当前仓库的 Dockerfile 只提高了超时，不包含代理配置。需要构建容器走代理时，**临时**在 `deploy/cloud/Dockerfile` 和 `services/memory/Dockerfile` 中分别增加：
 
 ```dockerfile
 ARG HTTP_PROXY
@@ -355,7 +355,7 @@ docker compose --env-file .env up --build -d
 
 ```bash
 docker compose ps
-docker compose logs -f search
+docker compose logs -f memory
 docker compose logs -f api gateway
 ```
 
@@ -670,7 +670,7 @@ docker compose --env-file .env \
 
 #### 注意
 
-- PostgreSQL 模式要求 `ARTORIAS_RUNTIME_LEASED=1`、多用户/自助注册、独立 Search；Compose 默认已满足。
+- PostgreSQL 模式要求 `ARTORIAS_RUNTIME_LEASED=1`、多用户/自助注册、独立 Memory；Compose 默认已满足。
 - 旧 SQLite 数据不会自动迁移到 PostgreSQL；切换前备份，切换后使用新库。
 - `postgres-local.yaml` 的 5432 只适合 VM 内访问，不要把端口暴露到公网。
 - 如果 5432 被占用，改 PostgreSQL 服务端口和 DSN，或改用外部 PostgreSQL。

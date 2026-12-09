@@ -8,6 +8,7 @@ const documentId = "demo-task-1";
 const endpoints = {
   status: {method: "POST", path: "v1/status", help: "查看集合是否就绪，以及生产者身份和最近消费的序号。"},
   search: {method: "POST", path: "v1/search", help: "在指定 collection 和 partition 中查询关键词。"},
+  memorySearch: {method: "POST", path: "v2/memory/search", help: "用 Memory 令牌和来源、用户、会话范围搜索已保存的摘要与偏好。"},
   events: {method: "POST", path: "v1/events", help: "snapshot 替换整个集合；upsert 新增或更新文档；delete 删除文档。增量写入需保持 source_id 一致且 seq 连续。"},
   health: {method: "GET", path: "healthz", help: "检查服务能否响应请求。"},
   ready: {method: "GET", path: "readyz", help: "检查服务能否读取索引表。"},
@@ -23,6 +24,7 @@ function event(operation, seq, document) {
 const templates = {
   status: [["索引状态", scope]],
   search: [["搜索测试 Task", {...scope, partition, query: "搜索", mode: "any", limit: 10}]],
+  memorySearch: [["搜索记忆", {source: "your-runtime-source", owner: "your-owner", session: "your-session", query: "语言", limit: 10}]],
   events: [
     ["初始化快照", event("snapshot", 1)],
     ["新增文档", event("upsert", 2, {id: documentId, title: "实现搜索服务", keywords: "任务 索引", body: "验证 Task 搜索。"})],
