@@ -13,7 +13,7 @@ def result_tool(store, session_id, task_id, consumer_run=None, consumer_key=None
         offset: Annotated[int, Field(description='Default 0. Character offset in the delivery. Resume at next_offset.')] = 0,
         limit: Annotated[int, Field(description='Default 4000. Maximum characters to return (1-8000).')] = 4000,
     ) -> dict:
-        """Read a delivered result from this task, its direct source in this session, or a declared same-run dependency. Use when a preview is incomplete and the text is needed for reuse."""
+        """Read a declared dependency in this run, or a past delivery from this task or its direct source. Use when a preview is incomplete and the text is needed for reuse."""
         if offset < 0 or not 1 <= limit <= 8000:
             raise ValueError('Invalid result page')
         import json
@@ -21,12 +21,14 @@ def result_tool(store, session_id, task_id, consumer_run=None, consumer_key=None
         scope=json.loads(consumers[0]['scope']) if consumers else {}
         declared=scope.get('depends_on',[])+[w['step_key'] for w in scope.get('step_spec',{}).get('wait_for',[])]
         dependency=consumer_run==run_id and step_key in declared
+        if consumer_run == run_id and not dependency:
+            raise ValueError('Current-run result is not a declared dependency of this step')
         rows = store.query(
             "SELECT s.result FROM task_steps s JOIN tasks t ON t.id=s.task "
             "JOIN tasks current ON current.id=? AND current.session=t.session "
-            "WHERE t.session=? AND (t.id=current.id OR t.id=current.source_task OR ?) "
+            "WHERE t.session=? AND (t.id=current.id OR t.id=current.source_task OR ?=1) "
             "AND s.run=? AND s.key=? AND s.status='delivered'",
-            (task_id, session_id, dependency, run_id, step_key),
+            (task_id, session_id, int(dependency), run_id, step_key),
         )
         if not rows:
             raise ValueError('Result not available in this Task or its direct source')

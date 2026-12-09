@@ -56,13 +56,13 @@ class FinishStep(SchemaObject):
         min_length=1, max_length=100000,
         description='Required nonblank user-facing result for every outcome. Include findings and unresolved gaps. Omit internal criterion, constraint, and step IDs.',
     )
-    delivery_summary: Text | None = Field(default=None, description='Optional short result summary for task progress.')
+    delivery_summary: Text | None = Field(default=None, description='Optional short summary of what this step delivered. Exclude other steps and tasks.')
     deliveries: list[Delivery] = Field(
         default_factory=list, max_length=30,
-        description='Optional file deliveries to hand off or submit for user review.',
+        description='Optional files produced for this step’s goal to hand off or submit for user review.',
     )
     milestones: list[Milestone] = Field(
-        default_factory=list, max_length=30, description='Optional milestones reached and their evidence references.',
+        default_factory=list, max_length=30, description='Optional milestones reached by this step, with evidence references. Exclude milestones of other steps.',
     )
     blocker_changes: list[Blocker] = Field(
         default_factory=list, max_length=30, description='Optional blocker updates and their evidence references.',
