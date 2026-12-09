@@ -2,7 +2,13 @@
 
 Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网页会话、Task 规划与 Work Plan 调度、工作区文件操作，以及经授权的 Python 和命令执行。运行时通过 FastAPI 和 SSE 返回消息、工具结果、工作进度和审批请求。
 
-## 快速启动
+## 本机一键启动
+
+在仓库根目录运行 `uv run --locked --extra search artorias-assistant --search managed`，打开 http://127.0.0.1:8765。启动器管理独立 Search 子进程、端口及令牌，正常退出或收到 SIGTERM 后会回收该子进程。Search 索引默认保存在本机数据目录的 search/search.sqlite。已有独立 Search 时可选择 `--search external`。auto 模式在配置了 ARTORIAS_SEARCH_URL 时选择外部服务。
+
+云端同机双 Runtime、设备连接方式与验收命令见[拆分部署手册](deploy/cloud/README.md)。
+
+## 使用外部 Search 启动
 
 本地开发需要 Python 3.11+ 和 uv。默认以两个进程运行 Assistant 和 Search Service。
 
@@ -44,7 +50,10 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 | 路径 | 职责 |
 |---|---|
 | `src/artorias_local_app/` | 本地应用入口与依赖组装，以及独立 Runner 的 HTTP 工厂 |
-| `src/artorias_server/` | API、SSE、任务规划、调度、模型适配、工具路由和服务端存储 |
+| `src/artorias_api/` | HTTP API、模型配置路由、Web 和 SSE |
+| `src/artorias_runtime/` | 任务规划、调度、模型适配、工具路由和服务端存储 |
+| `src/artorias_cloud_app/` | 服务端应用装配与 ASGI 启动入口 |
+| `src/artorias_device_gateway/` | 设备身份、在线状态、持久命令投递与回执 |
 | `src/artorias_device/` | 工作区文件、变更日志、Blob 和沙箱执行 |
 | `src/artorias_shared/` | 工作区和执行协议、共享类型 |
 | `src/artorias_web/` | 网页静态资源 |
@@ -127,3 +136,32 @@ uv run --locked --extra dev pytest -q
 在 `services/search/` 运行同一命令可测试独立 Search。可选真实 macOS Seatbelt 测试使用 `uv run --locked --extra dev pytest tests/test_workspace_runner.py::test_seatbelt_runner_executes_when_available -q`，需要当前环境允许应用 `sandbox-exec`。
 
 进一步阅读可参考 [本机架构](docs/architecture/local_deepagents_architecture.md)、[云端架构](docs/architecture/cloud_runtime_architecture.md) 和 [权限设计](docs/design/permissions.md)。历史变更见 [Changelog](CHANGELOG.md)，版本说明见 [docs/releases](docs/releases/)。
+
+### 在一台机器上分别启动 API 和 Runtime
+
+此配置用于服务拆分联调。两个进程使用相同的本机数据目录，启动一个 Runtime。先按现有说明启动 Search 并配置 Runner 路由，再在两个终端加载同一份配置。将随机服务凭证写入本机 .env 的 ARTORIAS_RUNTIME_TOKEN，长度至少 32 位。它仅用于两个服务之间的调用。
+
+```bash
+# 终端 1
+uv run artorias-server --factory artorias_cloud_app.remote_app:create_runtime_app --port 18767
+# 终端 2
+uv run artorias-server --factory artorias_cloud_app.api:create_app --port 18765
+```
+
+浏览器打开 http://127.0.0.1:18765 。API 默认通过 http://127.0.0.1:18767 调用 Runtime，可以用 ARTORIAS_RUNTIME_URL 修改。启动器默认监听回环地址。此配置使用本机浏览器认证与 SQLite，适用于同机联调。All-in-One 继续使用 `uv run artorias-assistant`。
+
+### 同机多 Runtime 与多用户 API
+
+在独立 Runtime 入口开启 `ARTORIAS_RUNTIME_LEASED=1` 后，可在同一台机器上分别用 18767、18768 两个端口启动 Runtime。两者指向同一个本地磁盘上的 `ARTORIAS_DATA`。API 的 `ARTORIAS_RUNTIME_URL` 指向其中一个实例或内部负载均衡器。检查点与队列共用 app.sqlite，便于在写入时校验租约。切换模式请先排空旧队列，备份数据。旧模式的 checkpoints.sqlite 含有待恢复执行时应先在原模式完成这些执行。
+
+启用多用户 JSON/SSE 接口时，API 和每个 Runtime 均设置 `ARTORIAS_USER_IDENTITIES`，指向管理员管理的 JSON 文件。格式为 `{"<随机用户令牌的 SHA-256 十六进制摘要>":"<稳定用户 ID>"}`。每个用户使用独立高熵随机令牌，服务凭证 `ARTORIAS_RUNTIME_TOKEN` 另行配置。身份文件由进程启动时加载，轮换后需重启所有副本。为此形态指定全新的数据目录；一经初始化，启动器会检查目录的身份模式。
+
+客户端在创建或列出会话、发消息、查询工作空间和时间线、取消、审批、恢复、订阅 SSE 时发送 `Authorization: Bearer <用户令牌>`。支持带 Header 的流式 HTTP 客户端。此入口面向 API 客户端，本地 Web 设置页使用原本机入口。跨主机传输令牌需在受控网络配置 TLS。SQLite 多副本适用于同机。跨宿主机部署通过 PostgreSQL 共享运行状态和 Checkpoint。
+
+每个用户默认使用专属 cloud_storage 位置。管理员可通过该用户的会话 Workspace 接口取得 location_id，再为其绑定独立 Runner 和受限卷。尚未配置的设备操作会报执行器不可用。多用户入口不提供全局 Provider、任意目录授权和设备注册 API。
+
+多用户 API 只需要 Runtime 地址、服务凭证和身份配置。它通过内部 HTTP 读取会话历史和 SSE，无需访问 Runtime 数据目录。SSE 重连支持 Last-Event-ID 或 after 游标。
+
+### 跨宿主机 Runtime
+
+安装 PostgreSQL 依赖，并为所有 Runtime 和 Gateway 配置同一个 `ARTORIAS_POSTGRES_DSN`。首次启动会在 PostgreSQL 的 `artorias_runtime` schema 中初始化业务表，Checkpoint 表随首次执行创建。使用独立 Search，设置 `ARTORIAS_RUNTIME_LEASED=1` 和多用户身份配置。详细说明见[部署手册](deploy/cloud/README.md)。

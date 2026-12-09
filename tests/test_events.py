@@ -11,12 +11,12 @@ import json
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from artorias_server.storage.sqlite import Store
-from artorias_server.scheduler.service import Scheduler
-from artorias_server.tasks.executor import TaskRuntime
-from artorias_server.tasks.models import Plan, Item, RequirementPatch, RequirementOperation
-from artorias_server.tasks.repository import TaskRepository
-from artorias_server.workspace.catalog import WorkspaceCatalog
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.scheduler.service import Scheduler
+from artorias_runtime.tasks.executor import TaskRuntime
+from artorias_runtime.tasks.models import Plan, Item, RequirementPatch, RequirementOperation
+from artorias_runtime.tasks.repository import TaskRepository
+from artorias_runtime.workspace.catalog import WorkspaceCatalog
 
 
 class FakeModel(GenericFakeChatModel):
@@ -33,7 +33,7 @@ def setup_task(tmp_path):
 
 def test_tool_failure_returns_error_result(tmp_path, monkeypatch):
     """工具执行失败必须以 error tool result 返回，不能阻断 agent 循环。"""
-    import artorias_server.runtime.service as rt
+    import artorias_runtime.agent.service as rt
     replies = iter([
         AIMessage(content='', tool_calls=[{'name':'project_read','args':{'path':'missing.txt'},'id':'call_err','type':'tool_call'}]),
         AIMessage(content='文件不存在，已按错误处理'),

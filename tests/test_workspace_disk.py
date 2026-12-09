@@ -1,9 +1,9 @@
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import os
 import pytest
-from artorias_server.storage.sqlite import Store
-from artorias_device.workspace.local_workspace import LocalWorkspace, digest
-from artorias_server.tools.registry import build_tools
+from artorias_runtime.storage.sqlite import Store
+from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles, digest
+from artorias_runtime.tools.registry import build_tools
 from artorias_device.workspace.export_legacy import export_legacy
 
 
@@ -12,7 +12,7 @@ def setup(tmp_path):
     data.mkdir()
     db = Store(data/'app.sqlite')
     sid = db.session()
-    ws = LocalWorkspace(data/'blobs',SQLiteWorkspaceJournal(db.path), sid, 'run', workspace_root=tmp_path/'project')
+    ws = DeviceWorkspaceFiles(data/'blobs',SQLiteWorkspaceJournal(db.path), sid, 'run', workspace_root=tmp_path/'project')
     return db, sid, ws
 
 
@@ -55,9 +55,9 @@ def test_binding_shared_workspace_and_restart(tmp_path,monkeypatch):
     db,sid,ws=setup(tmp_path)
     ws.write('x','shared')
     monkeypatch.setenv('ARTORIAS_WORKSPACE',str(tmp_path/'different'))
-    again=LocalWorkspace(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'r2')
+    again=DeviceWorkspaceFiles(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'r2')
     assert again.root==ws.root
-    other=LocalWorkspace(ws.blobs,SQLiteWorkspaceJournal(db.path),db.session(),'r3',workspace_root=ws.root)
+    other=DeviceWorkspaceFiles(ws.blobs,SQLiteWorkspaceJournal(db.path),db.session(),'r3',workspace_root=ws.root)
     assert other.read('x')=='shared'
     other.write('x','second session')
     assert ws.read('x')=='second session'
@@ -73,7 +73,7 @@ def test_symlinks_absolute_and_metadata_boundaries(tmp_path):
     assert ws.files()==[]
     ws.write(str(ws.root/'ok'),'allowed')
     with pytest.raises(ValueError):ws.write(str(outside/'secret'),'bad')
-    with pytest.raises(ValueError):LocalWorkspace(ws.blobs,SQLiteWorkspaceJournal(db.path),db.session(),'r',workspace_root=tmp_path)
+    with pytest.raises(ValueError):DeviceWorkspaceFiles(ws.blobs,SQLiteWorkspaceJournal(db.path),db.session(),'r',workspace_root=tmp_path)
     assert (outside/'secret').read_text()=='secret'
 
 
@@ -84,11 +84,11 @@ def test_crash_after_replace_reconciles_once(tmp_path,monkeypatch):
     with pytest.raises(RuntimeError):ws.write('x','persisted')
     assert (ws.root/'x').read_text()=='persisted'
     assert db.query('SELECT * FROM changes')==[]
-    again=LocalWorkspace(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'recover')
+    again=DeviceWorkspaceFiles(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'recover')
     assert len(db.query('SELECT * FROM changes'))==1
     # File mutations are expressed via tool.call/tool.result; no file.* event rows.
     assert len(db.query("SELECT * FROM events WHERE kind='file.changed'"))==0
-    LocalWorkspace(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'recover2')
+    DeviceWorkspaceFiles(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'recover2')
     assert len(db.query('SELECT * FROM changes'))==1
     again.revert(db.query('SELECT id FROM changes')[0]['id'])
     assert not (ws.root/'x').exists()
@@ -103,11 +103,11 @@ def test_crash_before_replace_and_ambiguous_state(tmp_path,monkeypatch):
         return original(target,data,mode)
     monkeypatch.setattr(ws,'_atomic',fail)
     with pytest.raises(OSError):ws.write('x','after')
-    LocalWorkspace(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'recover')
+    DeviceWorkspaceFiles(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'recover')
     assert db.query("SELECT * FROM workspace_operations WHERE status='aborted'")
     with pytest.raises(OSError):ws.write('x','after')
     (ws.root/'x').write_text('external after crash')
-    recovered=LocalWorkspace(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'recover')
+    recovered=DeviceWorkspaceFiles(ws.blobs,SQLiteWorkspaceJournal(db.path),sid,'recover')
     with pytest.raises(ValueError,match='未解决'):recovered.write('x','overwrite')
     assert recovered.read('x')=='external after crash'
     recovered.write('unrelated','works')
@@ -156,7 +156,7 @@ def test_web_reads_bound_tree_and_reverts_disk(tmp_path,monkeypatch):
         assert {v['path'] for v in listing.json()}=={'preexisting.txt','large.bin'}
         assert client.get(url+'/file?path=preexisting.txt',headers=headers).json()['content']=='outside agent'
         assert client.get(url+'/file?path=missing',headers=headers).status_code==404
-        db=Store(data/'app.sqlite');ws=LocalWorkspace(data/'blobs',SQLiteWorkspaceJournal(db.path),sid,'run')
+        db=Store(data/'app.sqlite');ws=DeviceWorkspaceFiles(data/'blobs',SQLiteWorkspaceJournal(db.path),sid,'run')
         change=ws.write('preexisting.txt','agent')
         response=client.post(url+'/changes/'+change['change_id']+'/revert',headers=headers,json={})
         assert response.status_code==200

@@ -4,13 +4,13 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Artorias Assistant</title>
-    <link rel="stylesheet" href="/static/css/styles.css?v=model-settings-icons">
+    <link rel="stylesheet" href="/static/css/styles.css?v=workspace-navigation">
     <script type="module" src="/static/js/reload.js"></script>
-    <script type="module" src="/static/js/app.js?v=tool-event-details"></script>
+    <script type="module" src="/static/js/app.js?v=workspace-navigation"></script>
   </head>
   <body>
     <aside class="sidebar" aria-label="会话">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">A</span> Artorias</div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">A</span> Artorias <span id="cloudBadge" hidden>Cloud</span></div>
       <div class="sidebar-body">
         <nav class="tab-rail" aria-label="导航">
           <button id="homeTab" title="主页" aria-label="主页" aria-pressed="true">
@@ -24,13 +24,22 @@
               <circle cx="12" cy="12" r="3"/>
             </svg>
           </button>
+          <button id="accountAvatar" class="account-avatar" type="button" title="登录云端账户" aria-label="登录云端账户" aria-haspopup="dialog" hidden>
+            <svg id="accountIcon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="8" r="3.5"/><path d="M4.5 20v-1a5.5 5.5 0 0 1 5.5-5.5h4a5.5 5.5 0 0 1 5.5 5.5v1"/>
+            </svg>
+            <span id="accountInitial" aria-hidden="true" hidden></span>
+          </button>
         </nav>
         <div id="homeMenu">
           <button id="new" class="new-session" type="button"><span aria-hidden="true">✎</span> 新会话</button>
           <h2>会话</h2>
           <nav id="sessions" aria-label="会话列表"></nav>
         </div>
-        <div id="settingsMenu" hidden><button id="modelSettings" aria-current="page">模型设置</button></div>
+        <div id="settingsMenu" hidden>
+          <button id="modelSettings" aria-current="page">模型设置</button>
+          <button id="deviceSettings">设备管理</button>
+        </div>
       </div>
     </aside>
     <main id="conversation">
@@ -68,9 +77,57 @@
         </div>
       </div>
     </main>
-    <main id="catalogPage" hidden><header class="conversation-header"><h1>模型设置</h1>
-      <button id="addProvider" type="button">添加 Provider</button></header>
-      <section id="providerList"></section></main>
+    <main id="catalogPage" hidden><header class="conversation-header"><h1 id="settingsTitle">模型设置</h1>
+      <button id="addProvider" type="button">添加 Provider</button><button id="refreshDevices" type="button" hidden>刷新</button></header>
+      <section id="providerList"></section>
+      <section id="devicePage" hidden>
+        <div id="localDeviceControls" hidden>
+          <p id="localDeviceState" role="status"></p>
+          <button id="bindLocalDevice" type="button">绑定此设备</button>
+          <button id="publishLocalWorkspace" type="button" hidden>发布本机工作空间</button>
+          <button id="localDeviceConnection" type="button" hidden>停止设备连接</button>
+        </div>
+        <p id="deviceStatus" role="status" hidden></p>
+        <div id="deviceList" aria-live="polite"></div>
+      </section>
+    </main>
+    <main id="cloudAuthPage" hidden>
+      <section class="cloud-auth-panel" aria-labelledby="cloudLoginBrand">
+        <h1 id="cloudLoginBrand">Artorias Cloud</h1>
+        <div id="cloudAuthPageForm">
+          <form id="cloudAuthForm" class="settings-form">
+            <h2 id="cloudAuthTitle">登录</h2>
+            <label><span id="cloudIdentifierLabel">用户名或邮箱</span><input name="identifier" autocomplete="username" required></label>
+            <label id="cloudEmailField" hidden>邮箱<input name="email" type="email" autocomplete="email"></label>
+            <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+            <p id="cloudAuthStatus" role="status" hidden></p>
+            <div class="dialog-actions">
+              <button id="cloudAuthCancel" type="button" hidden>取消</button>
+              <button id="cloudAuthMode" type="button">注册</button>
+              <button id="cloudAuthSubmit" class="primary" type="submit">登录</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+    <dialog id="localAuthDialog" aria-labelledby="cloudAuthTitle"></dialog>
+    <dialog id="accountLogoutDialog" aria-labelledby="accountLogoutTitle">
+      <h2 id="accountLogoutTitle">退出登录</h2>
+      <p id="accountLogoutMessage"></p>
+      <p id="accountLogoutStatus" role="alert" hidden></p>
+      <form method="dialog" class="dialog-actions">
+        <button type="submit" value="cancel">取消</button>
+        <button id="confirmAccountLogout" class="primary" type="button">确认退出</button>
+      </form>
+    </dialog>
+    <dialog id="cloudCredentialDialog" aria-labelledby="cloudCredentialTitle">
+      <form id="cloudCredentialForm" class="settings-form">
+        <h2 id="cloudCredentialTitle">Provider API Key</h2>
+        <label>个人 API Key<input type="password" name="api_key" autocomplete="new-password" required></label>
+        <p id="cloudCredentialStatus" role="alert" hidden></p>
+        <div class="dialog-actions"><button type="button" data-close>取消</button><button class="primary" type="submit">保存凭证</button></div>
+      </form>
+    </dialog>
     <dialog id="sessionModelDialog" aria-labelledby="sessionModelTitle">
       <form id="sessionModelForm" class="settings-form">
         <h2 id="sessionModelTitle">会话模型</h2>
@@ -101,6 +158,11 @@
     <dialog id="workspaceDialog" aria-labelledby="workspaceTitle">
       <form id="workspaceForm">
         <h2 id="workspaceTitle">选择工作空间</h2>
+        <div id="publishedWorkspaceFields" hidden>
+          <label for="publishedWorkspace">已登记的工作空间</label>
+          <select id="publishedWorkspace"></select>
+        </div>
+        <div id="localWorkspaceFields">
         <label for="spaceKind">位置</label>
         <select id="spaceKind">
           <option value="device_fs">本机</option>
@@ -115,11 +177,13 @@
         <datalist id="localRoots"></datalist>
         <input id="cloudRoot" list="cloudRoots" placeholder="例如 personal/reports" autocomplete="off" hidden>
         <datalist id="cloudRoots"></datalist>
-        <label for="workspaceAccess">此会话的目录权限</label>
+        <button id="toggleWorkspacePath" type="button" hidden>输入路径</button>
+        <label id="workspaceAccessLabel" for="workspaceAccess">此会话的目录权限</label>
         <select id="workspaceAccess">
           <option value="read">只读</option>
           <option value="write">读写（含覆盖和删除）</option>
         </select>
+        </div>
         <p id="workspaceHint" class="dialog-hint"></p>
         <p id="workspaceError" role="alert" hidden></p>
         <div class="dialog-actions">

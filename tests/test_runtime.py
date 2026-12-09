@@ -7,9 +7,9 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
-from artorias_server.storage.sqlite import Store
+from artorias_runtime.storage.sqlite import Store
 from artorias_local_app.bootstrap import create_engine as DeepAgentRuntime
-from artorias_device.workspace.local_workspace import LocalWorkspace
+from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles
 
 class FakeModel(GenericFakeChatModel):
     def bind_tools(self,tools,**kwargs):return self
@@ -56,7 +56,7 @@ class StreamingToolModel(FakeModel):
             yield ChatGenerationChunk(message=AIMessageChunk(content='',tool_call_chunks=[chunk]))
 
 def test_real_deepagents_tool_loop(tmp_path,monkeypatch):
-    import artorias_server.runtime.service as rt
+    import artorias_runtime.agent.service as rt
     model=StreamingToolModel(messages=iter([AIMessage(content='',tool_calls=[{'name':'project_write','args':{'path':'hello.py','content':'print(42)'},'id':'call_1','type':'tool_call'}]),AIMessage(content='文件已生成')]))
     monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda **_: model)
     db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'写代码','k');run=db.claim()
@@ -66,7 +66,7 @@ def test_real_deepagents_tool_loop(tmp_path,monkeypatch):
     tool_events=[(kind,payload['name'],payload['call_id']) for kind,payload in events if kind.startswith('tool.')]
     assert tool_events==[('tool.call','project_write','call_1'),('tool.result','project_write','call_1')]
     assert next(payload['args'] for kind,payload in events if kind=='tool.call')=={'path':'hello.py','content':'print(42)'}
-    assert LocalWorkspace(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),sid,run['id']).read('hello.py')=='print(42)'
+    assert DeviceWorkspaceFiles(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),sid,run['id']).read('hello.py')=='print(42)'
 
 def test_web_job_completion(tmp_path):
     import time
@@ -90,10 +90,10 @@ def test_web_job_completion(tmp_path):
 
 def test_followup_saves_previous_delivery_without_reopening_files(tmp_path, monkeypatch):
     from artorias_local_app.bootstrap import create_workspace
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.executor import TaskRuntime
-    from artorias_server.tasks.models import Item, Plan
-    from artorias_server.tasks.repository import TaskRepository
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.executor import TaskRuntime
+    from artorias_runtime.tasks.models import Item, Plan
+    from artorias_runtime.tasks.repository import TaskRepository
 
     monkeypatch.setenv('ARTORIAS_WORKSPACE','')
     store=Store(tmp_path/'app.sqlite')
@@ -129,15 +129,15 @@ def test_followup_saves_previous_delivery_without_reopening_files(tmp_path, monk
 
 
 def test_approval_reject_resume(tmp_path,monkeypatch):
-    import artorias_server.runtime.service as rt
+    import artorias_runtime.agent.service as rt
     replies=iter([AIMessage(content='',tool_calls=[{'name':'run_python','args':{'path':'x.py'},'id':'code1','type':'tool_call'}]),AIMessage(content='已取消运行')])
     model=FakeModel(disable_streaming=True,messages=replies)
     monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda **_: model)
     db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'运行','k');run=db.claim()
     from functools import partial
     from artorias_local_app.bootstrap import create_workspace
-    from artorias_server.tools.execution_service import ExecutionService
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.tools.execution_service import ExecutionService
+    from artorias_runtime.tools.registry import build_tools
     from task_fixtures import InPlaceRunner
 
     ws = create_workspace(db, sid, run['id'])
@@ -166,9 +166,9 @@ def test_approval_reject_resume(tmp_path,monkeypatch):
 
 
 def test_invalid_finish_step_repairs_without_reexecuting_tools(tmp_path):
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.executor import TaskRuntime
-    from artorias_server.tasks.models import Criterion, Plan
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.executor import TaskRuntime
+    from artorias_runtime.tasks.models import Criterion, Plan
 
     initial = finish_message("草稿")
     del initial.tool_calls[0]["args"]["final_text"]
@@ -222,9 +222,9 @@ def test_invalid_finish_step_repairs_without_reexecuting_tools(tmp_path):
 
 
 def test_exhausted_finish_repairs_preserve_pending_and_summary(tmp_path):
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.executor import TaskRuntime
-    from artorias_server.tasks.models import Criterion, Plan
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.executor import TaskRuntime
+    from artorias_runtime.tasks.models import Criterion, Plan
 
     model = FakeModel(disable_streaming=True, messages=iter([
         AIMessage(content="仅回复了正文，没有调用工具"),
@@ -260,9 +260,9 @@ def test_exhausted_finish_repairs_preserve_pending_and_summary(tmp_path):
 
 
 def test_finish_step_logs_each_failed_json_repair(tmp_path, monkeypatch):
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.executor import TaskRuntime
-    from artorias_server.tasks.models import Plan
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.executor import TaskRuntime
+    from artorias_runtime.tasks.models import Plan
 
     class FakeJSONModel(FakeModel):
         structured_output_mode: str = "json_object"
@@ -303,9 +303,9 @@ def test_finish_step_logs_each_failed_json_repair(tmp_path, monkeypatch):
 
 
 def test_invalid_finish_step_gets_one_repair_and_no_missing_submission_fallback(tmp_path):
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.executor import TaskRuntime
-    from artorias_server.tasks.models import Criterion, Plan
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.executor import TaskRuntime
+    from artorias_runtime.tasks.models import Criterion, Plan
 
     model = FakeModel(disable_streaming=True, messages=iter([
         AIMessage(content="", tool_calls=[{
@@ -340,9 +340,9 @@ def test_invalid_finish_step_gets_one_repair_and_no_missing_submission_fallback(
 
 
 def test_missing_step_second_candidate_preserves_final_text_and_valid_claim(tmp_path):
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.executor import TaskRuntime
-    from artorias_server.tasks.models import Plan
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.executor import TaskRuntime
+    from artorias_runtime.tasks.models import Plan
 
     first_claim = dict(id="C1", claim="met", reason="检查了原始清单")
     first = dict(final_text="现有清单已核对，报价尚未交付。", step_outcome="partial",

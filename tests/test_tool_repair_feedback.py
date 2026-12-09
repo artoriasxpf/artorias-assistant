@@ -4,12 +4,12 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks.verification import resolve
-from artorias_server.tools.argument_repair.feedback import issues_for, validate_reply
-from artorias_server.tools.argument_repair.registry import RepairContract
-from artorias_server.tools.schemas.step import FinishStep
-from artorias_server.tools.schemas.work import FinishWorkUnit, WorkProposal
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks.verification import resolve
+from artorias_runtime.tools.argument_repair.feedback import issues_for, validate_reply
+from artorias_runtime.tools.argument_repair.registry import RepairContract
+from artorias_runtime.tools.schemas.step import FinishStep
+from artorias_runtime.tools.schemas.work import FinishWorkUnit, WorkProposal
 
 
 def test_bad_dependency_repair_preserves_units_and_outputs():
@@ -102,9 +102,9 @@ def test_corrupt_artifact_is_an_execution_error(tmp_path):
 def test_repair_sends_mixed_system_text_as_one_string():
     from langchain_core.messages import HumanMessage, SystemMessage
 
-    from artorias_server.model_provider.deepseek import DeepSeekChatModel
-    from artorias_server.model_provider.structured import prepare_structured
-    from artorias_server.tools.argument_repair.context import repair_messages
+    from artorias_runtime.model_provider.deepseek import DeepSeekChatModel
+    from artorias_runtime.model_provider.structured import prepare_structured
+    from artorias_runtime.tools.argument_repair.context import repair_messages
 
     history = [
         SystemMessage(content=[{"type": "text", "text": "Agent instructions"}]),
@@ -123,7 +123,7 @@ def test_repair_sends_mixed_system_text_as_one_string():
 def test_repair_system_blocks_keep_provider_metadata():
     from langchain_core.messages import SystemMessage
 
-    from artorias_server.tools.argument_repair.context import normalized_context
+    from artorias_runtime.tools.argument_repair.context import normalized_context
 
     cached = {"type": "text", "text": "Instructions", "cache_control": {"type": "ephemeral"}}
     (system,) = normalized_context([

@@ -1,15 +1,19 @@
-import { headers } from './api.js';
+import { headers, isCloud } from './api.js';
 
 // Capture the session and cursor in this subscription; an old stream cannot
 // advance a newly selected session's cursor.
-export async function watch(sessionId, signal, onEvent, onReconnect, after = 0) {
+export async function watch(sessionId, signal, onEvent, onReconnect, after = 0, getHeaders = headers) {
   let cursor = after;
   while (!signal.aborted) {
     let reader;
     try {
       const response = await fetch(`/api/sessions/${sessionId}/events?after=${cursor}`, {
-        headers: headers(), signal,
+        headers: getHeaders(), signal,
       });
+      if (response.status === 401 && isCloud()) {
+        window.dispatchEvent(new Event('artorias-account-expired'));
+        return;
+      }
       if (!response.ok) throw Error(response.status);
       reader = response.body.getReader();
       const decoder = new TextDecoder();

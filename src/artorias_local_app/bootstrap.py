@@ -7,15 +7,16 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from functools import partial
 from dotenv import load_dotenv
-from artorias_server.storage.sqlite import Store
-from artorias_server.scheduler.service import Scheduler
-from artorias_server.api.app import create_http_app
-from artorias_server.workspace.catalog import WorkspaceCatalog
-from artorias_server.workspace.factory import WorkspaceFactory
-from artorias_server.workspace.routing import WorkspaceService
-from artorias_server.workspace.connectors import ConnectorRegistry
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.scheduler.ownership import sqlite_scheduler_owner
+from artorias_runtime.scheduler.service import Scheduler
+from artorias_api.app import create_http_app
+from artorias_runtime.workspace.catalog import WorkspaceCatalog
+from artorias_runtime.workspace.factory import WorkspaceFactory
+from artorias_runtime.workspace.routing import WorkspaceService
+from artorias_runtime.workspace.connectors import ConnectorRegistry
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
-from artorias_device.workspace.connector import LocalFilesystemConnector
+from artorias_device.workspace.connector import DeviceWorkspaceConnector
 from .managed_workspace import ManagedCloudConnector
 
 
@@ -23,7 +24,7 @@ def build_registry(store):
     catalog = WorkspaceCatalog(store)
     journal = SQLiteWorkspaceJournal(store.path)
     registry = ConnectorRegistry(changes=journal)
-    local = LocalFilesystemConnector(journal,runner_data=catalog.data/'workspace-runner')
+    local = DeviceWorkspaceConnector(journal,runner_data=catalog.data/'workspace-runner')
     registry.register('device_fs', catalog.device_id, local)
     registry.register('cloud_storage', 'cloud-default', ManagedCloudConnector(local))
     return registry
@@ -34,13 +35,14 @@ def create_workspace(store, session, run=None, task=None, *, registry=None, step
 
 
 def create_engine(data, store, **kwargs):
-    from artorias_server.runtime.service import DeepAgentRuntime
-    from artorias_server.tools.registry import build_tools
+    from artorias_runtime.agent.service import DeepAgentRuntime
+    from artorias_runtime.tools.registry import build_tools
     kwargs.setdefault('workspace_factory', WorkspaceFactory(store, build_registry(store)))
     if 'tool_factory' not in kwargs:
-        from artorias_server.tools.execution_service import ExecutionService
-        service = ExecutionService(data, store)
-        from artorias_device.tools.workspace_runner import WorkspaceRunner
+        from artorias_runtime.tools.execution_service import ExecutionService
+        from artorias_runtime.workspace.connectors.runner import configured_runners
+        service = ExecutionService(data, store, runners=configured_runners())
+        from artorias_device.tools.workspace_runner import DeviceRunner
         catalog = WorkspaceCatalog(store)
         def resolve_workspace(job):
             record = catalog.get(job.workspace_id)
@@ -57,7 +59,7 @@ def create_engine(data, store, **kwargs):
             if root == Path(data).resolve()/'workspaces'/'default':
                 root.mkdir(parents=True,exist_ok=True)
             return root
-        runner = WorkspaceRunner(Path(data)/'workspace-runner', resolve_workspace,
+        runner = DeviceRunner(Path(data)/'workspace-runner', resolve_workspace,
                                  external_access=lambda root, access: catalog._safe_root(str(root)))
         service.runners.setdefault(('device_fs',catalog.device_id),runner)
         service.runners.setdefault(('cloud_storage','cloud-default'),runner)
@@ -72,40 +74,54 @@ def create_app(data=None, runtime_factory=None):
     data = Path(data or os.getenv('ARTORIAS_DATA', 'data')).resolve()
     data.mkdir(parents=True, exist_ok=True)
     store = Store(data/'app.sqlite')
+    store.bind_identity_mode(False)
     registry = build_registry(store)
     execution_service = None
     search_sync = None
     search_client = None
     if runtime_factory is None:
-        from artorias_server.tasks.executor import TaskRuntime
+        from artorias_runtime.tasks.executor import TaskRuntime
         engine = create_engine(data, store)
         execution_service = engine.execution_service
         runtime_factory = lambda data, store: TaskRuntime(data, store, engine=engine)
     runtime = runtime_factory(data, store)
     if hasattr(runtime, 'repo') and getattr(runtime.repo.search.index, 'remote', False):
-        from artorias_server.integrations.search.worker import SearchSyncWorker
+        from artorias_runtime.integrations.search.worker import SearchSyncWorker
         search_sync = SearchSyncWorker(runtime.repo.search)
         search_client = runtime.repo.search.index.client
     scheduler = Scheduler(store, runtime)
+    from artorias_device.folder_picker import pick_folder
+    from .cloud_account import cloud_account_router
+    from .cloud_device import CloudDevice
+
+    folder_picker = pick_folder if sys.platform == 'darwin' else None
+    cloud_device = CloudDevice(data)
+
     @asynccontextmanager
     async def lifespan(app):
-        if execution_service is not None:
-            await execution_service.recover(lambda ctx:create_workspace(store,ctx['session'],ctx['run'],ctx['task'],registry=registry,step_key=ctx.get('step')))
-        worker = asyncio.create_task(scheduler.loop())
-        sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
-        try:
-            yield
-        finally:
-            workers = [worker] + ([sync_worker] if sync_worker else [])
-            for task in workers:
-                task.cancel()
-            for task in workers:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-            if search_client:
-                search_client.close()
+        with sqlite_scheduler_owner(store):
+            if execution_service is not None:
+                await execution_service.recover(lambda ctx:create_workspace(store,ctx['session'],ctx['run'],ctx['task'],registry=registry,step_key=ctx.get('step')))
+            worker = asyncio.create_task(scheduler.loop())
+            sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
+            try:
+                cloud_device.restore()
+                yield
+            finally:
+                await cloud_device.close()
+                workers = [worker] + ([sync_worker] if sync_worker else [])
+                for task in workers:
+                    task.cancel()
+                for task in workers:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                if search_client:
+                    search_client.close()
     import artorias_web
-    from artorias_device.folder_picker import pick_folder
-    return create_http_app(data, store, scheduler, workspace_registry=registry,
+    from artorias_runtime.application.service import AssistantService
+    commands = AssistantService(store, scheduler, getattr(getattr(runtime, 'repo', None), 'search', None))
+    app = create_http_app(data, store, commands, workspace_registry=registry,
         web_root=Path(artorias_web.__file__).parent, lifespan=lifespan,
-        folder_picker=pick_folder if sys.platform == 'darwin' else None)
+        folder_picker=folder_picker)
+    app.include_router(cloud_account_router(cloud_device))
+    return app

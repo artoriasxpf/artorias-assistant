@@ -1,0 +1,39 @@
+# Start a PostgreSQL container inside the same Linux VM as the Cloud services.
+# Use together with compose.yaml and postgres.yaml:
+#   docker compose --env-file .env -f compose.yaml -f postgres.yaml -f postgres-local.yaml up --build -d
+services:
+  postgres:
+    image: postgres:16
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: artorias
+      POSTGRES_USER: artorias
+      POSTGRES_PASSWORD: ${ARTORIAS_POSTGRES_PASSWORD:?Set ARTORIAS_POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U artorias -d artorias"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    depends_on:
+      postgres:
+        condition: service_healthy
+  runtime-a:
+    depends_on:
+      postgres:
+        condition: service_healthy
+  runtime-b:
+    depends_on:
+      postgres:
+        condition: service_healthy
+  gateway:
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:

@@ -3,18 +3,19 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 
-from artorias_server.api.app import create_http_app
-from artorias_server.model_provider.factory import create_model
-from artorias_server.model_provider.structured import prepare_structured
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks.models import Plan
+from artorias_runtime.application.service import AssistantService
+from artorias_api.app import create_http_app
+from artorias_runtime.model_provider.factory import create_model
+from artorias_runtime.model_provider.structured import prepare_structured
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks.models import Plan
 
 
 @pytest.mark.parametrize('protocol', ['responses','chat_completions','anthropic_messages'])
 def test_selected_protocol_and_atomic_provider_crud(tmp_path, protocol):
     store = Store(tmp_path/'app.sqlite')
     sid = store.session()
-    with TestClient(create_http_app(tmp_path, store)) as client:
+    with TestClient(create_http_app(tmp_path, store, AssistantService(store))) as client:
         headers = {'x-artorias-token':client.get('/bootstrap').json()['token']}
         def post(route, payload):
             return client.post('/api/'+route,json=payload,headers=headers)

@@ -2,10 +2,10 @@ import asyncio
 import json
 import sqlite3
 import pytest
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks.repository import TaskRepository
-from artorias_server.runtime.checkpoints import SQLiteCheckpointProvider
-from artorias_server.runtime.budget import check_budget
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks.repository import TaskRepository
+from artorias_runtime.agent.checkpoints import SQLiteCheckpointProvider
+from artorias_runtime.agent.budget import check_budget
 
 
 def test_legacy_schema_and_all_timestamps(tmp_path):
@@ -34,7 +34,7 @@ def test_legacy_schema_and_all_timestamps(tmp_path):
 
 
 def test_task_columns_grouped_on_fresh_database(tmp_path):
-    from artorias_server.tasks.repository import TaskRepository
+    from artorias_runtime.tasks.repository import TaskRepository
     db=Store(tmp_path/'app.sqlite')
     TaskRepository(db)
     columns=[r['name'] for r in db.query('PRAGMA table_info(tasks)')]
@@ -87,7 +87,7 @@ def test_budget_rejects_oversized_tools():
 def test_budget_preserves_call_pairs_and_paging_context():
     import json
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-    from artorias_server.runtime.budget import _fit_messages
+    from artorias_runtime.agent.budget import _fit_messages
 
     def call(name, call_id, args):
         return AIMessage(content='', tool_calls=[{'name': name, 'id': call_id, 'args': args}])
@@ -124,7 +124,7 @@ def test_budget_preserves_call_pairs_and_paging_context():
 
 def test_web_modules_served(tmp_path):
     from fastapi.testclient import TestClient
-    from artorias_server.api.app import create_http_app
+    from artorias_api.app import create_http_app
     db=Store(tmp_path/'app.db')
     from artorias_local_app.bootstrap import create_app
     client=TestClient(create_app(tmp_path))

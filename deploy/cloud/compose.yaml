@@ -1,0 +1,108 @@
+name: artorias-split
+
+x-provider-urls: &provider-urls
+  DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+  ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.anthropic.com}
+x-process: &process
+  build:
+    context: ../..
+    dockerfile: deploy/cloud/Dockerfile
+  network_mode: host
+  restart: unless-stopped
+  init: true
+x-runtime: &runtime
+  <<: *process
+  environment:
+    <<: *provider-urls
+    ARTORIAS_DATA: /state
+    ARTORIAS_RUNTIME_TOKEN: ${ARTORIAS_RUNTIME_TOKEN:?}
+    ARTORIAS_GATEWAY_RUNTIME_TOKEN: ${ARTORIAS_GATEWAY_RUNTIME_TOKEN:?}
+    ARTORIAS_GATEWAY_URL: ${ARTORIAS_GATEWAY_URL:-http://127.0.0.1:18769}
+    ARTORIAS_CLOUD_REGISTRATION: "1"
+    ARTORIAS_PROVIDER_VAULT_SECRET: ${ARTORIAS_PROVIDER_VAULT_SECRET:-}
+    ARTORIAS_RUNTIME_LEASED: ${ARTORIAS_RUNTIME_LEASED:-1}
+    ARTORIAS_SEARCH_MODE: ${ARTORIAS_SEARCH_MODE:-remote}
+    ARTORIAS_SEARCH_URL: ${ARTORIAS_SEARCH_URL:-http://127.0.0.1:18766}
+    ARTORIAS_SEARCH_TOKEN: ${ARTORIAS_SEARCH_TOKEN:?}
+    ARTORIAS_SEARCH_TIMEOUT: ${ARTORIAS_SEARCH_TIMEOUT:-3}
+    ARTORIAS_RUNTIME_WORKERS: ${ARTORIAS_RUNTIME_WORKERS:-4}
+    ARTORIAS_WORK_ATTEMPT_CALLS: ${ARTORIAS_WORK_ATTEMPT_CALLS:-24}
+    ARTORIAS_WORK_MODEL_CALLS: ${ARTORIAS_WORK_MODEL_CALLS:-80}
+    ARTORIAS_ENABLE_SUBAGENTS: ${ARTORIAS_ENABLE_SUBAGENTS:-0}
+    ARTORIAS_COMMAND_SHELL: ${ARTORIAS_COMMAND_SHELL:-0}
+    ARTORIAS_CONTEXT_COMPACTION: ${ARTORIAS_CONTEXT_COMPACTION:-deterministic}
+    ARTORIAS_CONTEXT_HIGH_WATER: ${ARTORIAS_CONTEXT_HIGH_WATER:-0.80}
+    ARTORIAS_CONTEXT_TARGET: ${ARTORIAS_CONTEXT_TARGET:-0.65}
+    ARTORIAS_CONTEXT_MAX_INPUT_TOKENS: ${ARTORIAS_CONTEXT_MAX_INPUT_TOKENS:-0}
+    ARTORIAS_CONTEXT_TRANSPORT_MAX_BYTES: ${ARTORIAS_CONTEXT_TRANSPORT_MAX_BYTES:-0}
+    ARTORIAS_REQUEST_MAX_BYTES: ${ARTORIAS_REQUEST_MAX_BYTES:-160000}
+  volumes:
+    - ${ARTORIAS_SERVER_DATA_MOUNT:-server-data}:/state
+  depends_on:
+    search:
+      condition: service_healthy
+services:
+  search:
+    build:
+      context: ../../services/search
+    command: ["/app/.venv/bin/artorias-search", "--host", "0.0.0.0", "--port", "18766"]
+    ports:
+      - "127.0.0.1:18766:18766"
+    environment:
+      ARTORIAS_SEARCH_DB: /data/search.sqlite
+      ARTORIAS_SEARCH_TOKEN: ${ARTORIAS_SEARCH_TOKEN:?Set ARTORIAS_SEARCH_TOKEN}
+      ARTORIAS_SEARCH_COLLECTIONS: ${ARTORIAS_SEARCH_COLLECTIONS:-tasks}
+    volumes:
+      - ${ARTORIAS_SEARCH_DATA_MOUNT:-search-data}:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:18766/readyz', headers={'Authorization':'Bearer '+os.environ['ARTORIAS_SEARCH_TOKEN']}), timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  runtime-a:
+    <<: *runtime
+    command: [artorias-server, --factory, artorias_cloud_app.remote_app:create_runtime_app, --port, "18767"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',18767),2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  runtime-b:
+    <<: *runtime
+    command: [artorias-server, --factory, artorias_cloud_app.remote_app:create_runtime_app, --port, "18768"]
+  runtime-router:
+    image: nginx:stable-alpine
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+  api:
+    <<: *process
+    command: [artorias-server, --factory, artorias_cloud_app.api:create_app, --port, "18765"]
+    environment:
+      <<: *provider-urls
+      ARTORIAS_DATA: /state
+      ARTORIAS_CLOUD_REGISTRATION: "1"
+      ARTORIAS_PROVIDER_VAULT_SECRET: ${ARTORIAS_PROVIDER_VAULT_SECRET:-}
+      ARTORIAS_RUNTIME_TOKEN: ${ARTORIAS_RUNTIME_TOKEN:?}
+      ARTORIAS_RUNTIME_URL: ${ARTORIAS_RUNTIME_URL:-http://127.0.0.1:18770}
+    volumes:
+      - ${ARTORIAS_SERVER_DATA_MOUNT:-server-data}:/state
+    depends_on:
+      runtime-a:
+        condition: service_healthy
+  gateway:
+    <<: *process
+    command: [artorias-server, --factory, artorias_cloud_app.gateway:create_app, --port, "18769"]
+    environment:
+      <<: *provider-urls
+      ARTORIAS_DATA: /state
+      ARTORIAS_CLOUD_REGISTRATION: "1"
+      ARTORIAS_GATEWAY_RUNTIME_TOKEN: ${ARTORIAS_GATEWAY_RUNTIME_TOKEN:?}
+    volumes:
+      - ${ARTORIAS_SERVER_DATA_MOUNT:-server-data}:/state
+volumes:
+  search-data:
+  server-data:

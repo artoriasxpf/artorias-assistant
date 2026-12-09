@@ -1,6 +1,7 @@
 import { setupInlineSelects } from './inline-select.js';
-import { loadSessionModels } from './model-settings.js';
-import { api, bootstrap, headers } from './api.js';
+import { loadSessionModels, restorePage } from './model-settings.js';
+import { api, bootstrap, headers, isCloud } from './api.js';
+import { setupAccount } from './cloud.js';
 import { watch } from './events.js';
 import { showReplyMarkdown } from './reply-markdown.js';
 import { setupWorkspace, showWorkspace } from './workspace.js';
@@ -32,7 +33,7 @@ const reviews = new Map();
 const toolCards = new Map();
 const workProgress = new Map();
 const TERMINAL = new Set(['run.completed', 'run.failed', 'run.cancelled', 'run.interrupted']);
-const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace)\./;
+const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace|device)\./;
 const EVENT_CARD_TERMINAL = new Set(['run.failed', 'run.cancelled', 'run.interrupted']);
 const TURN_STATES = {
   'message.accepted': '已排队',
@@ -295,13 +296,13 @@ const STEP_STATUSES = {
   succeeded: '成功', success: '成功', completed: '已完成', delivered: '已交付',
   failed: '失败', error: '失败', timed_out: '超时', cancelled: '已取消',
   interrupted: '已中断', rejected: '已拒绝', partial: '部分完成',
-  waiting: '等待继续', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
+  waiting: '等待继续', device_waiting: '等待设备', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
   blocked: '受阻', running: '进行中', pending: '待执行', suspended: '已暂停', unknown: '结果未知',
 };
 const EVENT_STATUSES = {
   'task.started': '进行中', 'task.resumed': '已恢复', 'task.delivered': '已交付',
   'task.failed': '失败', 'task.interrupted': '已中断', 'task.needs_replan': '待重规划',
-  'task.awaiting_review': '等待验收', 'execution.pause': '等待继续',
+  'task.awaiting_review': '等待验收', 'device.waiting': '等待设备', 'device.resumed': '设备已响应', 'execution.pause': '等待继续',
   'work.unit.started': '进行中', 'work.unit.completed': '已完成', 'work.unit.suspended': '已暂停',
   'run.failed': '失败', 'run.cancelled': '已取消', 'run.interrupted': '已中断',
 };
@@ -809,7 +810,7 @@ function renderEvent(event, replay = false) {
 
 const SNAPSHOT_STATES = {
   queued: ['已排队', 'queued'], running: ['处理中', 'running'], waiting: ['等待审批', 'waiting'],
-  work_waiting: ['等待继续', 'waiting'], awaiting_review: ['等待验收'],
+  work_waiting: ['等待继续', 'waiting'], device_waiting: ['等待设备', 'waiting'], awaiting_review: ['等待验收'],
   work_active: ['执行中', 'running'], completed: ['已完成'],
   failed: ['失败'], cancelled: ['已取消'], interrupted: ['已中断'],
 };
@@ -965,7 +966,7 @@ async function selectSession(id) {
   sessionId = id;
   loadSessionModels(id).catch(report);
   input.value = drafts.get(id) || '';
-  localStorage.artoriasSession = id;
+  localStorage[sessionStorageKey] = id;
   streams.clear();
   turns.clear();
   runs.clear();
@@ -1086,12 +1087,17 @@ $('cancel').onclick = handle(async () => {
   const run = activeRun();
   if (run) await api(`runs/${run}/cancel`, {});
 });
+let sessionStorageKey = 'artoriasSession';
 (async () => {
   setupInlineSelects();
   const settings = await bootstrap();
-  setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
+  const chooseWorkspaceToPublish = setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
+  const user = await setupAccount(chooseWorkspaceToPublish);
+  if (isCloud()) sessionStorageKey = 'artoriasCloudSession:' + user.id;
+  window.addEventListener('hashchange', handle(restorePage));
+  void handle(restorePage)();
   sessions = await api('sessions');
-  const id = sessions.find(session => session.id === localStorage.artoriasSession)?.id ?? sessions[0]?.id;
+  const id = sessions.find(session => session.id === localStorage[sessionStorageKey])?.id ?? sessions[0]?.id;
   if (id) await selectSession(id);
   else await $('new').onclick();
 })().catch(report);

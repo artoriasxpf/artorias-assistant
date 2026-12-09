@@ -84,7 +84,8 @@ class SQLiteWorkspaceJournal:
         sql = "SELECT * FROM workspace_operations WHERE status='pending'"
         return self._query(sql + (' AND root=?' if root is not None else ''), (root,) if root is not None else ())
 
-    def prepare(self, op, resource):
+    def prepare(self, operation: dict, resource: dict | None) -> None:
+        op = operation
         with self.tx() as c:
             if resource:
                 c.execute('INSERT INTO resource_changes(change_id,backend,location_id,root,blob_root,task_id,workspace_id,step_key) VALUES(?,?,?,?,?,?,?,?)',
@@ -95,7 +96,8 @@ class SQLiteWorkspaceJournal:
                 c.execute('UPDATE workspace_operations SET move_data=? WHERE id=?',
                           (op['move_data'], op['id']))
 
-    def finish(self, op):
+    def finish(self, operation: dict) -> None:
+        op = operation
         with self.tx() as c:
             changed = c.execute("UPDATE workspace_operations SET status='committed' WHERE id=? AND status='pending'", (op['id'],))
             if not changed.rowcount:

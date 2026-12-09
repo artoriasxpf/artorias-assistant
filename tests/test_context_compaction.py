@@ -4,14 +4,14 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from artorias_server.model_provider.metadata import ModelMetadata, ModelMetadataError
+from artorias_runtime.model_provider.metadata import ModelMetadata, ModelMetadataError
 from task_fixtures import FIXTURE_MODEL_METADATA
 
-from artorias_server.runtime.budget import PRESERVE_TOOL_RESULT, RequestTooLarge
-from artorias_server.runtime.compaction import (
+from artorias_runtime.agent.budget import PRESERVE_TOOL_RESULT, RequestTooLarge
+from artorias_runtime.agent.compaction import (
     ContextCompaction, _source_id, check_request, project,
 )
-from artorias_server.storage.sqlite import Store
+from artorias_runtime.storage.sqlite import Store
 
 
 MODEL = SimpleNamespace(_artorias_model_metadata=FIXTURE_MODEL_METADATA)
@@ -65,7 +65,7 @@ def test_task_preview_can_shrink_but_requirement_and_result_reference_remain(mon
 
 
 def test_summary_rejects_foreign_sources_and_reuses_valid_checkpoint_prefix(monkeypatch, tmp_path):
-    from artorias_server.runtime import compaction as module
+    from artorias_runtime.agent import compaction as module
 
     store = Store(tmp_path / 'history.sqlite')
     session = store.session()
@@ -124,10 +124,10 @@ def test_history_receipt_requires_current_permission(tmp_path):
 
 
 def test_catalog_drives_budget_and_missing_metadata_fails(tmp_path):
-    from artorias_server.model_provider.metadata import (
+    from artorias_runtime.model_provider.metadata import (
         ModelMetadataRepository,
     )
-    from artorias_server.runtime.compaction import usage
+    from artorias_runtime.agent.compaction import usage
 
     path = tmp_path / 'catalog.sqlite'
     store = Store(path)
@@ -160,7 +160,7 @@ def test_catalog_drives_budget_and_missing_metadata_fails(tmp_path):
 
 
 def test_estimator_counts_tools_and_reasoning_without_checkpoint_artifacts():
-    from artorias_server.model_provider.tokens import count_input_tokens
+    from artorias_runtime.model_provider.tokens import count_input_tokens
 
     assistant = AIMessage(content='English 与中文', additional_kwargs={'reasoning_content': '分析'})
     receipt = ToolMessage(content='结果', tool_call_id='x', artifact='large payload' * 1000)
@@ -174,7 +174,7 @@ def test_estimator_counts_tools_and_reasoning_without_checkpoint_artifacts():
 
 
 def test_token_warning_triggers_projection_before_hard_limit():
-    from artorias_server.runtime.compaction import usage
+    from artorias_runtime.agent.compaction import usage
 
     model = SimpleNamespace(_artorias_model_metadata=ModelMetadata('test', 'small', 20_000, 4_096))
     messages = [HumanMessage(content='概括文档'), *exchange(0, 4700), *exchange(1), *exchange(2)]

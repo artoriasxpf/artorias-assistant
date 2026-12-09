@@ -5,8 +5,8 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks.repository import TaskRepository
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks.repository import TaskRepository
 
 
 def main():
@@ -20,7 +20,7 @@ def main():
     repo = TaskRepository(Store(path))
     count = repo.rebuild_search()
     if getattr(repo.search.index, 'remote', False):
-        from artorias_server.integrations.search.worker import SearchSyncWorker
+        from artorias_runtime.integrations.search.worker import SearchSyncWorker
         try:
             worker = SearchSyncWorker(repo.search)
             while worker.sync_once():

@@ -32,6 +32,19 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; height: 100dvh; display: grid; grid-template-columns: 248px minmax(0, 1fr); }
+body[data-cloud-auth] { grid-template-columns: minmax(0, 1fr); }
+body[data-cloud-auth] > aside, body[data-cloud-auth] > main:not(#cloudAuthPage) { display: none; }
+#cloudAuthPage { display: grid; align-items: start; justify-items: center; overflow: auto; padding: clamp(38px, 13vh, 128px) 24px 32px; }
+.cloud-auth-panel { width: min(100%, 420px); }
+.cloud-auth-panel h1 { margin: 0 0 24px; padding-bottom: 18px; border-bottom: 1px solid var(--line); font-size: 1.75rem; }
+#cloudAuthForm input { display: block; width: 100%; }
+#cloudAuthStatus, #accountLogoutStatus, #deviceStatus { color: var(--muted); overflow-wrap: anywhere; }
+#cloudBadge { color: var(--muted); font-size: .72rem; font-weight: 500; }
+#devicePage { padding: 16px var(--catalog-inset); }
+#localDeviceControls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
+#localDeviceState { flex: 1 1 160px; margin: 0; color: var(--muted); }
+.device-online { color: var(--green); }
+.device-offline { color: var(--muted); }
 button, select, input, textarea { font: inherit; color: inherit; }
 button, select, input {
   background: var(--surface-2);
@@ -499,7 +512,9 @@ dialog { width: min(520px, calc(100% - 32px)); max-height: 85dvh; background: va
 dialog::backdrop { background: #06070acc; }
 dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
 #workspaceForm { display: grid; gap: 10px; }
+#localWorkspaceFields, #publishedWorkspaceFields { display: grid; gap: 10px; }
 #workspaceForm label { font-size: .85rem; color: var(--muted); }
+#toggleWorkspacePath { justify-self: start; padding-inline: 0; border-color: transparent; background: transparent; color: var(--muted); }
 .directory-row select { min-width: 0; width: 100%; }
 .directory-row button { flex-shrink: 0; }
 .dialog-actions { justify-content: flex-end; }
@@ -554,9 +569,12 @@ dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
 }
 .tab-rail button[aria-pressed=true] { border-color: var(--line); background: var(--surface); }
 .tab-rail button:not([aria-pressed=true]):hover { border-color: transparent; background: var(--surface); }
-#new, #modelSettings, .session { width: 100%; text-align: left; border: 0; background: transparent; }
-#new:hover, #modelSettings:hover, .session:hover, .session[aria-current=true] { background: var(--surface); }
-#modelSettings[aria-current=page] { border: 1px solid var(--line); background: var(--surface); }
+.tab-rail .account-avatar { margin-top: auto; }
+.tab-rail button.account-avatar:hover { border-color: var(--line); }
+#accountInitial { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 50%; background: var(--user-bg); color: var(--text); font-weight: 650; font-size: .8rem; }
+#new, #settingsMenu button, .session { width: 100%; text-align: left; border: 0; background: transparent; }
+#new:hover, #settingsMenu button:hover, .session:hover, .session[aria-current=true] { background: var(--surface); }
+#settingsMenu button[aria-current=page] { border: 1px solid var(--line); background: var(--surface); }
 #new span { margin-right: 4px; }
 #workspace, #sessionModelButton, #addProvider { border-color: transparent; background: transparent; }
 #workspace, #sessionModelButton { font-size: .85rem; }
@@ -565,17 +583,18 @@ dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
 #catalogPage { --catalog-inset: clamp(12px, 4vw, 40px); display: block; overflow: auto; }
 #catalogPage .conversation-header { padding-inline: var(--catalog-inset); position: sticky; top: 0; z-index: 1; }
 #providerList { padding: 16px var(--catalog-inset); }
-#providerList table, #draftList table { width: 100%; border-collapse: collapse; font-size: .85rem; }
-#providerList :is(th, td), #draftList :is(th, td) {
+:is(#providerList, #draftList, #deviceList) table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+:is(#providerList, #draftList, #deviceList) :is(th, td) {
   text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere;
 }
-#providerList th, #draftList th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+:is(#providerList, #draftList, #deviceList) th { color: var(--muted); font-weight: 600; white-space: nowrap; }
 #providerList :is(th, td):last-child { padding-right: 0; }
 #providerList th:last-child { text-align: right; }
 .provider-table { table-layout: fixed; }
 .provider-table > thead th:nth-child(2) { width: 34%; }
 .provider-table > thead th:nth-child(3) { width: 16%; }
 .provider-table > thead th:last-child { width: 92px; }
+.device-table > thead th:nth-child(2) { width: 24%; }
 .provider-row { cursor: pointer; }
 .provider-marker { width: 1em; flex: 0 0 1em; color: var(--muted); }
 .provider-name { display: inline-flex; align-items: baseline; gap: 6px; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
@@ -616,6 +635,6 @@ dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
   .tab-rail::after { right: -4px; }
   .tab-rail button { width: 24px; height: 24px; flex-basis: 24px; }
   .tab-rail svg { width: 19px; height: 19px; }
-  #new, #modelSettings, .session { padding-inline: 4px; }
+  #new, #settingsMenu button, .session { padding-inline: 4px; }
   .provider-table { min-width: 430px; }
 }

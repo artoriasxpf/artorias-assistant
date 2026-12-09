@@ -1,12 +1,12 @@
-from artorias_server.tasks.models import GroupedPlan
+from artorias_runtime.tasks.models import GroupedPlan
 from task_fixtures import PlannerModelStub
 from task_fixtures import plan_item, submission, finish_message
 from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import asyncio
 import json
 import pytest
-from artorias_server.storage.sqlite import Store
-from artorias_server.tasks.service import TaskRepository, ContextBuilder, TaskRuntime, Plan, Item
+from artorias_runtime.storage.sqlite import Store
+from artorias_runtime.tasks.service import TaskRepository, ContextBuilder, TaskRuntime, Plan, Item
 
 def setup(tmp_path):
     db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'创建框架并写说明','one');return db,db.claim()
@@ -18,8 +18,8 @@ def test_validation_atomic(tmp_path):
     assert not db.query('SELECT * FROM task_plans')
 
 def test_invalid_criterion_references_are_logged_after_rollback(tmp_path, caplog):
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks.models import LocalReview
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks.models import LocalReview
 
     db, run = setup(tmp_path)
     item = plan_item(key='read-docs', goal='读取文档', criteria=['完成目录摘要'])
@@ -95,8 +95,8 @@ def test_refine_reuses_goal_and_context_budget(tmp_path):
 def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
-    import artorias_server.runtime.service as module
-    from artorias_device.workspace.local_workspace import LocalWorkspace
+    import artorias_runtime.agent.service as module
+    from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles
     class Model(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):return self
     model=Model(disable_streaming=True,messages=iter([
@@ -123,7 +123,7 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
     assert [p['stage'] for kind, p in (
         (row['kind'], json.loads(row['payload'])) for row in db.events(r['session'],0)
     ) if kind == 'model.started'][-1] == 'final_reply'
-    ws=LocalWorkspace(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),r['session'],r['id'])
+    ws=DeviceWorkspaceFiles(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),r['session'],r['id'])
     assert ws.read('a.txt')=='A' and ws.read('b.txt')=='B'
 
 def test_essential_budget_fails_without_snapshot(tmp_path):
@@ -136,7 +136,7 @@ def test_essential_budget_fails_without_snapshot(tmp_path):
 
 def test_planner_retries_null_patch_with_field_feedback(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
-    from artorias_server.tasks import planner as module
+    from artorias_runtime.tasks import planner as module
 
     db,run=setup(tmp_path)
     calls=[]
@@ -165,8 +165,8 @@ def test_planner_retries_null_patch_with_field_feedback(tmp_path, monkeypatch):
 
 def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
-    from artorias_server.scheduler.service import Scheduler
-    from artorias_server.tasks import planner as module
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.tasks import planner as module
 
     db,run=setup(tmp_path)
     calls=[]
@@ -203,10 +203,10 @@ def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
 
 def test_deepseek_planner_requests_json_and_retries_blank_content(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
-    from artorias_server.model_provider.deepseek import DeepSeekChatModel
-    from artorias_server.model_provider.factory import create_model
-    from artorias_server.model_provider.settings import ModelSettings
-    from artorias_server.tasks import planner as module
+    from artorias_runtime.model_provider.deepseek import DeepSeekChatModel
+    from artorias_runtime.model_provider.factory import create_model
+    from artorias_runtime.model_provider.settings import ModelSettings
+    from artorias_runtime.tasks import planner as module
 
     db, run = setup(tmp_path)
     model = create_model(ModelSettings('deepseek', 'deepseek-flash', 'test-key',
@@ -230,7 +230,7 @@ def test_deepseek_planner_requests_json_and_retries_blank_content(tmp_path, monk
 
 def test_planner_accepts_single_fenced_json_and_reports_truncation(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
-    from artorias_server.tasks import planner as module
+    from artorias_runtime.tasks import planner as module
 
     db, run = setup(tmp_path)
     calls = []
@@ -255,7 +255,7 @@ def test_planner_accepts_single_fenced_json_and_reports_truncation(tmp_path, mon
 def test_single_step_internal_references_are_composed_for_user(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-    import artorias_server.runtime.service as module
+    import artorias_runtime.agent.service as module
 
     draft = '## 设计目标（C1）\nR1：避免重复执行。根据 K3 完成读取。'
 

@@ -1,9 +1,9 @@
 import json
 
 from langchain_core.messages import AIMessage
-from artorias_server.model_provider.metadata import ModelMetadata
-from artorias_server.tasks.models import Claim, Criterion, FinishStep, Item, RequirementPatch
-from artorias_server.tasks.verification import assess
+from artorias_runtime.model_provider.metadata import ModelMetadata
+from artorias_runtime.tasks.models import Claim, Criterion, FinishStep, Item, RequirementPatch
+from artorias_runtime.tasks.verification import assess
 
 
 def user_rule(text):
@@ -92,6 +92,12 @@ class InPlaceRunner:
         self.root = root
         self.invocations = []
         self.jobs = {}
+
+    def capabilities(self):
+        return {'commands': [], 'live_modes': ['workspace_ro', 'workspace_rw']}
+
+    async def status(self, execution_id):
+        return {'execution_status': 'unknown'}
 
     async def prepare(self, job):
         self.jobs[job.execution_id] = job
