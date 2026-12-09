@@ -19,14 +19,13 @@ logger = logging.getLogger(__name__)
 
 class DirectoryGrant(BaseModel):
     access: Literal['read', 'write'] = 'read'
-    root: str | None = Field(default=None, max_length=4096)
+    root: str = Field(min_length=1, max_length=4096)
 
 
 class CloudDevice:
-    def __init__(self, data, pick_folder=None):
+    def __init__(self, data):
         self.data = data / 'cloud-device'
         self.active = self.data / 'active.json'
-        self.pick_folder = pick_folder
         self.lock = asyncio.Lock()
         self.profile_path = None
         self.config = None
@@ -85,7 +84,6 @@ class CloudDevice:
             'running': bool(bound and self.worker is not None and not self.worker.done()),
             'online': bound and self.connected,
             'error': problem,
-            'native_picker': self.pick_folder is not None,
         }
 
     async def pair(self, api_url, gateway_url, user_id, request):
@@ -138,14 +136,9 @@ class CloudDevice:
         async with self.lock:
             if not self.belongs_to(user_id, api_url):
                 raise PermissionError('请先为当前账户绑定此设备')
-            folder = form.root
-            if folder is None and self.pick_folder:
-                folder = await asyncio.to_thread(self.pick_folder)
-                if not folder:
-                    return self.status(user_id, api_url)
-            if folder is None:
-                raise ValueError('请选择本机目录')
-            root = Path(folder).expanduser().absolute()
+            root = Path(form.root).expanduser()
+            if not root.is_absolute():
+                raise ValueError('请选择或输入本机绝对路径')
             protected = self.data.parent.resolve()
             if root.resolve().is_relative_to(protected) or protected.is_relative_to(root.resolve()):
                 raise ValueError('不能将 Artorias 的数据目录登记为工作空间')

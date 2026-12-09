@@ -20,12 +20,13 @@ export function setupWorkspace(current, handle, nativePicker) {
   const manual = $('manualRoot');
   const cloud = $('cloudRoot');
   const published = $('publishedWorkspace');
-  const localInput = nativePicker ? local : manual;
-  let spaces, sessionId;
+  let spaces, sessionId, publishDirectory;
+  let useManual = !nativePicker;
   let devices = [];
   let busy = false;
   $('localWorkspaceFields').hidden = isCloud();
   $('publishedWorkspaceFields').hidden = !isCloud();
+  const directoryInput = () => useManual ? manual : local;
 
   function updateDialog() {
     if (isCloud()) {
@@ -40,15 +41,17 @@ export function setupWorkspace(current, handle, nativePicker) {
       return;
     }
     const isLocal = kind.value === 'device_fs';
-    $('localDirectory').hidden = !isLocal || !nativePicker;
-    manual.hidden = !isLocal || nativePicker;
+    $('localDirectory').hidden = !isLocal || useManual;
+    manual.hidden = !isLocal || !useManual;
+    $('toggleWorkspacePath').hidden = !isLocal || !nativePicker;
+    $('toggleWorkspacePath').textContent = useManual ? '返回目录列表' : '输入路径';
     cloud.hidden = isLocal;
-    $('spaceRootLabel').htmlFor = isLocal ? localInput.id : 'cloudRoot';
+    $('spaceRootLabel').htmlFor = isLocal ? directoryInput().id : 'cloudRoot';
     $('workspaceHint').textContent = isLocal
-      ? (nativePicker ? '选择或新建本机文件夹。' : '输入本机文件夹的绝对路径。')
+      ? (useManual ? '输入本机文件夹的绝对路径。' : '选择已有目录，或点击「浏览…」选择本机文件夹。')
       : '输入云端逻辑目录，例如 personal/reports。';
     syncInlineSelects();
-    $('saveWorkspace').disabled = busy || !(isLocal ? localInput.value.trim() : cloud.value.trim());
+    $('saveWorkspace').disabled = busy || !(isLocal ? directoryInput().value.trim() : cloud.value.trim());
   }
 
   function showError(message) {
@@ -59,7 +62,8 @@ export function setupWorkspace(current, handle, nativePicker) {
   async function withDialogAction(action) {
     if (busy) return;
     busy = true;
-    const controls = [kind, localInput, cloud, published, $('pickFolder'), $('closeWorkspace')];
+    const controls = [local, manual, cloud, published, $('workspaceAccess'), $('pickFolder'), $('toggleWorkspacePath'), $('closeWorkspace')];
+    kind.disabled = true;
     for (const control of controls) control.disabled = true;
     updateDialog();
     showError('');
@@ -70,8 +74,25 @@ export function setupWorkspace(current, handle, nativePicker) {
     } finally {
       busy = false;
       for (const control of controls) control.disabled = false;
+      kind.disabled = Boolean(publishDirectory);
       updateDialog();
     }
+  }
+
+  function fillDirectories(available) {
+    spaces = available;
+    useManual = !nativePicker;
+    local.replaceChildren(new Option('请选择文件夹', ''));
+    $('localRoots').replaceChildren();
+    $('cloudRoots').replaceChildren();
+    for (const workspace of spaces) {
+      if (workspace.kind === 'device_fs') {
+        local.add(new Option(workspace.root, workspace.root));
+        $('localRoots').append(new Option(workspace.root, workspace.root));
+      } else $('cloudRoots').append(new Option(workspace.root, workspace.root));
+    }
+    manual.value = '';
+    cloud.value = '';
   }
 
   $('workspace').onclick = handle(async () => {
@@ -82,6 +103,11 @@ export function setupWorkspace(current, handle, nativePicker) {
     if (id !== current() || dialog.open) return;
     sessionId = id;
     spaces = available;
+    publishDirectory = undefined;
+    $('workspaceTitle').textContent = '选择工作空间';
+    $('saveWorkspace').textContent = '使用此目录';
+    $('workspaceAccessLabel').textContent = '此会话的目录权限';
+    kind.disabled = false;
     if (isCloud()) {
       devices = registered;
       published.replaceChildren(...spaces.map(space => {
@@ -94,19 +120,10 @@ export function setupWorkspace(current, handle, nativePicker) {
       dialog.showModal();
       return;
     }
-    local.replaceChildren(new Option('请选择文件夹', ''));
-    $('localRoots').replaceChildren();
-    $('cloudRoots').replaceChildren();
-    for (const workspace of spaces) {
-      if (workspace.kind === 'device_fs') {
-        local.add(new Option(workspace.root, workspace.root));
-        $('localRoots').append(new Option(workspace.root, workspace.root));
-      }
-      else $('cloudRoots').append(new Option(workspace.root, workspace.root));
-    }
+    fillDirectories(available);
     kind.value = selected.kind;
     $('workspaceAccess').value = selected.access || 'write';
-    localInput.value = selected.kind === 'device_fs' ? selected.root : '';
+    directoryInput().value = selected.kind === 'device_fs' ? selected.root : '';
     cloud.value = selected.kind === 'cloud_storage' ? selected.root : '';
     showError('');
     updateDialog();
@@ -117,8 +134,26 @@ export function setupWorkspace(current, handle, nativePicker) {
   published.onchange = updateDialog;
   $('closeWorkspace').onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
+  $('toggleWorkspacePath').onclick = () => {
+    if (useManual) {
+      if ([...local.options].some(option => option.value === manual.value)) local.value = manual.value;
+    } else {
+      manual.value = local.value;
+    }
+    useManual = !useManual;
+    showError('');
+    updateDialog();
+    if (useManual) manual.focus();
+  };
   $('pickFolder').onclick = () => withDialogAction(async () => {
-    const { root } = await api('workspaces/pick-folder', {});
+    let root;
+    try {
+      ({ root } = await api('workspaces/pick-folder', {}));
+    } catch (error) {
+      manual.value = local.value;
+      useManual = true;
+      throw error;
+    }
     if (!root) return;
     if (![...local.options].some(option => option.value === root)) local.add(new Option(root, root));
     local.value = root;
@@ -129,9 +164,14 @@ export function setupWorkspace(current, handle, nativePicker) {
       let workspaceId = published.value;
       if (!isCloud()) {
         const isLocal = kind.value === 'device_fs';
-        const root = isLocal ? (nativePicker ? local.value : manual.value.trim()) : cloud.value.trim().replace(/^\/+|\/+$/g, '');
+        const root = isLocal ? (useManual ? manual.value.trim() : local.value) : cloud.value.trim().replace(/^\/+|\/+$/g, '');
         if (isLocal && !root.startsWith('/')) throw Error('请选择或输入本机绝对路径');
         if (!root) throw Error('请选择或输入文件夹');
+        if (publishDirectory) {
+          await publishDirectory({ root, access: $('workspaceAccess').value });
+          dialog.close();
+          return;
+        }
         const existing = spaces.find(space => space.kind === kind.value && space.root === root);
         const workspace = existing ?? await api('workspaces', {
           kind: kind.value, root, persistent: false, name: root.split('/').filter(Boolean).pop() || root,
@@ -212,4 +252,20 @@ export function setupWorkspace(current, handle, nativePicker) {
       $('panel').append(paragraph);
     }
   });
+
+  return async onPublish => {
+    const available = await api('workspaces');
+    if (dialog.open) return;
+    publishDirectory = onPublish;
+    fillDirectories(available);
+    kind.value = 'device_fs';
+    kind.disabled = true;
+    $('workspaceTitle').textContent = '发布本机工作空间';
+    $('workspaceAccessLabel').textContent = '发布权限';
+    $('workspaceAccess').value = 'read';
+    $('saveWorkspace').textContent = '发布目录';
+    showError('');
+    updateDialog();
+    dialog.showModal();
+  };
 }

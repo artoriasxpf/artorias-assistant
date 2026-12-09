@@ -1,6 +1,5 @@
 import { api, isCloud, setAccountToken } from './api.js';
 import { addCells, table } from './catalog-table.js';
-import { syncInlineSelects } from './inline-select.js';
 
 const $ = id => document.getElementById(id);
 const accountTokenKey = 'artoriasCloudAccount';
@@ -134,7 +133,7 @@ function setupAuthForm(cloud, onLogin) {
   };
 }
 
-export async function setupAccount() {
+export async function setupAccount(chooseWorkspaceToPublish) {
   const cloud = isCloud();
   const avatar = $('accountAvatar');
   const openLogout = setupLogout();
@@ -179,7 +178,7 @@ export async function setupAccount() {
     } catch {
       setUser(null);
     }
-    setupLocalDeviceActions();
+    setupLocalDeviceActions(chooseWorkspaceToPublish);
   }
   avatar.hidden = false;
   showAvatar();
@@ -282,9 +281,7 @@ export async function renderDevices() {
   }
 }
 
-function setupLocalDeviceActions() {
-  const form = $('cloudPublishForm');
-  const dialog = $('publishWorkspaceDialog');
+function setupLocalDeviceActions(chooseWorkspaceToPublish) {
   function action(button, path, body = {}) {
     return async () => {
       if (button.disabled) return;
@@ -308,37 +305,22 @@ function setupLocalDeviceActions() {
   bind.onclick = action(bind, 'bind');
   const connection = $('localDeviceConnection');
   connection.onclick = () => action(connection, localDevice?.running ? 'stop' : 'start')();
-  $('publishLocalWorkspace').onclick = () => {
-    form.reset();
-    $('cloudPathField').hidden = localDevice.native_picker;
-    form.elements.root.required = !localDevice.native_picker;
-    display('publishWorkspaceStatus', '');
-    syncInlineSelects();
-    dialog.showModal();
-  };
-  const publish = form.querySelector('[type=submit]');
-  dialog.addEventListener('cancel', event => { if (publish.disabled) event.preventDefault(); });
-  form.onsubmit = async event => {
-    event.preventDefault();
-    if (publish.disabled) return;
-    publish.disabled = true;
-    const cancel = form.querySelector('[data-close]');
-    cancel.disabled = true;
-    const values = new FormData(form);
+  $('publishLocalWorkspace').onclick = async () => {
     try {
-      await api('cloud-account/devices/workspace', { access: values.get('access'), root: values.get('root')?.trim() || null });
-      dialog.close();
-      await renderDevices();
+      await chooseWorkspaceToPublish(async selection => {
+        try {
+          await api('cloud-account/devices/workspace', selection);
+          await renderDevices();
+        } catch (error) {
+          if (error.status === 401) {
+            setUser(null);
+            await renderDevices();
+          }
+          throw error;
+        }
+      });
     } catch (error) {
-      if (error.status === 401) {
-        dialog.close();
-        setUser(null);
-        await renderDevices();
-      } else {
-        display('publishWorkspaceStatus', error.message);
-      }
-    } finally {
-      publish.disabled = cancel.disabled = false;
+      display('deviceStatus', error.message);
     }
   };
 }

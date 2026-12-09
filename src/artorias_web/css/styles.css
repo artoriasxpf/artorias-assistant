@@ -37,8 +37,8 @@ body[data-cloud-auth] > aside, body[data-cloud-auth] > main:not(#cloudAuthPage) 
 #cloudAuthPage { display: grid; align-items: start; justify-items: center; overflow: auto; padding: clamp(38px, 13vh, 128px) 24px 32px; }
 .cloud-auth-panel { width: min(100%, 420px); }
 .cloud-auth-panel h1 { margin: 0 0 24px; padding-bottom: 18px; border-bottom: 1px solid var(--line); font-size: 1.75rem; }
-#cloudAuthForm input, #cloudPublishForm input { display: block; width: 100%; }
-#cloudAuthStatus, #accountLogoutStatus, #publishWorkspaceStatus, #deviceStatus { color: var(--muted); overflow-wrap: anywhere; }
+#cloudAuthForm input { display: block; width: 100%; }
+#cloudAuthStatus, #accountLogoutStatus, #deviceStatus { color: var(--muted); overflow-wrap: anywhere; }
 #cloudBadge { color: var(--muted); font-size: .72rem; font-weight: 500; }
 #devicePage { padding: 16px var(--catalog-inset); }
 #localDeviceControls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
@@ -514,6 +514,7 @@ dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
 #workspaceForm { display: grid; gap: 10px; }
 #localWorkspaceFields, #publishedWorkspaceFields { display: grid; gap: 10px; }
 #workspaceForm label { font-size: .85rem; color: var(--muted); }
+#toggleWorkspacePath { justify-self: start; padding-inline: 0; border-color: transparent; background: transparent; color: var(--muted); }
 .directory-row select { min-width: 0; width: 100%; }
 .directory-row button { flex-shrink: 0; }
 .dialog-actions { justify-content: flex-end; }

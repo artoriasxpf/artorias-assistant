@@ -80,6 +80,8 @@ uv run --locked --extra dev pytest -q tests/test_device_gateway.py tests/test_de
 
 同机可先用以下命令验证 PostgreSQL 部署。Compose 的默认拓扑仍是同机，跨节点时由部署平台启动对应进程，配置服务地址和 TLS。
 
+如果 VM 内还没有 PostgreSQL，可同时使用 `postgres-local.yaml` 启动一个本地 PostgreSQL 容器；完整的 `.env`、启动、验证和停机命令见 [local-vm-validation.md 的 PostgreSQL 一节](local-vm-validation.md#106-可选使用-postgresql)。
+
 ```bash
 docker compose --env-file .env -f compose.yaml -f postgres.yaml up --build -d
 ```
@@ -96,7 +98,7 @@ docker compose --env-file .env -f compose.yaml -f postgres.yaml up --build -d
 
 1. 在 Mac 启动本地 Artorias 前，在项目根目录的 `.env` 设置 `ARTORIAS_LOCAL_CLOUD_URL`。同机联调默认使用 `http://127.0.0.1:18765`，Gateway 默认使用 `http://127.0.0.1:18769`。HTTPS 同域部署可沿用云端服务地址，独立入口通过 `ARTORIAS_LOCAL_GATEWAY_URL` 设置。
 2. 打开本地 Artorias 网页（默认 `http://127.0.0.1:8765`），点击左下角头像登录。新用户可以先在弹窗注册，注册成功后再登录。
-3. 打开「设置 → 设备管理」，点击「绑定此设备」，再点「发布本机工作空间」。选择只读或读写后，在 macOS 目录选择器中选定目录。设备连接随本地 Artorias 进程运行。退出网页账户后，已绑定设备仍可提供工作空间，用户可在退出前从设备管理停止连接。
+3. 打开「设置 → 设备管理」，点击「绑定此设备」，再点「发布本机工作空间」。选择已有目录或点击「浏览…」，也可以输入本机绝对路径。设置只读或读写后，点击「发布目录」确认。设备连接随本地 Artorias 进程运行。退出网页账户后，已绑定设备仍可提供工作空间，用户可在退出前从设备管理停止连接。
 4. 从任意浏览器打开云端网页，登录同一账户，在「设置 → 模型设置」保存个人 Provider API Key。云端「设备管理」可查看已绑定设备、在线状态、Workspace 和访问范围。新建会话后，可从输入框下方选择已发布目录、模型和推理档位。
 
 本地和云端共用会话页面、历史回合、事件详情、Markdown 渲染及审批界面。云端的项目文件和变更通过对应的在线设备访问，设备目录的读写权限以本机发布时的授权为准。

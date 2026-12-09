@@ -4,9 +4,9 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Artorias Assistant</title>
-    <link rel="stylesheet" href="/static/css/styles.css?v=account-device">
+    <link rel="stylesheet" href="/static/css/styles.css?v=workspace-navigation">
     <script type="module" src="/static/js/reload.js"></script>
-    <script type="module" src="/static/js/app.js?v=account-device"></script>
+    <script type="module" src="/static/js/app.js?v=workspace-navigation"></script>
   </head>
   <body>
     <aside class="sidebar" aria-label="会话">
@@ -120,21 +120,6 @@
         <button id="confirmAccountLogout" class="primary" type="button">确认退出</button>
       </form>
     </dialog>
-    <dialog id="publishWorkspaceDialog" aria-labelledby="publishWorkspaceTitle">
-      <form id="cloudPublishForm" class="settings-form">
-        <h2 id="publishWorkspaceTitle">发布本机工作空间</h2>
-        <div><label for="cloudPublishAccess">授权范围</label><select id="cloudPublishAccess" name="access">
-          <option value="read">只读</option>
-          <option value="write">读写（含覆盖和删除）</option>
-        </select></div>
-        <label id="cloudPathField" hidden>本机目录<input name="root" autocomplete="off"></label>
-        <p id="publishWorkspaceStatus" role="alert" hidden></p>
-        <div class="dialog-actions">
-          <button type="button" data-close>取消</button>
-          <button class="primary" type="submit">选择并发布</button>
-        </div>
-      </form>
-    </dialog>
     <dialog id="cloudCredentialDialog" aria-labelledby="cloudCredentialTitle">
       <form id="cloudCredentialForm" class="settings-form">
         <h2 id="cloudCredentialTitle">Provider API Key</h2>
@@ -192,7 +177,8 @@
         <datalist id="localRoots"></datalist>
         <input id="cloudRoot" list="cloudRoots" placeholder="例如 personal/reports" autocomplete="off" hidden>
         <datalist id="cloudRoots"></datalist>
-        <label for="workspaceAccess">此会话的目录权限</label>
+        <button id="toggleWorkspacePath" type="button" hidden>输入路径</button>
+        <label id="workspaceAccessLabel" for="workspaceAccess">此会话的目录权限</label>
         <select id="workspaceAccess">
           <option value="read">只读</option>
           <option value="write">读写（含覆盖和删除）</option>

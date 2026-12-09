@@ -139,7 +139,7 @@ Failed to extract archive: ... I/O operation failed during extraction
 network timeout. Try increasing UV_HTTP_TIMEOUT
 ```
 
-当前仓库的 Dockerfile 只提高了超时，不包含代理配置。需要构建容器走代理时，**临时**在本地 Dockerfile 中增加：
+当前仓库的 Dockerfile 只提高了超时，不包含代理配置。需要构建容器走代理时，**临时**在 `deploy/cloud/Dockerfile` 和 `services/search/Dockerfile` 中分别增加：
 
 ```dockerfile
 ARG HTTP_PROXY
@@ -549,22 +549,131 @@ docker compose --env-file .env up -d runtime-a runtime-b
 
 ### 10.6 可选：使用 PostgreSQL
 
-Compose 默认用 SQLite。需要 PostgreSQL 时：
+默认是 SQLite。需要 PostgreSQL 时，**API、Runtime A/B、Gateway** 使用同一个 PostgreSQL；Search 仍用 SQLite，Device 仍用本机 SQLite。
 
-1. 准备一个 VM 内可访问的 PostgreSQL；
-2. 在 `.env` 填入：
+#### 方式 A：在 VM 内启动 PostgreSQL 容器
+
+仓库已提供 [postgres-local.yaml](postgres-local.yaml)，它只负责启动 PostgreSQL；[postgres.yaml](postgres.yaml) 负责给应用注入 DSN 并安装 `postgres` extra。
+
+1. 在 `.env` 设置密码和 DSN：
 
    ```dotenv
-   ARTORIAS_POSTGRES_DSN=postgresql://user:pass@host:5432/artorias
+   ARTORIAS_POSTGRES_PASSWORD=change-me
+   ARTORIAS_POSTGRES_DSN=postgresql://artorias:change-me@127.0.0.1:5432/artorias
    ```
 
-3. 使用覆盖文件启动：
+   密码建议先用字母数字，避免 URL 特殊字符；有特殊字符时要做 URL 编码。
+
+2. 启动：
 
    ```bash
-   docker compose --env-file .env -f compose.yaml -f postgres.yaml up --build -d
+   docker compose --env-file .env \
+     -f compose.yaml \
+     -f postgres.yaml \
+     -f postgres-local.yaml \
+     up --build -d
    ```
 
-`postgres.yaml` 不会启动 PostgreSQL 本身，只给 API/Runtime/Gateway 注入 DSN 并安装 `postgres` extra。
+   `postgres-local.yaml` 使用 `postgres:16`、host 网络和命名卷 `postgres-data`，监听 VM 的 `127.0.0.1:5432`。
+
+3. 验证：
+
+   ```bash
+   docker compose --env-file .env \
+     -f compose.yaml -f postgres.yaml -f postgres-local.yaml ps
+
+   docker compose --env-file .env \
+     -f compose.yaml -f postgres.yaml -f postgres-local.yaml \
+     exec postgres psql -U artorias -d artorias -c '\dn'
+   ```
+
+   Runtime 首次启动会创建 `artorias_runtime` schema 和业务表。
+
+4. 备份：
+
+   ```bash
+   docker compose --env-file .env \
+     -f compose.yaml -f postgres.yaml -f postgres-local.yaml \
+     exec -T postgres pg_dump -U artorias -d artorias > artorias.sql
+   ```
+
+5. 停止时也要带同样的文件组合：
+
+   ```bash
+   docker compose --env-file .env \
+     -f compose.yaml -f postgres.yaml -f postgres-local.yaml down
+   ```
+
+   `postgres-data` 卷默认保留；`down -v` 会删除数据库。
+
+#### 本地 PostgreSQL + 代理的完整启动命令
+
+如果 Docker Hub、ghcr.io 和 PyPI 都需要走 Mac 代理，完整顺序如下。
+
+`deploy/cloud/.env` 至少包含：
+
+```dotenv
+ARTORIAS_POSTGRES_PASSWORD=change-me
+ARTORIAS_POSTGRES_DSN=postgresql://artorias:change-me@127.0.0.1:5432/artorias
+```
+
+先在本地 Dockerfile 临时加入 4.3 节的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` ARG 和 RUN 前缀，然后：
+
+```bash
+cd /home/artoriasx/work/artorias-assistant/deploy/cloud
+
+# 1. 构建应用镜像（uv 下载通过代理，超时 600 秒）
+docker compose --env-file .env \
+  -f compose.yaml -f postgres.yaml -f postgres-local.yaml \
+  build \
+  --build-arg HTTP_PROXY=http://host.lima.internal:8118 \
+  --build-arg HTTPS_PROXY=http://host.lima.internal:8118 \
+  --build-arg NO_PROXY=localhost,127.0.0.1,::1 \
+  --build-arg UV_HTTP_TIMEOUT=600
+
+# 2. 启动 PostgreSQL + 所有服务
+docker compose --env-file .env \
+  -f compose.yaml -f postgres.yaml -f postgres-local.yaml \
+  up -d
+
+# 3. 检查
+docker compose --env-file .env \
+  -f compose.yaml -f postgres.yaml -f postgres-local.yaml ps
+
+docker compose --env-file .env \
+  -f compose.yaml -f postgres.yaml -f postgres-local.yaml \
+  exec postgres psql -U artorias -d artorias -c '\dn'
+```
+
+说明：
+
+- **基础镜像拉取**（`python:3.12-slim`、`postgres:16`、`ghcr.io/astral-sh/uv`）走 Docker daemon 代理，见 4.2。
+- **`uv sync` 下载依赖**走构建参数代理，见 4.3；`up --build` 不会带上这些参数。
+- 构建成功后可以删除 Dockerfile 里临时加入的代理配置，再执行 `up -d`，不影响已构建镜像。
+
+#### 方式 B：使用外部 PostgreSQL
+
+如果 VM 外已有 PostgreSQL：
+
+```dotenv
+ARTORIAS_POSTGRES_DSN=postgresql://user:pass@host:5432/artorias
+```
+
+然后只加 `postgres.yaml`：
+
+```bash
+docker compose --env-file .env \
+  -f compose.yaml -f postgres.yaml up --build -d
+```
+
+`postgres.yaml` **不会启动 PostgreSQL 本身**，只给 API/Runtime/Gateway 注入 DSN 并安装 `postgres` extra。
+
+#### 注意
+
+- PostgreSQL 模式要求 `ARTORIAS_RUNTIME_LEASED=1`、多用户/自助注册、独立 Search；Compose 默认已满足。
+- 旧 SQLite 数据不会自动迁移到 PostgreSQL；切换前备份，切换后使用新库。
+- `postgres-local.yaml` 的 5432 只适合 VM 内访问，不要把端口暴露到公网。
+- 如果 5432 被占用，改 PostgreSQL 服务端口和 DSN，或改用外部 PostgreSQL。
 
 ### 10.7 数据
 
@@ -581,6 +690,13 @@ docker volume inspect artorias-split_search-data --format '{{.Mountpoint}}'
 ```bash
 cd /home/artoriasx/work/artorias-assistant/deploy/cloud
 docker compose --env-file .env down
+```
+
+如果启动时用了 `postgres.yaml` / `postgres-local.yaml`，停机也必须带同样的 `-f` 组合：
+
+```bash
+docker compose --env-file .env \
+  -f compose.yaml -f postgres.yaml -f postgres-local.yaml down
 ```
 
 保留卷；下次 `up` 继续使用。

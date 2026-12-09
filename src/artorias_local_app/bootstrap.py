@@ -95,7 +95,7 @@ def create_app(data=None, runtime_factory=None):
     from .cloud_device import CloudDevice
 
     folder_picker = pick_folder if sys.platform == 'darwin' else None
-    cloud_device = CloudDevice(data, folder_picker)
+    cloud_device = CloudDevice(data)
 
     @asynccontextmanager
     async def lifespan(app):

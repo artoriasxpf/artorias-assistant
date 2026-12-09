@@ -75,7 +75,7 @@ $('sessionModelButton').onclick = guarded(async () => {
   await loadSessionModels(id);
   if (id !== session) return;
   if (isCloud() && !providers.some(p => p.models.some(m => canSelect(p, m)))) {
-    await tab(true);
+    await openPage('models');
     return;
   }
   editingSession = id;
@@ -107,7 +107,24 @@ $('sessionModelForm').onsubmit = guarded(async () => {
     save.disabled = false;
   }
 });
-function tab(settings, devices = false) {
+function currentPage() {
+  const page = location.hash.slice(1);
+  return page === 'models' || page === 'devices' ? page : 'home';
+}
+
+export function restorePage() {
+  return showPage(currentPage());
+}
+
+function openPage(page) {
+  const target = page === 'home' ? location.pathname + location.search : '#' + page;
+  history.replaceState(null, '', target);
+  return showPage(page);
+}
+
+function showPage(page) {
+  const settings = page !== 'home';
+  const devices = page === 'devices';
   $('catalogPage').hidden = $('settingsMenu').hidden = !settings;
   $('conversation').hidden = $('homeMenu').hidden = settings;
   $('homeTab').setAttribute('aria-pressed',String(!settings));
@@ -118,11 +135,12 @@ function tab(settings, devices = false) {
   $('addProvider').hidden = isCloud() || devices;
   $('modelSettings').setAttribute('aria-current', devices ? 'false' : 'page');
   $('deviceSettings').setAttribute('aria-current', devices ? 'page' : 'false');
-  return devices ? renderDevices() : refresh();
+  if (devices) return renderDevices();
+  if (settings) return refresh();
 }
-$('settingsTab').onclick = $('modelSettings').onclick = guarded(() => tab(true));
-$('homeTab').onclick = guarded(() => tab(false));
-$('deviceSettings').onclick = guarded(() => tab(true, true));
+$('settingsTab').onclick = $('modelSettings').onclick = guarded(() => openPage('models'));
+$('homeTab').onclick = guarded(() => openPage('home'));
+$('deviceSettings').onclick = guarded(() => openPage('devices'));
 $('refreshDevices').onclick = guarded(renderDevices);
 const protocols = {
   chat_completions: 'OpenAI Chat Completions',

@@ -1,5 +1,5 @@
 import { setupInlineSelects } from './inline-select.js';
-import { loadSessionModels } from './model-settings.js';
+import { loadSessionModels, restorePage } from './model-settings.js';
 import { api, bootstrap, headers, isCloud } from './api.js';
 import { setupAccount } from './cloud.js';
 import { watch } from './events.js';
@@ -1091,9 +1091,11 @@ let sessionStorageKey = 'artoriasSession';
 (async () => {
   setupInlineSelects();
   const settings = await bootstrap();
-  const user = await setupAccount();
+  const chooseWorkspaceToPublish = setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
+  const user = await setupAccount(chooseWorkspaceToPublish);
   if (isCloud()) sessionStorageKey = 'artoriasCloudSession:' + user.id;
-  setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
+  window.addEventListener('hashchange', handle(restorePage));
+  void handle(restorePage)();
   sessions = await api('sessions');
   const id = sessions.find(session => session.id === localStorage[sessionStorageKey])?.id ?? sessions[0]?.id;
   if (id) await selectSession(id);
