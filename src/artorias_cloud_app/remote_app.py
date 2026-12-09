@@ -78,6 +78,8 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     engine = DeepAgentRuntime(data,store,checkpoint_provider=checkpoint,workspace_factory=WorkspaceFactory(store,workspace_registry),
                               tool_factory=partial(build_tools,execution_service=service))
     tasks = TaskRuntime(data,store,engine=engine)
+    from artorias_runtime.integrations.memory.worker import wire_memory
+    memory = wire_memory(store, tasks)
     scheduler = Scheduler(store,tasks,leased=leased)
 
     index = tasks.repo.search.index
@@ -89,10 +91,12 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
                     await service.recover(lambda ctx: WorkspaceService(
                         store,ctx['session'],ctx['run'],ctx['task'],registry=workspace_registry,
                         step_key=ctx.get('step')))
-                    if getattr(index, 'remote', False):
-                        from artorias_runtime.integrations.search.worker import SearchSyncWorker
-                        await SearchSyncWorker(tasks.repo.search).run()
-                    else:
+                    async with asyncio.TaskGroup() as group:
+                        if memory:
+                            group.create_task(memory.relay())
+                        if getattr(index, 'remote', False):
+                            from artorias_runtime.integrations.search.worker import SearchSyncWorker
+                            group.create_task(SearchSyncWorker(tasks.repo.search).run())
                         await asyncio.Event().wait()
             except OwnershipBusy:
                 await asyncio.sleep(1)
@@ -103,12 +107,17 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
             async with asyncio.TaskGroup() as group:
                 maintenance = group.create_task(maintain())
                 scheduler_task = group.create_task(scheduler.loop())
+                summary_worker = group.create_task(memory.summarize()) if memory else None
                 try:
                     yield
                 finally:
                     maintenance.cancel()
                     scheduler_task.cancel()
+                    if summary_worker:
+                        summary_worker.cancel()
             await asyncio.gather(*(runner.close() for runner in [*runners.values(), *dynamic_runners.values()]))
+            if memory:
+                memory.client.close()
             if getattr(index,'remote',False):
                 index.client.close()
 

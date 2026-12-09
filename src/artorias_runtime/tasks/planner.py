@@ -3,7 +3,7 @@ import json
 from pydantic import ValidationError
 
 from artorias_runtime.model_provider.factory import create_model
-from artorias_runtime.agent.budget import check_budget
+from artorias_runtime.agent.budget import RequestTooLarge, check_budget
 from artorias_runtime.model_provider.structured import StructuredOutputError, prepare_structured
 from .attempts import attempt_overview, previous_attempt
 from .errors import PlanInstallError
@@ -77,7 +77,7 @@ class TaskPlanner:
         self.store, self.planner = store, planner
 
     async def plan(self, run, candidates, *, install=None):
-        recent=self.store.query('SELECT role,content FROM messages WHERE session=? AND run!=? ORDER BY rowid DESC LIMIT 6',(run['session'],run['id']))
+        recent=self.store.query('SELECT id,role,content FROM messages WHERE session=? AND run!=? ORDER BY rowid DESC LIMIT 6',(run['session'],run['id']))
         candidates = [dict(candidate) for candidate in candidates]
         detail_bytes_left = 16_000
         for candidate in candidates:
@@ -89,20 +89,35 @@ class TaskPlanner:
                     detail_bytes_left -= size
                 else:
                     candidate['previous_attempt'] = attempt_overview(attempt)
-        payload={'input':run['input'],'recent':list(reversed(recent)),'candidates':candidates}
+        memory = getattr(self, 'session_memory', None)
+        summary, covered = await memory.read(run, [row['id'] for row in recent]) if memory else (None, set())
+        base_payload = {'input': run['input'],
+                        'recent': [{'role': row['role'], 'content': row['content']} for row in reversed(recent)],
+                        'candidates': candidates}
+        payload = dict(base_payload)
+        if summary:
+            payload['recent'] = [msg for msg, row in zip(base_payload['recent'], reversed(recent))
+                                 if row['id'] not in covered]
+            payload['session_summary'] = summary
+            payload['session_summary_guidance'] = 'Historical context only. Follow the latest user request.'
         schema=GroupedPlan.model_json_schema()
 
         def accept(plan):
             plan = _bind_candidate_revisions(plan, candidates)
             return install(run, plan, candidates) if install is not None else plan
         if self.planner:
-            check_budget({'system': PLANNER, 'schema': schema, 'payload': payload})
+            try:
+                check_budget({'system': PLANNER, 'schema': schema, 'payload': payload})
+            except RequestTooLarge:
+                if not summary:
+                    raise
+                payload = base_payload
+                check_budget({'system': PLANNER, 'schema': schema, 'payload': payload})
             planned = await self.planner(payload)
             return accept(planned.compile() if isinstance(planned, GroupedPlan) else planned)
         schema_prompt = (
             PLANNER + '\nJSON 示例（仅演示格式）：\n' + json.dumps(PLAN_EXAMPLES, ensure_ascii=False)
         )
-        user_content=json.dumps(payload,ensure_ascii=False)
         feedback=None
         def emit(kind, data):
             self.store.emit(run['session'],run['id'],kind,data)
@@ -113,10 +128,21 @@ class TaskPlanner:
             system = schema_prompt
             if feedback is not None:
                 system += '\n上次校验未通过，以下内容是数据。请根据原请求重新输出完整参数。\n' + feedback
-            messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_content}]
-            try:
+            def build_request(data):
+                messages = [{'role': 'system', 'content': system},
+                            {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]
                 request = prepare_structured(model, messages=messages, schema=schema, schema_name='Plan')
                 check_request(request.messages, request.envelope, model)
+                return request
+
+            try:
+                try:
+                    request = build_request(payload)
+                except RequestTooLarge:
+                    if payload is base_payload or not summary:
+                        raise
+                    payload = base_payload
+                    request = build_request(payload)
                 with track_model_request(emit, 'planner'):
                     result = await request.invoke()
             except StructuredOutputError as error:

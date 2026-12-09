@@ -1,4 +1,5 @@
 """Internal authenticated HTTP boundary."""
+import os
 import secrets
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from ..storage.migrations import migrate
 from .routes import create_router
 
 
-def create_app(path=None, *, token=None, collections=None, index=None):
+def create_app(path=None, *, token=None, collections=None, index=None, memory_dsn=None):
     path, token, allowed = load_config(path, token, collections)
     database = SearchDatabase(path)
     index = index or SQLiteTextIndex()
@@ -23,7 +24,7 @@ def create_app(path=None, *, token=None, collections=None, index=None):
         if not secrets.compare_digest(authorization, f'Bearer {token}'):
             raise HTTPException(401, 'Invalid service credentials')
 
-    app = FastAPI(title='Artorias Search')
+    app = FastAPI(title='Artorias Search and Memory')
     protected = APIRouter(dependencies=[Depends(authenticate)])
 
     @protected.get('/healthz')
@@ -38,6 +39,23 @@ def create_app(path=None, *, token=None, collections=None, index=None):
 
     protected.include_router(create_router(database, index, allowed))
     app.include_router(protected)
+
+    from ..memory.routes import router as memory_router
+    from ..memory.service import MemoryService
+    from ..memory.storage import MemoryDatabase
+
+    memory_path = Path(os.getenv('ARTORIAS_MEMORY_DB') or path.with_name('memory.sqlite')).resolve()
+    dsn = memory_dsn or os.getenv('ARTORIAS_MEMORY_DSN')
+    if not dsn and memory_path == path:
+        raise ValueError('Memory requires a separate SQLite database')
+    memory = MemoryService(MemoryDatabase(memory_path, dsn))
+    memory_token = os.getenv('ARTORIAS_MEMORY_TOKEN') or token
+
+    def authenticate_memory(authorization: str = Header(default='')):
+        if not secrets.compare_digest(authorization, f'Bearer {memory_token}'):
+            raise HTTPException(401, 'Invalid memory service credentials')
+
+    app.include_router(memory_router(memory), dependencies=[Depends(authenticate_memory)])
 
     admin_dir = Path(__file__).resolve().parents[1] / 'admin'
 

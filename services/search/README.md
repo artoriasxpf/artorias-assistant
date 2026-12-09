@@ -61,3 +61,13 @@ Admin 随 Search Service 一起启动。服务监听后，打开 [Admin 调试�
 ```bash
 uv run --locked --extra dev pytest
 ```
+
+## 会话记忆（P0/P1）
+
+当前服务同时提供原有 Task Search 和内部 `/v2/memory` API。Search 使用自己的 SQLite 索引，Memory 默认在同目录创建独立的 `memory.sqlite`。可用 `ARTORIAS_MEMORY_DB` 更改 Memory 的 SQLite 路径。
+
+- **本地托管**。在 Assistant 的 `.env` 设置 `ARTORIAS_MEMORY_ENABLED=1`，用 `uv sync --extra search` 安装后按原方式启动。托管子进程同时运行 Search 和 Memory API，Assistant 调用当前会话所选模型异步生成摘要。
+- **云端**。在 Runtime 开启 `ARTORIAS_MEMORY_ENABLED=1`。在服务端设置专用的 `ARTORIAS_MEMORY_DSN` 以使用 PostgreSQL，角色应能创建 `artorias_memory` schema 和表。Docker 镜像包含 PostgreSQL 依赖。单独运行服务源码时使用 `uv sync --locked --extra postgres`。现有 Cloud Compose 将这两个设置分别传入 Runtime 和 Search 容器。
+- **服务间通信**。Memory 默认跟随 Search URL 和凭证。可使用 `ARTORIAS_MEMORY_URL` 让 Runtime 连接独立的地址。设置 `ARTORIAS_MEMORY_TOKEN` 时需在 Runtime 和 Memory 服务两端配置相同的值。仅向受信 Runtime 暴露内部接口。
+- **摘要触发**。默认保留最近 4 个已完成交互，较早的未摘要来源达到约 12,000 字符时开始提炼。可在 Runtime 修改 `ARTORIAS_MEMORY_RECENT_PAIRS` 和 `ARTORIAS_MEMORY_SUMMARY_CHARS`。摘要来自功能开启后提交的完整交互。它进入 Planner 和普通 Chat，不进入 Step 或 Unit 模型上下文。
+- **恢复与积压**。业务库 `memory_outbox` 持久化待投递来源引用，已确认投递从 Outbox 移除。暂时失败会退避，达到 8 次时保留记录以供排查。Memory 摘要待办使用有期限的租约，未发布的摘要可接管。恢复故障后，运营人员可在业务库中为已核对的失败事件重置 `failed`、`attempts` 和 `retry_at`。摘要待办达到重试上限后，可由同一会话下一次完成交互重新激活。

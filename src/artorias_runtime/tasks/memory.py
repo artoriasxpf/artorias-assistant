@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from artorias_shared.ids import uid
+from artorias_runtime.integrations.memory.sources import publish
 
 
 def dump(value):
@@ -259,4 +260,5 @@ def deliver_result(c, search, run, step, result, evidence, verdicts):
         (dump(progress), step["task"]),
     )
     c.execute("DELETE FROM decisions WHERE run=?", (run["id"],))
+    publish(c, run["session"], "step.delivered", run["id"], step=step["key"], version=envelope["final_hash"])
     return refresh(c, step["task"], search)

@@ -350,15 +350,19 @@ class ContextCompaction(AgentMiddleware):
             'model_settings': request.model_settings,
         }
         before = usage(request.messages, envelope, request.model)
-        messages = project(request.messages, envelope, request.model,
+        source = request.messages
+        if before['should_compact']:
+            source = [msg for msg in source
+                      if not isinstance(msg, SystemMessage) or msg.name != 'artorias_session_summary']
+        messages = project(source, envelope, request.model,
                            allow_history=self.allow_history, mode=self.mode)
         if self.mode == 'hybrid' and before['should_compact'] and (
                 usage(messages, envelope, request.model)['estimated_input_tokens'] > before['target_tokens']
                 or not any(isinstance(m, HumanMessage) and '程序生成的历史工具调用摘录' in str(m.content)
                            for m in messages)):
-            summary = await self._summary(request.messages, request.model)
+            summary = await self._summary(source, request.model)
             if summary:
-                messages = project(request.messages, envelope, request.model,
+                messages = project(source, envelope, request.model,
                                    allow_history=self.allow_history, summary=summary, mode=self.mode)
         metrics = check_request(messages, envelope, request.model)
         get_stream_writer()({'kind': 'runtime.request_metrics', 'payload': {

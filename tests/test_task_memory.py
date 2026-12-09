@@ -297,3 +297,26 @@ def test_finish_step_can_cite_file_evidence_without_deliveries(tmp_path):
     executions.save(eid, "completed", {**receipt, "published": []})
     with pytest.raises(ValueError, match=aid):
         resolve(store, run, step, submission)
+
+
+def test_memory_outbox_records_delivery_and_review_once(tmp_path, monkeypatch):
+    monkeypatch.setenv('ARTORIAS_MEMORY_ENABLED', '1')
+    store, scheduler, run, review, _ = review_run(tmp_path)
+
+    def events():
+        return [json.loads(row['payload']) for row in store.query('SELECT payload FROM memory_outbox ORDER BY rowid')]
+
+    assert [(item['kind'], item['ref']['step']) for item in events()] == [
+        ('step.delivered', 'preview'), ('step.delivered', 'other')
+    ]
+    assert not store.query('SELECT ordinal FROM interaction_commits')
+    rid = review.pop('id')
+    decision = Decision(decision='accept', decision_key='click', **review)
+    args = (store, scheduler.runtime.repo.search, run['session'], rid)
+    with pytest.raises(ValueError):
+        decide(*args, decision.model_copy(update={'evidence_version': 'wrong'}))
+    assert len(events()) == 2
+    assert decide(*args, decision) == decide(*args, decision)
+    assert len(events()) == 3
+    assert events()[-1]['kind'] == 'review.resolved'
+    assert events()[-1]['ref']['step'] == 'preview'

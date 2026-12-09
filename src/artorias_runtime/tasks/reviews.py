@@ -4,6 +4,7 @@ import json
 
 from artorias_shared.reviews import Decision
 from artorias_shared.ids import uid
+from artorias_runtime.integrations.memory.sources import publish
 from .memory import dump, event, refresh
 
 
@@ -146,6 +147,7 @@ def decide(store, search, session, rid, decision):
             "review.resolved",
             {"id": rid, "state": state, "feedback": decision.feedback},
         )
+        publish(c, session, "review.resolved", row["run"], step=row["step_key"], version=aid)
         refresh(c, task["id"], search)
         if changed.rowcount:
             wake(c, row["run"])
