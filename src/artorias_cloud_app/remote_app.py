@@ -20,7 +20,7 @@ from artorias_runtime.workspace.routing import WorkspaceService
 def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     data = data_directory()
     dsn = os.getenv('ARTORIAS_POSTGRES_DSN')
-    if dsn and (not leased or not multi_user or os.getenv('ARTORIAS_SEARCH_MODE') == 'embedded'):
+    if dsn and (not leased or not multi_user or os.getenv('ARTORIAS_MEMORY_MODE') == 'embedded'):
         raise ValueError('PostgreSQL 运行时需要租约调度、多用户模式及独立 Memory 服务')
     store = open_cloud_store(data/'app.sqlite')
     store.bind_identity_mode(multi_user)

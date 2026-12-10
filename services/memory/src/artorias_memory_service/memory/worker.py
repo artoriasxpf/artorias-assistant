@@ -9,6 +9,7 @@ from functools import partial
 import httpx
 
 from .schemas import Settle, SummaryDraft
+from .session_summary import merge, project
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +32,8 @@ class RuntimeSource:
     async def infer(self, scope, previous):
         # TODO: Give Memory its own LLM provider adapter and credential configuration.
         # Keep Runtime as the authorized message source, then retire this inference RPC.
-        result = await self.http.post('/internal/memory/source/draft', json=dict(scope, previous=previous),
+        result = await self.http.post('/internal/memory/source/draft', json=dict(
+            scope, previous=previous, output_schema=SummaryDraft.model_json_schema()),
                                       timeout=60)
         return result.raise_for_status().json()
 
@@ -58,31 +60,24 @@ class SessionSummarizer:
             return None, False
         batch = []
         size = 0
+        batch_chars = 12000 >> min(2, max(0, job.get('attempt', 1) - 1))
         for row in rows[:32]:
             pair = [dict(id=row[id_key], text=row[text_key], role=role)
                     for id_key, text_key, role in (
                         ('user_id', 'user_text', 'user'), ('assistant_id', 'assistant_text', 'assistant')
                     )]
             cost = len(json.dumps(pair, ensure_ascii=False))
-            if batch and size + cost > 24000:
+            if batch and size + cost > batch_chars:
                 break
             size += cost
             batch.append((row, pair))
-        chosen = [message for _, pair in sorted(batch, key=lambda entry: entry[0]['accepted_order']) for message in pair]
-        previous_entries = previous['entries'] if previous else []
-        draft = await self.source.infer(dict(scope, after=cursor, through=batch[-1][0]['ordinal']), previous_entries)
-        allowed = {msg['id'] for msg in chosen}
-        allowed.update(ref for entry in previous_entries for ref in entry['message_ids'])
-        entries = []
-        for entry in SummaryDraft.model_validate(draft).entries:
-            if not set(entry.message_ids) <= allowed:
-                raise ValueError('Summary cites a message outside the source batch')
-            entries.append(entry.model_dump())
-            if len(json.dumps(entries, ensure_ascii=False)) > 5000:
-                entries.pop()
-                break
-        summary = dict(entries=entries, version=previous['version']+1 if previous else 1,
-                       covered_ordinal=batch[-1][0]['ordinal'])
+        chosen = [message for _, pair in batch for message in pair]
+        if previous and previous.get('schema_version') != 2:
+            raise ValueError('Legacy summary requires a rebuild')
+        prior = project(previous, ' '.join(msg['text'] for msg in chosen), 9000, for_update=True) if previous else {}
+        end = batch[-1][0]['ordinal']
+        draft = await self.source.infer(dict(scope, after=cursor, through=end), prior)
+        summary = merge(previous, draft, {msg['id'] for msg in chosen}, end)
         return summary, len(batch) < len(rows)
 
 

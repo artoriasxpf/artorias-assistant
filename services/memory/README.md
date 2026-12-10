@@ -12,7 +12,7 @@ test -f .env || cp .env.example .env
 openssl rand -hex 32
 ```
 
-将生成的随机值填入根目录 `.env` 中的 `ARTORIAS_SEARCH_TOKEN`。如果已经设置了令牌，继续使用原值。Assistant 与 Memory 使用相同的令牌。
+将生成的随机值填入根目录 `.env` 中的 `ARTORIAS_MEMORY_TOKEN`。如果已经设置了令牌，继续使用原值。Assistant 与 Memory 使用相同的令牌。
 
 从仓库根目录进入本目录，启动 Memory Service：
 
@@ -21,7 +21,7 @@ cd services/memory
 uv run --locked --env-file ../../.env artorias-memory --host 127.0.0.1 --port 8766
 ```
 
-首次运行时 uv 会安装本服务的依赖。只调试 Memory Service 时，可以在 `services/memory/` 目录设置 `export ARTORIAS_SEARCH_TOKEN='your-service-token'`，然后执行上面的启动命令，省略 `--env-file ../../.env`。Memory Service 不需要模型 API 密钥。
+首次运行时 uv 会安装本服务的依赖。只调试 Memory Service 时，可以在 `services/memory/` 目录设置 `export ARTORIAS_MEMORY_TOKEN='your-service-token'`，然后执行上面的启动命令，省略 `--env-file ../../.env`。Memory Service 不需要模型 API 密钥。
 
 与 Assistant 联调时，保持 Memory 进程运行，再在另一个终端按[项目根目录 README](../../README.md)启动 Assistant。
 
@@ -34,21 +34,29 @@ docker compose --env-file ../../.env up --build -d
 docker compose --env-file ../../.env logs -f memory
 ```
 
-Compose 将服务映射到 `127.0.0.1:8766`，索引库保存在 `search-data` 数据卷。使用 uv 启动时，索引库默认是 `services/memory/search-data/search.sqlite`，可用 `ARTORIAS_SEARCH_DB` 修改。两种启动方式默认都使用 8766 端口，选一种运行。
+Compose 将服务映射到 `127.0.0.1:8766`，索引库保存在 `search-data` 数据卷。使用 uv 启动时，索引库默认是 `services/memory/search-data/search.sqlite`，可用 `ARTORIAS_MEMORY_INDEX_DB` 修改。两种启动方式默认都使用 8766 端口，选一种运行。
 
 API 提供 `/v1/search` 查询、`/v1/events` 应用索引变更、
 `/v1/status` 查看版本和消费位置，以及 `/healthz` 和 `/readyz`。
 服务数据库存储索引和消费游标。Task 原始数据及 outbox 由 Assistant 管理。
 
-升级已有 Compose 部署时，使用原来的项目名和环境文件，并在启动命令加 `--remove-orphans`，以回收旧 `search` 容器。已有数据库路径和卷名沿用原配置。通过 uv 启动时，可用 `ARTORIAS_SEARCH_DB` 和 `ARTORIAS_MEMORY_DB` 显式指向原文件。
+升级已有 Compose 部署时，使用原来的项目名和环境文件，并在启动命令加 `--remove-orphans`，以回收旧 `search` 容器。已有数据库路径和卷名沿用原配置。通过 uv 启动时，可用 `ARTORIAS_MEMORY_INDEX_DB` 和 `ARTORIAS_MEMORY_DB` 显式指向原文件。
+
+## 回填历史会话
+
+已有会话可从仓库根目录运行 `uv run --locked python scripts/backfill_session_memory.py --session <session-id>` 预览可回填轮数。停止使用同一 Runtime 数据库的 Runtime 后，加 `--apply` 写入并排入摘要队列，随后启动 Runtime 和 Memory。脚本保留现有摘要及其覆盖轮次的编号，只对未覆盖区间补录成功回合。失败、取消和没有最终回复的回合会跳过。
+
+本地托管模式默认读取 Runtime 数据目录下的 `search/memory.sqlite`。自定义 SQLite 部署可指定 `--data` 和 `--memory-db`。云端运行时从部署环境读取 `ARTORIAS_POSTGRES_DSN` 和 `ARTORIAS_MEMORY_DSN`，并使用原有摘要阈值处理补录后的历史。
+
+参数和写入前的操作见[历史回填脚本说明](../../scripts/backfill_session_memory.md)。
 
 ## Admin 调试台
 
-Admin 随 Memory Service 一起启动。服务监听后，打开 [Admin 调试台](http://127.0.0.1:8766/admin)，输入 `ARTORIAS_SEARCH_TOKEN`，选择「就绪检查」并发送请求。收到 HTTP 200 和 `{"status":"ready"}`，表示服务可读取索引。收到 HTTP 401 时，检查输入的令牌是否与服务启动时读取的值一致。
+Admin 随 Memory Service 一起启动。服务监听后，打开 [Admin 调试台](http://127.0.0.1:8766/admin)，输入 `ARTORIAS_MEMORY_TOKEN`，选择「就绪检查」并发送请求。收到 HTTP 200 和 `{"status":"ready"}`，表示服务可读取索引。收到 HTTP 401 时，检查输入的令牌是否与服务启动时读取的值一致。
 
 页面提供 JSON 请求编辑器、示例和完整 HTTP 状态及响应。所有请求沿用服务的 Bearer 认证，令牌只保留在当前页面的输入框中。
 
-默认允许 `tasks` 集合。要运行页面的写入示例，在根目录 `.env` 中设置 `ARTORIAS_SEARCH_COLLECTIONS=tasks,tasks_sandbox`，然后重新运行对应的启动命令。若直接用环境变量启动，在终端导出同一设置后重启。
+默认允许 `tasks` 集合。要运行页面的写入示例，在根目录 `.env` 中设置 `ARTORIAS_MEMORY_INDEX_COLLECTIONS=tasks,tasks_sandbox`，然后重新运行对应的启动命令。若直接用环境变量启动，在终端导出同一设置后重启。
 在「索引事件」接口载入并发送「初始化快照」「新增文档」「更新文档」，然后切到「搜索」
 发送示例请求。首次初始化使用序号 1，后续使用集合状态接口返回的 `last_seq + 1`。
 调试现有 Task 搜索时，将查询 JSON 的集合、分区及投影版本改为实际值。
@@ -68,9 +76,9 @@ uv run --locked --extra dev pytest
 
 当前服务同时提供原有 Task Search 和内部 `/v2/memory` API。Task 搜索使用 SQLite 索引，Memory 默认在同目录创建独立的 `memory.sqlite`。可用 `ARTORIAS_MEMORY_DB` 更改 Memory 的 SQLite 路径。
 
-- **本地托管**。在 Assistant 的 `.env` 设置 `ARTORIAS_MEMORY_ENABLED=1`，用 `uv sync --extra memory` 安装后按原方式启动。托管子进程同时运行 Search 和 Memory API，Memory Worker 在托管子进程内领取摘要任务，通过 Runtime 内部接口调用当前会话所选模型。
+- **本地托管**。在 Assistant 的 `.env` 设置 `ARTORIAS_MEMORY_ENABLED=1`，用 `uv sync --extra memory` 安装后按原方式启动。托管子进程同时提供任务检索和会话记忆 API，Memory Worker 在托管子进程内领取摘要任务，通过 Runtime 内部接口调用当前会话所选模型。
 - **云端**。在 Runtime 开启 `ARTORIAS_MEMORY_ENABLED=1`。在服务端设置专用的 `ARTORIAS_MEMORY_DSN` 以使用 PostgreSQL，角色应能创建 `artorias_memory` schema 和表。Docker 镜像包含 PostgreSQL 依赖。单独运行服务源码时使用 `uv sync --locked --extra postgres`。Cloud Compose 在 Memory 进程内启动摘要 Worker。为云端独立配置 Memory database 与角色。
-- **服务间通信**。Memory 默认跟随 Search URL 和凭证。可使用 `ARTORIAS_MEMORY_URL` 让 Runtime 连接独立的地址。设置 `ARTORIAS_MEMORY_TOKEN` 时需在 Runtime 和 Memory 服务两端配置相同的值。仅向受信 Runtime 暴露内部接口。
+- **服务间通信**。Runtime 通过 `ARTORIAS_MEMORY_URL` 连接 Memory。任务检索、会话记忆和就绪检查共用 `ARTORIAS_MEMORY_TOKEN`。Runtime 和 Memory 服务应配置同一个值。仅向受信 Runtime 暴露内部接口。
 - **来源回访**。本地托管启动器自动配置。外部部署在两端启用 `ARTORIAS_MEMORY_ENABLED=1`，两端设置相同的 `ARTORIAS_MEMORY_SOURCE_TOKEN`（至少 32 位可打印 ASCII）。在 Memory 端设置 `ARTORIAS_MEMORY_SOURCE_URL` 为 Runtime 内部地址。两个 Compose 联合部署提供默认回访地址。Runtime 仅在启用功能时注册来源接口。
 - **摘要触发**。默认保留最近 4 个已完成交互，较早的未摘要来源达到约 12,000 字符时开始提炼。可在 Memory 进程修改 `ARTORIAS_MEMORY_RECENT_PAIRS` 和 `ARTORIAS_MEMORY_SUMMARY_CHARS`。摘要来自功能开启后提交的完整交互。它进入 Planner 和普通 Chat，不进入 Step 或 Unit 模型上下文。
 - **恢复与积压**。业务库 `memory_outbox` 持久化待投递来源引用，已确认投递从 Outbox 移除。暂时失败会退避，达到 8 次时保留记录以供排查。Memory 摘要待办使用有期限的租约，未发布的摘要可接管。恢复故障后，运营人员可在业务库中为已核对的失败事件重置 `failed`、`attempts` 和 `retry_at`。摘要待办达到重试上限后，可由同一会话下一次完成交互重新激活。

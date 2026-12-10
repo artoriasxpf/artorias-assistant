@@ -75,13 +75,7 @@ def create_app(path=None, *, token=None, collections=None, index=None, memory_ds
         raise ValueError('Memory requires a separate SQLite database')
     memory = MemoryService(MemoryDatabase(memory_path, dsn))
     app.state.memory_service = memory
-    memory_token = os.getenv('ARTORIAS_MEMORY_TOKEN') or token
-
-    def authenticate_memory(authorization: str = Header(default='')):
-        if not secrets.compare_digest(authorization, f'Bearer {memory_token}'):
-            raise HTTPException(401, 'Invalid memory service credentials')
-
-    app.include_router(memory_router(memory), dependencies=[Depends(authenticate_memory)])
+    app.include_router(memory_router(memory), dependencies=[Depends(authenticate)])
 
     admin_dir = Path(__file__).resolve().parents[1] / 'admin'
 

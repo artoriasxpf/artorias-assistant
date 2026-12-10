@@ -4,7 +4,7 @@ WORKDIR /app
 ARG UV_HTTP_TIMEOUT=300
 ARG UV_HTTP_RETRIES=5
 ENV UV_HTTP_TIMEOUT=${UV_HTTP_TIMEOUT} UV_HTTP_RETRIES=${UV_HTTP_RETRIES}
-ENV UV_PYTHON_DOWNLOADS=never ARTORIAS_SEARCH_DB=/data/search.sqlite
+ENV UV_PYTHON_DOWNLOADS=never ARTORIAS_MEMORY_INDEX_DB=/data/search.sqlite
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --extra postgres --no-install-project
 COPY src ./src

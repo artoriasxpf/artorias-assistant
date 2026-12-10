@@ -1,7 +1,5 @@
 """Memory transport. Existing Task Search retains its HTTP contract."""
 
-import os
-
 from artorias_runtime.integrations.search.client import SearchClient, SearchProtocolError
 from artorias_runtime.integrations.search.models import IndexUnavailable
 
@@ -10,15 +8,13 @@ Unavailable = (SearchProtocolError, IndexUnavailable)
 
 
 class MemoryClient(SearchClient):
-    def __init__(self, url=None, token=None, **kwargs):
-        super().__init__(url or os.getenv('ARTORIAS_MEMORY_URL'),
-                         token or os.getenv('ARTORIAS_MEMORY_TOKEN'), **kwargs)
-
     def publish(self, event):
         if self.request('/v2/memory/events', event).get('ack') != event['event_id']:
             raise SearchProtocolError('Invalid memory acknowledgement')
 
-    def read_summary(self, scope):
+    def read_summary(self, scope, *, query=None):
+        if query is not None:
+            scope = dict(scope, query=query[:4000])
         return self.request('/v2/memory/sessions/read', scope)['summary']
 
     def claim_summary(self, source):

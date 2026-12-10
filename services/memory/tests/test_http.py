@@ -52,8 +52,8 @@ def test_standalone_process_over_real_http(tmp_path):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-    env = dict(os.environ, ARTORIAS_SEARCH_TOKEN='process-secret',
-               ARTORIAS_SEARCH_DB=str(tmp_path / 'standalone.sqlite'))
+    env = dict(os.environ, ARTORIAS_MEMORY_TOKEN='process-secret',
+               ARTORIAS_MEMORY_INDEX_DB=str(tmp_path / 'standalone.sqlite'))
     process = subprocess.Popen([sys.executable, '-m', 'artorias_memory_service.main',
                                 '--port', str(port)], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -70,6 +70,8 @@ def test_standalone_process_over_real_http(tmp_path):
                         raise
                     time.sleep(0.05)
             assert client.post('/v1/events', json=event()).json()['ack'] == 1
+            scope = dict(source='source', owner='owner', session='session')
+            assert client.post('/v2/memory/sessions/read', json=scope).json() == {'summary': None}
             query = dict(collection='tasks', partition='session', projection_version='test-v1', query='搜索')
             assert client.post('/v1/search', json=query).json()['hits'][0]['id'] == 'task'
     finally:

@@ -20,6 +20,10 @@ class Scope(Contract):
         return self.source, self.owner, self.session
 
 
+class SummaryRead(Scope):
+    query: str | None = Field(default=None, max_length=4000)
+
+
 class SourceRef(Contract):
     run: Identifier
     step: Identifier | None = None
@@ -28,15 +32,15 @@ class SourceRef(Contract):
 
 class Event(Scope):
     event_id: Identifier
-    kind: Literal['interaction.completed', 'step.delivered', 'review.resolved']
+    kind: Literal['interaction.completed', 'summary.rebuild', 'step.delivered', 'review.resolved']
     ref: SourceRef
     ordinal: int | None = Field(default=None, ge=1)
 
     @model_validator(mode='after')
     def check_ref(self):
-        if self.kind == 'interaction.completed':
+        if self.kind in ('interaction.completed', 'summary.rebuild'):
             if self.ordinal is None or self.ref.step is not None:
-                raise ValueError('interaction.completed requires ordinal and a Run reference')
+                raise ValueError('Summary scheduling requires an ordinal and a Run reference')
         elif self.ref.step is None or self.ref.version is None or self.ordinal is not None:
             raise ValueError('Step events require a step and immutable version')
         return self
@@ -52,7 +56,77 @@ class SummaryEntry(Contract):
     message_ids: list[Identifier] = Field(min_length=1, max_length=8)
 
 
-class Summary(Contract):
+ItemKind = Literal['proposal', 'decision', 'constraint', 'open_question']
+ItemStatus = Literal['proposed', 'active', 'resolved', 'superseded']
+Evidence = Annotated[list[Identifier], Field(min_length=1, max_length=8)]
+
+
+class ItemChange(Contract):
+    item_id: Identifier | None = Field(description='Existing item ID in this scope, or null to create an item.')
+    text: Text = Field(description='State the content and its scope, including exceptions or the resolution when relevant.')
+    message_ids: Evidence = Field(description='Cite supporting messages. At least one citation must come from this batch.')
+
+
+class ProposalChange(ItemChange):
+    kind: Literal['proposal']
+    status: Literal['proposed', 'resolved', 'superseded']
+
+
+class DecisionChange(ItemChange):
+    kind: Literal['decision']
+    status: Literal['active', 'superseded']
+
+
+class ConstraintChange(ItemChange):
+    kind: Literal['constraint']
+    status: Literal['active', 'superseded']
+
+
+class QuestionChange(ItemChange):
+    kind: Literal['open_question']
+    status: Literal['active', 'resolved', 'superseded']
+
+
+ItemUpdate = ProposalChange | DecisionChange | ConstraintChange | QuestionChange
+
+
+class TopicUpdate(Contract):
+    topic_id: Identifier | None = Field(description='Existing topic ID, or null for a distinct new topic.')
+    title: Annotated[str, Field(min_length=1, max_length=180)] | None = Field(
+        description='Required for a new topic. For an existing topic, null keeps its title.')
+    overview: Text | None = Field(description='Required for a new topic. For an existing topic, null keeps its overview.')
+    message_ids: Annotated[list[Identifier], Field(max_length=8)] = Field(
+        description='Citations for a new or revised title or overview. Supply an empty list when neither changes.')
+    items: list[ItemUpdate] = Field(max_length=24, description='Only new or changed items. Unlisted items are kept.')
+
+
+class SummaryItem(Contract):
+    item_id: Identifier
+    kind: ItemKind
+    status: ItemStatus
+    text: Text
+    message_ids: Evidence
+    updated_ordinal: int = Field(ge=1)
+
+
+class SummaryTopic(Contract):
+    topic_id: Identifier
+    title: Annotated[str, Field(min_length=1, max_length=180)]
+    overview: Text
+    message_ids: Evidence
+    updated_ordinal: int = Field(ge=1)
+    items: list[SummaryItem]
+
+
+class TopicSummary(Contract):
+    schema_version: Literal[2]
+    covered_ordinal: int = Field(ge=1)
+    version: int = Field(ge=1)
+    topics: list[SummaryTopic]
+    session_constraints: list[SummaryItem]
+
+
+class LegacySummary(Contract):
     covered_ordinal: int = Field(ge=1)
     version: int = Field(ge=1)
     entries: list[SummaryEntry] = Field(max_length=20)
@@ -62,7 +136,7 @@ class Settle(Scope):
     lease: Identifier
     target: int = Field(ge=1)
     action: Literal['done', 'retry']
-    summary: Summary | None = None
+    summary: TopicSummary | LegacySummary | None = None
     more: bool = False
 
     @model_validator(mode='after')
@@ -105,7 +179,9 @@ class PreferenceCommand(UserScope):
 
 
 class SummaryDraft(Contract):
-    entries: list[SummaryEntry] = Field(max_length=20)
+    topics: list[TopicUpdate] = Field(max_length=16, description='Only affected conversation topics.')
+    session_constraints: list[ConstraintChange] = Field(
+        max_length=16, description='Only changed constraints explicitly applicable to the entire session.')
 
 
 class MemorySearch(Scope):

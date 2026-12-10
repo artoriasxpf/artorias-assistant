@@ -10,7 +10,7 @@ macOS
                                       │ Lima 端口转发
                                       ▼
 Linux VM（Docker Compose）
-├─ search          18766
+├─ memory          18766
 ├─ runtime-a       18767
 ├─ runtime-b       18768
 ├─ runtime-router  18770
@@ -61,7 +61,7 @@ limactl start artorias
 limactl shell artorias
 ```
 
-建议至少 4 CPU / 8 GB。需要同时构建两个 Python 镜像和 Search 镜像。
+建议至少 4 CPU / 8 GB。需要同时构建两个 Python 镜像和 Memory 镜像。
 
 ## 3. 在 VM 中安装 Docker
 
@@ -307,7 +307,7 @@ python3 init_config.py
 
 - 读取 `.env.example`；
 - 生成 `.env`；
-- 缺失的 `ARTORIAS_RUNTIME_TOKEN`、`ARTORIAS_SEARCH_TOKEN`、`ARTORIAS_GATEWAY_RUNTIME_TOKEN` 自动生成；
+- 缺失的 `ARTORIAS_RUNTIME_TOKEN`、`ARTORIAS_MEMORY_TOKEN`、`ARTORIAS_GATEWAY_RUNTIME_TOKEN` 自动生成；
 - 保留已有的非空值；
 - 不会生成 `identities.json`，当前使用自助注册。
 
@@ -321,9 +321,9 @@ cat .env
 
 ```dotenv
 ARTORIAS_SERVER_DATA_MOUNT=server-data
-ARTORIAS_SEARCH_DATA_MOUNT=search-data
+ARTORIAS_MEMORY_DATA_MOUNT=search-data
 ARTORIAS_RUNTIME_LEASED=1
-ARTORIAS_SEARCH_MODE=remote
+ARTORIAS_MEMORY_MODE=remote
 ```
 
 默认使用 Docker 命名卷，不需要在 `/home/artoriasx` 下建目录。
@@ -332,7 +332,7 @@ ARTORIAS_SEARCH_MODE=remote
 
 ```dotenv
 ARTORIAS_SERVER_DATA_MOUNT=/home/artoriasx/artorias-data/server
-ARTORIAS_SEARCH_DATA_MOUNT=/home/artoriasx/artorias-data/search
+ARTORIAS_MEMORY_DATA_MOUNT=/home/artoriasx/artorias-data/search
 ```
 
 然后：
@@ -361,14 +361,14 @@ docker compose logs -f api gateway
 
 `runtime-a` 有 healthcheck，API 会等它；`runtime-b` 不阻塞启动。
 
-验证 Search：
+验证 Memory：
 
 ```bash
 set -a
 . ./.env
 set +a
 
-curl -fsS -H "Authorization: Bearer $ARTORIAS_SEARCH_TOKEN" \
+curl -fsS -H "Authorization: Bearer $ARTORIAS_MEMORY_TOKEN" \
   http://127.0.0.1:18766/readyz
 ```
 
@@ -390,7 +390,7 @@ portForwards:
     guestPort: 18769
     hostIP: "127.0.0.1"
     hostPort: 18769
-  # 可选：Search 调试
+  # 可选：Memory 调试
   - guestIP: "127.0.0.1"
     guestPort: 18766
     hostIP: "127.0.0.1"
@@ -489,7 +489,7 @@ docker compose ps
 docker compose logs --tail=50 api gateway runtime-a
 ```
 
-期望：`search`、`runtime-a`、`runtime-b`、`api`、`gateway`、`runtime-router` 都处于 running。
+期望：`memory`、`runtime-a`、`runtime-b`、`api`、`gateway`、`runtime-router` 都处于 running。
 
 ### 10.2 浏览器
 
@@ -549,7 +549,7 @@ docker compose --env-file .env up -d runtime-a runtime-b
 
 ### 10.6 可选：使用 PostgreSQL
 
-默认是 SQLite。需要 PostgreSQL 时，**API、Runtime A/B、Gateway** 使用同一个 PostgreSQL；Search 仍用 SQLite，Device 仍用本机 SQLite。
+默认是 SQLite。需要 PostgreSQL 时，**API、Runtime A/B、Gateway** 使用同一个 PostgreSQL；任务检索索引仍用 SQLite，Device 仍用本机 SQLite。
 
 #### 方式 A：在 VM 内启动 PostgreSQL 容器
 

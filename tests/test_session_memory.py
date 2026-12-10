@@ -24,6 +24,8 @@ from artorias_memory_service.api.app import create_app
 def deployment(request, tmp_path, monkeypatch):
     monkeypatch.setenv('ARTORIAS_MEMORY_ENABLED', '1')
     monkeypatch.setenv('ARTORIAS_MEMORY_TOKEN', 'memory-token')
+    monkeypatch.delenv('ARTORIAS_MEMORY_SOURCE_URL', raising=False)
+    monkeypatch.delenv('ARTORIAS_MEMORY_SOURCE_TOKEN', raising=False)
     dsn = None
     cleanup = None
     if request.param == 'postgres':
@@ -45,7 +47,7 @@ def deployment(request, tmp_path, monkeypatch):
         store = Store(tmp_path/'app.sqlite')
     memory_dsn = (os.getenv('ARTORIAS_TEST_MEMORY_POSTGRES_DSN') or dsn) if dsn else None
     try:
-        with TestClient(create_app(tmp_path/'search.sqlite', token='search-token', memory_dsn=memory_dsn)) as http:
+        with TestClient(create_app(tmp_path/'search.sqlite', memory_dsn=memory_dsn)) as http:
             def dispatch(request):
                 reply = http.request(request.method, request.url.path, content=request.content, headers=request.headers)
                 return httpx.Response(reply.status_code, content=reply.content, headers=reply.headers)
@@ -82,10 +84,14 @@ async def run_worker(deployment, monkeypatch, *, invalid=False, model=None):
     token = 'test-source-token'.ljust(32, '-')
     app.include_router(source_router(store, model, token))
     if model is None:
-        async def fake_draft(self, scope, previous):
+        async def fake_draft(self, scope, previous, output_schema):
             rows = await asyncio.to_thread(self.pairs, **scope)
             ref = 'foreign-id' if invalid else min(rows, key=lambda row: row['accepted_order'])['user_id']
-            return {'entries': [{'kind': 'decision', 'text': 'Earlier decision', 'message_ids': [ref]}]}
+            return {'topics': [{
+                'topic_id': None, 'title': 'Earlier topic', 'overview': 'Earlier context', 'message_ids': [ref],
+                'items': [{'item_id': None, 'kind': 'decision', 'status': 'active',
+                           'text': 'Earlier decision', 'message_ids': [ref]}],
+            }], 'session_constraints': []}
 
         monkeypatch.setattr(SummarySource, 'infer', fake_draft)
     source = RuntimeSource('http://runtime', token, transport=httpx.ASGITransport(app=app))
@@ -128,7 +134,7 @@ def test_out_of_order_runs_and_lease_takeover(deployment, monkeypatch):
     assert asyncio.run(memory.read(older, recent_ids)) == (None, set())
     next_run = submit(store, session, 'next')
     summary, covered = asyncio.run(memory.read(next_run, recent_ids))
-    assert summary['entries'][0]['text'] == 'Earlier decision'
+    assert summary['topics'][0]['items'][0]['text'] == 'Earlier decision'
     assert len(covered) == 4
     assert not store.query('SELECT 1 FROM memory_outbox WHERE failed<>0')
 
@@ -148,7 +154,7 @@ def test_transactional_publication_scope_and_planner(deployment, monkeypatch):
     with pytest.raises(KeyError):
         ScopeResolver(store).resolve(store.session(), run=first['id'])
     event = json.loads(outbox[0]['payload'])
-    assert server.post('/v2/memory/events', json=event, headers={'Authorization':'Bearer search-token'}).status_code == 401
+    assert server.post('/v2/memory/events', json=event, headers={'Authorization':'Bearer wrong-token'}).status_code == 401
     with pytest.raises(SearchProtocolError, match='event_conflict'):
         client.publish(event)
         client.publish(dict(event, ordinal=10))
@@ -157,6 +163,8 @@ def test_transactional_publication_scope_and_planner(deployment, monkeypatch):
         pass
     assert not store.query('SELECT event_id FROM memory_outbox')
     assert asyncio.run(run_worker(deployment, monkeypatch))
+    for index in range(5):
+        complete(store, submit(store, session, f'later-{index}'))
     sent = []
 
     async def planner(payload):
@@ -172,6 +180,37 @@ def test_transactional_publication_scope_and_planner(deployment, monkeypatch):
     assert sent[1]['session_summary']['covered_ordinal'] == 1
     assert {'role':'user','content':'question completed'} not in sent[1]['recent']
     assert {'role':'user','content':'question second'} in sent[1]['recent']
+    assert {'role':'user','content':'question second'} not in sent[0]['recent']
+    assert {'role':'user','content':'question paused'} not in sent[1]['recent']
+
+
+def test_rebuild_event_invalidates_old_lease_and_replays_summary(deployment, monkeypatch):
+    store, client, _ = deployment
+    session = store.session()
+    complete(store, submit(store, session, 'first'))
+    complete(store, submit(store, session, 'second'))
+    relay = MemoryRelay(store, client)
+    while relay.relay_once():
+        pass
+    assert asyncio.run(run_worker(deployment, monkeypatch))
+    scope = ScopeResolver(store).resolve(session)
+    assert client.read_summary(scope)['version'] == 1
+
+    from artorias_runtime.integrations.memory.sources import publish
+
+    tail = submit(store, session, 'tail')
+    complete(store, tail)
+    assert relay.relay_once()
+    old_lease = client.claim_summary(scope['source'])
+    with store.tx() as db:
+        publish(db, session, 'summary.rebuild', tail['id'], version='test-rebuild', ordinal=3)
+    assert relay.relay_once()
+    assert client.read_summary(scope) is None
+    with pytest.raises(SearchProtocolError, match='stale_lease'):
+        client.settle_summary(old_lease)
+    assert asyncio.run(run_worker(deployment, monkeypatch))
+    rebuilt = client.read_summary(scope)
+    assert rebuilt['schema_version'] == 2 and rebuilt['covered_ordinal'] == 2 and rebuilt['version'] == 1
 
 
 def test_source_validation_leaves_job_pending(deployment, monkeypatch):
@@ -205,6 +244,8 @@ def test_chat_injects_summary_but_scoped_execution_does_not(deployment, tmp_path
     while relay.relay_once():
         pass
     assert asyncio.run(run_worker(deployment, monkeypatch))
+    for index in range(16):
+        complete(store, submit(store, session, f'later-{index}'))
     requests = []
 
     class Model(GenericFakeChatModel):
@@ -229,6 +270,8 @@ def test_chat_injects_summary_but_scoped_execution_does_not(deployment, tmp_path
     assert asyncio.run(execute_chat())[-1][1]['text'] == 'chat delivered'
     assert any('Earlier decision' in str(message.content) for message in requests[0])
     assert not any(message.content == 'question past' for message in requests[0])
+    assert any(message.content == 'question tail' for message in requests[0])
+    assert sum(message.content == 'question chat' for message in requests[0]) == 1
 
     task = dict(submit(store, session, 'scoped'), input='question scoped')
     runtime = TaskRuntime(tmp_path, store, engine=engine, text_index=OutboxTextIndex(client))
@@ -388,7 +431,8 @@ def test_real_model_summarizes_new_session(deployment, monkeypatch):
     summary, covered_refs = asyncio.run(SessionMemory(store, client).read(run, list(refs)))
     assert summary, 'Provider did not produce a usable persisted summary'
     assert summary['covered_ordinal'] == 1 and covered_refs == refs
-    assert any(fact in entry['text'] and set(entry['message_ids']) <= refs for entry in summary['entries'])
+    assert any(fact in topic['overview'] or any(fact in item['text'] for item in topic['items'])
+               for topic in summary['topics'])
     assert 'TAIL-2029' not in json.dumps(summary)
     raw_tokens = count_input_tokens([{'role': row['role'], 'content': row['content']} for row in messages]).tokens
     summary_tokens = count_input_tokens([{'role': 'system', 'content': json.dumps(summary, ensure_ascii=False)}]).tokens
@@ -418,9 +462,10 @@ def test_memory_service_lifespan_recovers_from_offline_source(tmp_path, monkeypa
     runtime.include_router(source_router(store, None, token))
     scope = ScopeResolver(store).resolve(session)
 
-    async def draft(self, scope, previous):
+    async def draft(self, scope, previous, output_schema):
         rows = await asyncio.to_thread(self.pairs, **scope)
-        return {'entries': [{'kind': 'topic', 'text': 'Draft from Runtime', 'message_ids': [rows[0]['user_id']]}]}
+        return {'topics': [{'topic_id': None, 'title': 'Runtime test', 'overview': 'Draft from Runtime',
+                            'message_ids': [rows[0]['user_id']], 'items': []}], 'session_constraints': []}
 
     monkeypatch.setattr(SummarySource, 'infer', draft)
     available = Event()
@@ -463,7 +508,7 @@ def test_memory_service_lifespan_recovers_from_offline_source(tmp_path, monkeypa
         body = dict(scope, query='ＲＵＮＴＩＭＥ', kinds=['summary'], limit=1)
         results = memory.post('/v2/memory/search', json=body, headers=headers).json()['hits']
         assert results[0]['text'] == 'Draft from Runtime'
-        assert results[0]['message_ids'] == state['entries'][0]['message_ids']
+        assert results[0]['message_ids'] == state['topics'][0]['message_ids']
         for filtered in (dict(body, owner='other'), dict(body, session='other'), dict(body, source='other'),
                          dict(body, kinds=['preference'])):
             assert memory.post('/v2/memory/search', json=filtered, headers=headers).json()['hits'] == []

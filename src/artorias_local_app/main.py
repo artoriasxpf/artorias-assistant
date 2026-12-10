@@ -32,7 +32,7 @@ def main():
     parser.add_argument('--data', default=None)
     parser.add_argument('--port', type=int, default=int(os.getenv('ARTORIAS_PORT', '8765')))
     parser.add_argument('--no-browser', action='store_true', help='启动后不自动打开浏览器')
-    parser.add_argument('--memory', '--search', dest='memory', choices=('auto','managed','external'),default='auto',
+    parser.add_argument('--memory', choices=('auto','managed','external'),default='auto',
                         help='托管 Memory 子进程，或使用已配置的外部 Memory 服务')
     args = parser.parse_args()
     url = f'http://127.0.0.1:{args.port}'

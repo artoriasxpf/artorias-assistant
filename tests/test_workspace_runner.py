@@ -247,7 +247,7 @@ def test_remote_runtime_starts_without_device_filesystem(tmp_path, monkeypatch):
     monkeypatch.setenv('TEST_RUNNER_TOKEN', 'x' * 32)
     monkeypatch.setenv('ARTORIAS_DEVICE_ID', 'mac')
     monkeypatch.setenv('ARTORIAS_DATA', str(tmp_path / 'runtime'))
-    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'embedded')
+    monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'embedded')
     with TestClient(create_app()) as client:
         headers = {'x-artorias-token': client.get('/bootstrap').json()['token']}
         session = client.post('/api/sessions', headers=headers).json()

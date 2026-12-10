@@ -94,7 +94,7 @@ def test_api_and_runtime_as_separate_processes(tmp_path, registration):
                                    'url': 'http://127.0.0.1:1', 'token_env': 'TEST_RUNNER_TOKEN'}]))
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [root/'src', root/'services/memory/src'])),
                ARTORIAS_DATA=str(tmp_path/'data'), ARTORIAS_RUNTIME_TOKEN='a'*32,
-               ARTORIAS_RUNNER_ROUTES=str(routes), TEST_RUNNER_TOKEN='b'*32, ARTORIAS_SEARCH_MODE='embedded',
+               ARTORIAS_RUNNER_ROUTES=str(routes), TEST_RUNNER_TOKEN='b'*32, ARTORIAS_MEMORY_MODE='embedded',
                ARTORIAS_CLOUD_REGISTRATION='1' if registration else '0')
     with launch('artorias_cloud_app.remote_app:create_runtime_app', env,
                 lambda c: c.post('/sessions').status_code == 401) as (url, _):
@@ -179,7 +179,7 @@ def test_two_real_runtime_replicas_share_user_sessions(tmp_path, backend):
                                                       os.environ.get('PYTHONPATH','')]),
                ARTORIAS_DATA=str(tmp_path/'data'),ARTORIAS_RUNTIME_TOKEN='r'*32,ARTORIAS_RUNTIME_LEASED='1',
                ARTORIAS_USER_IDENTITIES=str(identities),ARTORIAS_RUNNER_ROUTES=str(routes),
-               TEST_RUNNER_TOKEN='d'*32,ARTORIAS_SEARCH_MODE='embedded')
+               TEST_RUNNER_TOKEN='d'*32,ARTORIAS_MEMORY_MODE='embedded')
     factory = 'artorias_cloud_app.remote_app:create_runtime_app'
     def ready(c):
         return c.post('/sessions').status_code == 401
@@ -187,11 +187,11 @@ def test_two_real_runtime_replicas_share_user_sessions(tmp_path, backend):
         if dsn:
             from artorias_runtime.storage.postgres.store import PostgresStore
             search_token = 's'*32
-            search_env = dict(env, ARTORIAS_SEARCH_TOKEN=search_token, ARTORIAS_SEARCH_DB=str(tmp_path/'search.sqlite'))
+            search_env = dict(env, ARTORIAS_MEMORY_TOKEN=search_token, ARTORIAS_MEMORY_INDEX_DB=str(tmp_path/'search.sqlite'))
             search_url, _ = stack.enter_context(launch('artorias_memory_service.api.app:create_app',
                 search_env, lambda c: c.get('/readyz',headers={'Authorization':'Bearer '+search_token}).is_success))
-            env.update(ARTORIAS_POSTGRES_DSN=dsn, ARTORIAS_SEARCH_MODE='remote',
-                       ARTORIAS_SEARCH_TOKEN=search_token, ARTORIAS_SEARCH_URL=search_url)
+            env.update(ARTORIAS_POSTGRES_DSN=dsn, ARTORIAS_MEMORY_MODE='remote',
+                       ARTORIAS_MEMORY_TOKEN=search_token, ARTORIAS_MEMORY_URL=search_url)
         _, a = stack.enter_context(launch(factory,env,ready))
         replica = dict(env, ARTORIAS_DATA=str(tmp_path/'second-node')) if dsn else env
         url, _ = stack.enter_context(launch(factory,replica,ready))

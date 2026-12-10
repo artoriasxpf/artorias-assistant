@@ -21,7 +21,6 @@ postgres = ["psycopg[binary]>=3.2,<4"]
 
 [project.scripts]
 artorias-memory = "artorias_memory_service.main:main"
-artorias-search = "artorias_memory_service.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/artorias_memory_service"]

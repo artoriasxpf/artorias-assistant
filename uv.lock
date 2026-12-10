@@ -99,15 +99,11 @@ postgres = [
     { name = "langgraph-checkpoint-postgres" },
     { name = "psycopg", extra = ["binary"] },
 ]
-search = [
-    { name = "artorias-memory-service" },
-]
 
 [package.metadata]
 requires-dist = [
-    { name = "artorias-memory-service", marker = "extra == 'dev'", directory = "services/memory" },
-    { name = "artorias-memory-service", marker = "extra == 'memory'", directory = "services/memory" },
-    { name = "artorias-memory-service", marker = "extra == 'search'", directory = "services/memory" },
+    { name = "artorias-memory-service", marker = "extra == 'dev'", editable = "services/memory" },
+    { name = "artorias-memory-service", marker = "extra == 'memory'", editable = "services/memory" },
     { name = "cryptography", specifier = ">=42,<51" },
     { name = "deepagents", specifier = "==0.7.35" },
     { name = "fastapi", specifier = "==0.141.1" },
@@ -125,12 +121,12 @@ requires-dist = [
     { name = "uvicorn", specifier = "==0.52.1" },
     { name = "websockets", specifier = ">=15,<18" },
 ]
-provides-extras = ["postgres", "dev", "memory", "search"]
+provides-extras = ["postgres", "dev", "memory"]
 
 [[package]]
 name = "artorias-memory-service"
 version = "0.1.0"
-source = { directory = "services/memory" }
+source = { editable = "services/memory" }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx" },

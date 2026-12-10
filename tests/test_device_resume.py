@@ -26,9 +26,9 @@ def test_device_receipt_resumes_same_graph_on_another_runtime(tmp_path, backend,
     from artorias_runtime.tasks.models import Plan
     from task_fixtures import finish_message, plan_item
 
-    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'remote')
-    monkeypatch.setenv('ARTORIAS_SEARCH_TOKEN', 'test')
-    monkeypatch.setenv('ARTORIAS_SEARCH_URL', 'http://127.0.0.1:1')
+    monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'remote')
+    monkeypatch.setenv('ARTORIAS_MEMORY_TOKEN', 'test')
+    monkeypatch.setenv('ARTORIAS_MEMORY_URL', 'http://127.0.0.1:1')
 
     async def planner(payload):
         return Plan(kind='tasks', items=[plan_item(key='note', goal='save a note')])

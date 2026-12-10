@@ -23,7 +23,8 @@ def initialize(base):
     existing = settings(original)
     defaults = settings(template)
     generated = {}
-    for key in ('ARTORIAS_RUNTIME_TOKEN', 'ARTORIAS_SEARCH_TOKEN', 'ARTORIAS_GATEWAY_RUNTIME_TOKEN'):
+    for key in ('ARTORIAS_RUNTIME_TOKEN', 'ARTORIAS_GATEWAY_RUNTIME_TOKEN',
+                'ARTORIAS_MEMORY_TOKEN', 'ARTORIAS_MEMORY_SOURCE_TOKEN'):
         if not existing.get(key, '').strip('"\''):
             generated[key] = secrets.token_hex(32)
     # Earlier deployments encrypted with the runtime token when no vault secret was set.

@@ -9,13 +9,13 @@ class SearchProtocolError(RuntimeError):
 
 class SearchClient:
     def __init__(self, url=None, token=None, *, timeout=None, transport=None):
-        url = url or os.getenv('ARTORIAS_SEARCH_URL') or os.getenv('ARTORIAS_MEMORY_URL') or 'http://127.0.0.1:8766'
-        token = token or os.getenv('ARTORIAS_SEARCH_TOKEN') or os.getenv('ARTORIAS_MEMORY_TOKEN')
+        url = url or os.getenv('ARTORIAS_MEMORY_URL') or 'http://127.0.0.1:8766'
+        token = token or os.getenv('ARTORIAS_MEMORY_TOKEN')
         if not token:
-            raise ValueError('ARTORIAS_SEARCH_TOKEN is required for remote search')
-        timeout = float(timeout if timeout is not None else os.getenv('ARTORIAS_SEARCH_TIMEOUT', '3'))
+            raise ValueError('ARTORIAS_MEMORY_TOKEN is required for remote Memory')
+        timeout = float(timeout if timeout is not None else os.getenv('ARTORIAS_MEMORY_TIMEOUT', '3'))
         if timeout <= 0:
-            raise ValueError('Search timeout must be positive')
+            raise ValueError('Memory timeout must be positive')
         self.http = httpx.Client(base_url=url, headers={'Authorization': f'Bearer {token}'},
                                  timeout=timeout, transport=transport, trust_env=False)
 

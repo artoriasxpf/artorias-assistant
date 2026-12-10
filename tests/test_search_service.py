@@ -191,8 +191,8 @@ def test_remote_index_failure_rolls_back_cursor_and_snapshot(remote, monkeypatch
 
 def test_network_outside_business_transaction_and_default_remote(remote, monkeypatch):
     store, repo, worker, client, *_ = remote
-    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'remote')
-    monkeypatch.setenv('ARTORIAS_SEARCH_TOKEN', 'secret')
+    monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'remote')
+    monkeypatch.setenv('ARTORIAS_MEMORY_TOKEN', 'secret')
     default_repo = TaskRepository(store)
     assert default_repo.search.index.remote
     default_repo.search.index.client.close()

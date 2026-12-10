@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException
 
 from .preferences import Conflict as PreferenceConflict, Preferences
 from .projects import project_router
-from .schemas import Claim, Event, MemorySearch, PreferenceCommand, Scope, Settle, UserScope
+from .schemas import Claim, Event, MemorySearch, PreferenceCommand, Settle, SummaryRead, UserScope
 from .service import Conflict
 
 
@@ -30,7 +30,7 @@ def router(service):
             raise HTTPException(409, str(error)) from error
 
     @api.post('/sessions/read')
-    def read(scope: Scope):
+    def read(scope: SummaryRead):
         return {'summary': service.read(scope)}
 
     @api.post('/search')

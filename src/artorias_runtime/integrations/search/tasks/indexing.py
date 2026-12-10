@@ -12,13 +12,13 @@ class TaskSearch:
         self.store = store
         if index is not None:
             self.index = index
-        elif os.getenv('ARTORIAS_SEARCH_MODE', 'remote') == 'embedded':
+        elif os.getenv('ARTORIAS_MEMORY_MODE', 'remote') == 'embedded':
             from ..embedded import EmbeddedTextIndex
             self.index = EmbeddedTextIndex()
-        elif os.getenv('ARTORIAS_SEARCH_MODE', 'remote') == 'remote':
+        elif os.getenv('ARTORIAS_MEMORY_MODE', 'remote') == 'remote':
             self.index = OutboxTextIndex(SearchClient())
         else:
-            raise ValueError('ARTORIAS_SEARCH_MODE must be remote or embedded')
+            raise ValueError('ARTORIAS_MEMORY_MODE must be remote or embedded')
 
     def prepare(self, *, force=False) -> int | None:
         with self.store.tx() as conn:

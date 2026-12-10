@@ -8,7 +8,6 @@ services:
     ports:
       - "127.0.0.1:8766:8766"
     environment:
-      ARTORIAS_SEARCH_TOKEN: ${ARTORIAS_SEARCH_TOKEN:-${ARTORIAS_MEMORY_TOKEN:-}}
       ARTORIAS_MEMORY_ENABLED: ${ARTORIAS_MEMORY_ENABLED:-0}
       ARTORIAS_MEMORY_TOKEN: ${ARTORIAS_MEMORY_TOKEN:-}
       ARTORIAS_MEMORY_SOURCE_URL: ${ARTORIAS_MEMORY_SOURCE_URL:-}
@@ -16,13 +15,15 @@ services:
       ARTORIAS_MEMORY_SOURCE_HOST: ${ARTORIAS_MEMORY_SOURCE_HOST:-}
       ARTORIAS_MEMORY_SUMMARY_CHARS: ${ARTORIAS_MEMORY_SUMMARY_CHARS:-12000}
       ARTORIAS_MEMORY_RECENT_PAIRS: ${ARTORIAS_MEMORY_RECENT_PAIRS:-4}
+      ARTORIAS_MEMORY_DB: ${ARTORIAS_MEMORY_DB:-}
+      ARTORIAS_MEMORY_INDEX_DB: ${ARTORIAS_MEMORY_INDEX_DB:-/data/search.sqlite}
       ARTORIAS_MEMORY_DSN: ${ARTORIAS_MEMORY_DSN:-}
-      ARTORIAS_SEARCH_COLLECTIONS: ${ARTORIAS_SEARCH_COLLECTIONS:-tasks}
+      ARTORIAS_MEMORY_INDEX_COLLECTIONS: ${ARTORIAS_MEMORY_INDEX_COLLECTIONS:-tasks}
     volumes:
-      - search-data:/data
+      - ${ARTORIAS_MEMORY_DATA_MOUNT:-search-data}:/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8766/readyz', headers={'Authorization':'Bearer '+os.environ['ARTORIAS_SEARCH_TOKEN']}), timeout=3)"]
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8766/readyz', headers={'Authorization':'Bearer '+os.environ['ARTORIAS_MEMORY_TOKEN']}), timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3

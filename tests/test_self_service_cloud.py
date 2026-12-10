@@ -34,7 +34,7 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
     monkeypatch.setenv('ARTORIAS_DATA', str(state))
     monkeypatch.setenv('ARTORIAS_CLOUD_REGISTRATION', '1')
     monkeypatch.setenv('ARTORIAS_RUNTIME_LEASED', '1')
-    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'embedded')
+    monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'embedded')
     monkeypatch.setenv('ARTORIAS_RUNTIME_TOKEN', 'r'*32)
     monkeypatch.setenv('ARTORIAS_GATEWAY_RUNTIME_TOKEN', 'g'*32)
     monkeypatch.setenv('ARTORIAS_USER_IDENTITIES', str(tmp_path/'unused-identities.json'))

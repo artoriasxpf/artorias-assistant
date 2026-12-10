@@ -1,11 +1,11 @@
-# Search 独立部署方案
+# Memory 内任务检索的部署方案
 
 ## 拆分决策（实施前方案）
 
 搜索服务独立进程、独立 SQLite 数据目录，不挂载 assistant 的 app.sqlite。
 `services/memory/` 拥有独立的依赖、分词、FTS5、HTTP 与部署配置。
-Assistant 通过 `artorias_server/integrations/search/` 调用，默认运行不安装搜索引擎。
-进程内实现通过 `search` extra 按需安装，供测试和显式兼容模式使用。
+Assistant 通过 `artorias_runtime/integrations/search/` 调用，默认运行不安装搜索引擎。
+进程内实现通过 `memory` extra 按需安装，供测试和显式兼容模式使用。
 
 业务数据仍由 tasks 管理。原本的跨表本地事务改成：业务写入与 outbox
 同事务；同步 worker 提交 HTTP 请求；服务端索引与消费位置同事务；收到确认后删除
@@ -57,10 +57,10 @@ Assistant 通过 `artorias_server/integrations/search/` 调用，默认运行不
 | --- | --- |
 | `services/memory/src/artorias_memory_service/api/app.py` | Bearer 鉴权、集合白名单、API 校验、独立数据库事务、消费游标 |
 | `services/memory/src/artorias_memory_service/main.py` | `artorias-memory` 启动入口 |
-| `artorias_server/integrations/search/client.py` | HTTP 连接池、超时、错误分类；不使用环境代理 |
-| `artorias_server/integrations/search/outbox.py` | 本地事务内的投影事件写入；不执行网络请求 |
-| `artorias_server/integrations/search/tasks/` | 生成 Task 投影、快照、远端召回后回表与候选融合 |
-| `artorias_server/integrations/search/worker.py` | 按序消费 outbox、服务版本检查、自动重建、退避重试 |
+| `artorias_runtime/integrations/search/client.py` | HTTP 连接池、超时、错误分类；不使用环境代理 |
+| `artorias_runtime/integrations/search/outbox.py` | 本地事务内的投影事件写入；不执行网络请求 |
+| `artorias_runtime/integrations/search/tasks/` | 生成 Task 投影、快照、远端召回后回表与候选融合 |
+| `artorias_runtime/integrations/search/worker.py` | 按序消费 outbox、服务版本检查、自动重建、退避重试 |
 | `artorias_local_app/bootstrap.py` | 默认远端模式，生命周期内启动同步 worker 并关闭连接池 |
 | `scripts/sync_task_search.py` | 云端可独立运行的同步进程 |
 | `scripts/rebuild_task_search.py` | 入队快照并等待同步完成，失败保留事件且退出非零 |
@@ -69,7 +69,7 @@ Assistant 通过 `artorias_server/integrations/search/` 调用，默认运行不
 递增，提供集合内单调序号（不是 Task.revision，也不是全库共用自增号）。
 服务端消费游标与索引写入同事务。outbox 行确认后删除，消费游标长期保留。
 
-同步间隔默认为 1 秒，错误退避最多 60 秒。当前每次投递一个事件，HTTP 各阶段默认超时 3 秒，可用 `ARTORIAS_SEARCH_TIMEOUT` 调整；大型快照应配置更长超时。
+同步间隔默认为 1 秒，错误退避最多 60 秒。当前每次投递一个事件，HTTP 各阶段默认超时 3 秒，可用 `ARTORIAS_MEMORY_TIMEOUT` 调整；大型快照应配置更长超时。
 停机等待正在运行的同步调用结束，不把 asyncio 取消误当成已取消线程中的 HTTP 请求。
 监控至少包含 outbox 条数、最老事件时间、同步错误日志和服务 readyz；持续失败不会自动丢弃事件。
 
@@ -78,11 +78,11 @@ Assistant 通过 `artorias_server/integrations/search/` 调用，默认运行不
 推荐独立容器：从仓库根目录运行（密钥需自行生成并在两端一致设置）：
 
 ```bash
-export ARTORIAS_SEARCH_TOKEN='replace-with-your-service-secret'
+export ARTORIAS_MEMORY_TOKEN='replace-with-your-service-secret'
 docker compose -f services/memory/compose.yaml up -d --build
 uv sync --locked
-export ARTORIAS_SEARCH_MODE=remote
-export ARTORIAS_SEARCH_URL=http://127.0.0.1:8766
+export ARTORIAS_MEMORY_MODE=remote
+export ARTORIAS_MEMORY_URL=http://127.0.0.1:8766
 uv run artorias-assistant
 ```
 
@@ -96,13 +96,13 @@ uv run artorias-assistant
 ```bash
 cd services/memory
 uv sync --locked
-export ARTORIAS_SEARCH_TOKEN='replace-with-your-service-secret'
-export ARTORIAS_SEARCH_DB=./search-data/search.sqlite
+export ARTORIAS_MEMORY_TOKEN='replace-with-your-service-secret'
+export ARTORIAS_MEMORY_INDEX_DB=./search-data/search.sqlite
 uv run --locked artorias-memory --host 127.0.0.1 --port 8766
 ```
 
 搜索入口读取环境变量，不隐式读取 assistant 的 `.env`。assistant 仍会读取 `.env`。
-`ARTORIAS_SEARCH_COLLECTIONS` 默认 `tasks`；一个集合绑定一个业务数据库的 source_id。
+`ARTORIAS_MEMORY_INDEX_COLLECTIONS` 默认 `tasks`；一个集合绑定一个业务数据库的 source_id。
 当前 Task 集合固定为 tasks，因此多个独立 assistant 数据库应使用独立服务实例/数据卷。
 同一权威业务数据库的多 runtime 可以共用同一服务。
 
@@ -123,8 +123,8 @@ uv run python scripts/rebuild_task_search.py --data ./data
 1. 备份 app.sqlite；先部署空的独立搜索服务并配置共同凭证。
 2. 启动新 assistant，自动建立 outbox 并入队全量快照；旧 text_search_* 表保留但不再消费。
 3. 等待 outbox 清空，再验证历史 Task 的关键词召回。Task 需求和 Step 历史不迁移、不丢弃。
-4. 故障可先恢复服务让 outbox 重放。需要回到嵌入式模式时，安装 search extra，设置
-   `ARTORIAS_SEARCH_MODE=embedded`，执行手动重建再启动，避免误用旧表的过时索引。
+4. 故障可先恢复服务让 outbox 重放。需要回到嵌入式模式时，安装 memory extra，设置
+   `ARTORIAS_MEMORY_MODE=embedded`，执行手动重建再启动，避免误用旧表的过时索引。
 5. 再切回远端模式时，同样执行手动重建，覆盖嵌入式期间未进入 outbox 的变更。
 
 保持一个 Token 对应一个可信服务调用方/允许集合，当前不提供面向终端用户的多租户 ACL。
