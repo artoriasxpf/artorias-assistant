@@ -98,3 +98,9 @@ CREATE TABLE IF NOT EXISTS task_step_waits (
 CREATE INDEX IF NOT EXISTS task_assessment_versions ON task_criterion_assessments(task_id,criterion_id,criterion_version);
 CREATE INDEX IF NOT EXISTS review_inbox ON task_review_requests(session,state);
 CREATE INDEX IF NOT EXISTS wait_assessment ON task_step_waits(assessment_id,state);
+
+CREATE TABLE IF NOT EXISTS conversation_entries (
+    run TEXT PRIMARY KEY REFERENCES runs(id),
+    state TEXT NOT NULL CHECK(state IN ('planning_requested','answered')),
+    payload TEXT NOT NULL
+);

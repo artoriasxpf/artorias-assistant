@@ -56,7 +56,7 @@ Admin 随 Memory Service 一起启动。服务监听后，打开 [Admin 调试�
 
 页面提供 JSON 请求编辑器、示例和完整 HTTP 状态及响应。所有请求沿用服务的 Bearer 认证，令牌只保留在当前页面的输入框中。
 
-默认允许 `tasks` 集合。要运行页面的写入示例，在根目录 `.env` 中设置 `ARTORIAS_MEMORY_INDEX_COLLECTIONS=tasks,tasks_sandbox`，然后重新运行对应的启动命令。若直接用环境变量启动，在终端导出同一设置后重启。
+默认允许 `tasks`、`owner_tasks` 和 `interactions` 集合。要运行页面的写入示例，在根目录 `.env` 中设置 `ARTORIAS_MEMORY_INDEX_COLLECTIONS=tasks,owner_tasks,interactions,tasks_sandbox`，然后重新运行对应的启动命令。若直接用环境变量启动，在终端导出同一设置后重启。
 在「索引事件」接口载入并发送「初始化快照」「新增文档」「更新文档」，然后切到「搜索」
 发送示例请求。首次初始化使用序号 1，后续使用集合状态接口返回的 `last_seq + 1`。
 调试现有 Task 搜索时，将查询 JSON 的集合、分区及投影版本改为实际值。

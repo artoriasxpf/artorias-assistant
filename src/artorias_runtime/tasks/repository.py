@@ -3,7 +3,8 @@ import logging
 from artorias_runtime.integrations.search.models import IndexUnavailable
 from artorias_shared.ids import uid
 from artorias_runtime.integrations.search.tasks.indexing import TaskSearch
-from .errors import CriterionReferenceError, PlanInstallError
+from .access import require_execution_task, require_task
+from .errors import CriterionReferenceError, PlanInstallError, TaskRevisionConflict
 from .requirements import requirements_for, initial_requirements, apply_patch
 from .models import Plan, TaskDefinition, stored_review_rules
 from .ordering import ordered_steps, task_group
@@ -30,6 +31,20 @@ class TaskRepository:
 
     def candidates(self, session, text):
         return self.search.candidates(session, text)
+    def referenced_candidates(self, session, task_refs, candidates):
+        by_id = {candidate['id']: candidate for candidate in candidates}
+        with self.store.snapshot() as db:
+            for task_id in dict.fromkeys(task_refs):
+                if task_id in by_id:
+                    continue
+                row = require_task(db, session, task_id)
+                candidate = {key: row[key] for key in ('id', 'goal', 'status', 'revision', 'source_task', 'updated_at')}
+                candidate.update(summary=row['summary'][-2000:], effective_requirements=requirements_for(row),
+                                 recall_sources=['explicit'], session_id=row['session'])
+                by_id[task_id] = candidate
+        explicit = {task_id: by_id[task_id] for task_id in task_refs}
+        return list((explicit | by_id).values())[:20]
+
     def install(self, run, plan, candidates):
         existing = self.store.query('SELECT plan FROM task_plans WHERE run=?', (run['id'],))
         if existing:
@@ -60,7 +75,10 @@ class TaskRepository:
         plan.items = ordered
         default = self.workspaces.snapshot_run(run['id'],run['session'])
         for tid in dict.fromkeys(i.task_id for i in ordered if i.relation in ('continue', 'refine')):
-            self.workspaces.task_binding(tid, run['session'])
+            try:
+                self.workspaces.authorized_task_binding(tid, run['session'])
+            except (KeyError, PermissionError) as exc:
+                raise PlanInstallError('任务或其工作空间不可用。', {'code': 'task_unavailable', 'task_id': tid}) from exc
         with self.store.tx() as c:
             saved = c.execute('SELECT plan FROM task_plans WHERE run=?',(run['id'],)).fetchone()
             if saved:
@@ -125,20 +143,25 @@ class TaskRepository:
     def _install_task(self, c, run, item, allowed, default):
         reused = item.relation in ('continue', 'refine')
         tid = item.task_id if reused else uid()
+        source_task = None
+        if item.task_id:
+            try:
+                source_task = require_task(c, run['session'], item.task_id)
+            except KeyError as exc:
+                raise PlanInstallError('任务不可用。', {'code': 'task_unavailable', 'task_id': item.task_id}) from exc
+            # Keep using the revision the planner actually saw, also for followup.
+            if source_task['revision'] != allowed[item.task_id]['revision']:
+                raise TaskRevisionConflict(item.task_id)
         if reused:
-            row = c.execute('SELECT * FROM tasks WHERE id=? AND session=?', (tid, run['session'])).fetchone()
-            if row is None: raise ValueError('Task outside session')
-            task = dict(row)
+            task = dict(source_task)
             baseline = requirements_for(task)
             revision = task['revision']
-            # Detect stale planner state even when it proposed no patch.
-            if revision != allowed[tid]['revision']: raise ValueError('Task revision conflict; replan required')
         else:
             baseline = initial_requirements(item)
             revision = 0
         patch = item.task_patch
         if reused and patch.expected_revision != revision:
-            raise ValueError('Task patch revision conflict')
+            raise TaskRevisionConflict(item.task_id)
         effective, aliases = apply_patch(baseline, patch, run['input'])
         goal, constraints, criteria = (
             effective['goal'], json.dumps(effective['constraints'],ensure_ascii=False),
@@ -149,7 +172,7 @@ class TaskRepository:
             if applied != revision:
                 changed = c.execute("UPDATE tasks SET status='open',goal=?,constraints=?,criteria=?,revision=? WHERE id=? AND revision=?",
                     (goal,constraints,criteria,applied,tid,revision))
-                if changed.rowcount != 1: raise ValueError('Task revision conflict')
+                if changed.rowcount != 1: raise TaskRevisionConflict(tid)
         else:
             c.execute("INSERT INTO tasks(id,session,source_task,goal,constraints,criteria,status,revision) VALUES(?,?,?,?,?,?,'open',?)",
                 (tid,run['session'],item.task_id,goal,constraints,criteria,applied))
@@ -165,6 +188,7 @@ class TaskRepository:
         with self.store.tx() as c:
             if run.get('unit_id') and work.owned(c, run) is None:
                 return None
+            require_execution_task(c, run['session'], run['id'], step['task'])
             current = c.execute("""SELECT t.revision FROM task_steps s JOIN tasks t ON s.task=t.id
                 WHERE s.run=? AND s.key=?""", (run['id'], step['key'])).fetchone()
             if current[0] != step['applied_revision']:

@@ -44,13 +44,13 @@ class SessionMemory:
                     WHERE u.session=r.session AND u.run=r.id AND u.role='user')) AS accepted_order
                 FROM runs r LEFT JOIN interaction_commits c ON c.run=r.id WHERE r.session=?
             )
-            SELECT m.run,m.role,m.content FROM messages m
+            SELECT m.id,m.run,m.role,m.content FROM messages m
             JOIN turns r ON r.id=m.run
             CROSS JOIN boundary b CROSS JOIN current_turn t
             WHERE m.session=? AND NOT EXISTS (SELECT 1 FROM memory_command_runs mc WHERE mc.run=m.run)
             AND (
                 (?=1 AND m.run=?)
-                OR (m.run<>? AND r.status='completed' AND r.accepted_order<t.first_message
+                OR (m.run<>? AND r.status='completed' AND r.accepted_order<t.first_message AND m.rowid<t.first_message
                     AND (r.ordinal>? OR (r.ordinal IS NULL AND r.accepted_order>b.covered_order)))
             )
             ORDER BY r.accepted_order,m.rowid""", (
@@ -87,6 +87,10 @@ class SessionMemory:
             WHERE session=? AND ordinal<=? AND (user_message_id IN ({placeholders})
                 OR final_message_id IN ({placeholders}))''', (run['session'], end, *candidate_ids, *candidate_ids))
         covered_ids = {row[key] for row in covered for key in ('user_message_id', 'final_message_id')}
+        visible = self.store.query(f'''SELECT id FROM messages
+            WHERE session=? AND rowid<? AND id IN ({placeholders})''',
+            (run['session'], boundary['current_order'], *candidate_ids))
+        covered_ids.intersection_update(row['id'] for row in visible)
         if not references <= covered_ids:
             return None, set()
         # Limit the prefix at whole-entry boundaries. Its source messages can be de-duplicated

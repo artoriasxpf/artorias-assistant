@@ -221,6 +221,10 @@ class Store:
                 )
             if status == 'cancelled':
                 event(c, run, 'run.cancelled', {})
+            if status in ('completed', 'failed', 'cancelled', 'interrupted'):
+                c.execute("""INSERT OR IGNORE INTO interaction_search_pending(run)
+                    SELECT ? WHERE NOT EXISTS (SELECT 1 FROM memory_command_runs WHERE run=?)""",
+                    (run['id'], run['id']))
             if approval is not None:
                 c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'approval.requested',?)",
                           (run['session'],run['id'],json.dumps(approval,ensure_ascii=False)))

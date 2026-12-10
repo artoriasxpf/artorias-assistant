@@ -1,9 +1,12 @@
+from .access import require_execution_task
+from .errors import TaskRevisionConflict
 from .models import Plan, FinishStep
 from .ordering import ordered_steps
 from .verification import assess
 from .repository import TaskRepository
 from .context import ContextBuilder
 from .planner import TaskPlanner
+from .conversation import ConversationEntry
 from .reply import compose_reply, fallback_reply, needs_composition
 import asyncio
 import json
@@ -41,8 +44,54 @@ class TaskRuntime:
                 if reply is not None:
                     yield 'assistant.final', {'text': reply}
                     return
-            candidates=await asyncio.to_thread(self.repo.candidates, run['session'], run['input'])
-            plan=await self.plan(run,candidates,install=self.repo.install)
+            handoff = None
+            if self.planner is None and hasattr(self.engine, 'converse') and not (
+                run.get('device_resume') or run.get('decision')
+            ):
+                entry = ConversationEntry(self.store, run)
+                state, handoff = entry.load()
+                if state is None:
+                    answer = None
+                    choices = await asyncio.to_thread(entry.prior_choices)
+                    conversation_run = dict(run, prior_task_choices=choices) if choices else run
+                    async with aclosing(self.engine.converse(conversation_run, entry.tools(self.repo.search))) as events:
+                        async for kind, payload in events:
+                            if kind == 'assistant.final':
+                                answer = payload['text']
+                            else:
+                                yield kind, payload
+                    if answer is None:
+                        state, handoff = entry.load()
+                        if state is None:
+                            raise ValueError('会话没有产生回复或规划请求。')
+                    else:
+                        state, handoff = entry.answer(answer)
+                if state == 'answered':
+                    yield 'assistant.final', {'text': handoff['text']}
+                    return
+            query = run['input']
+            planning_run = run
+            if handoff is not None:
+                handoff = await asyncio.to_thread(entry.refresh_sources, handoff)
+                task_refs = [
+                    source['reference']['ref'] for source in handoff['sources']
+                    if source['reference']['kind'] in ('task', 'step')
+                ]
+                for source in handoff['sources']:
+                    if source['reference']['kind'] == 'message':
+                        task_refs.extend(step['task_ref'] for step in source['record']['steps'])
+                query = ' '.join(dict.fromkeys(task_refs)) + '\n' + query + '\n' + handoff['request']
+                planning_run = dict(run, conversation_handoff=handoff)
+            candidates = await asyncio.to_thread(self.repo.candidates, run['session'], query)
+            if handoff is not None:
+                candidates = await asyncio.to_thread(
+                    self.repo.referenced_candidates, run['session'], task_refs, candidates,
+                )
+            try:
+                plan = await self.plan(planning_run, candidates, install=self.repo.install)
+            except TaskRevisionConflict:
+                yield 'assistant.final', {'text': '规划期间任务版本已变更。请核对最新任务要求后，重新确认本次要执行的操作。'}
+                return
             yield 'task.plan',plan.model_dump()
             # Surface the requirements patches that actually took effect: the plan
             # only carries intent, the step rows carry the applied revisions.
@@ -81,6 +130,8 @@ class TaskRuntime:
         }
         pending=False
         for step in steps:
+            with self.store.snapshot() as db:
+                require_execution_task(db, run['session'], run['id'], step['task'])
             if step['status'] == 'failed' and run.get('dispatch_work'):
                 raise ValueError(f"工作步骤 {step['key']} 未能交付，请查看单元执行结果")
             if step['status']=='needs_replan':
@@ -198,10 +249,12 @@ class TaskRuntime:
     async def execute_unit(self, run):
         step = self.store.query('SELECT * FROM task_steps WHERE run=? AND key=?',
                                 (run['id'], run['step_key']))[0]
-        revision = self.store.query('SELECT revision FROM tasks WHERE id=?', (step['task'],))[0]['revision']
+        with self.store.snapshot() as db:
+            revision = require_execution_task(db, run['session'], run['id'], step['task'])['revision']
         if revision != step['applied_revision']:
             raise ValueError('任务要求已修改，当前步骤需要重新规划')
         if run['submission']:
+            self.repo.workspaces.authorized_task_binding(step['task'], run['session'], run['id'])
             return self._settle_unit(run, step, json.loads(run['submission']))
         scoped = self._scope(run, step)
         if run.get('decision'):

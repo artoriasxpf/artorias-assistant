@@ -4,6 +4,13 @@ class PlanInstallError(ValueError):
         self.details = {'stage': 'plan_install', **details}
 
 
+class TaskRevisionConflict(PlanInstallError):
+    def __init__(self, task_id):
+        super().__init__('Task revision conflict; replan required', {
+            'code': 'task_revision_conflict', 'task_id': task_id,
+        })
+
+
 class CriterionReferenceError(PlanInstallError):
     def __init__(self, step_key, effective_ids, issues):
         fields = ', '.join(f"{issue['field']} ({issue['reason']}): {', '.join(issue['ids'])}"

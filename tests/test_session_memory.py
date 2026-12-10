@@ -178,10 +178,12 @@ def test_transactional_publication_scope_and_planner(deployment, monkeypatch):
     asyncio.run(planner.plan(next_run, []))
     assert 'session_summary' not in sent[0]
     assert sent[1]['session_summary']['covered_ordinal'] == 1
-    assert {'role':'user','content':'question completed'} not in sent[1]['recent']
-    assert {'role':'user','content':'question second'} in sent[1]['recent']
-    assert {'role':'user','content':'question second'} not in sent[0]['recent']
-    assert {'role':'user','content':'question paused'} not in sent[1]['recent']
+    assert 'question completed' not in [row['content'] for row in sent[1]['recent']]
+    assert 'question second' in [row['content'] for row in sent[1]['recent']]
+    assert 'question second' not in [row['content'] for row in sent[0]['recent']]
+    assert 'question paused' not in [row['content'] for row in sent[1]['recent']]
+    second_ref, = [row for row in sent[1]['recent'] if row['content'] == 'question second']
+    assert second_ref['message_ref'] and second_ref['run_id']
 
 
 def test_rebuild_event_invalidates_old_lease_and_replays_summary(deployment, monkeypatch):
@@ -270,7 +272,7 @@ def test_chat_injects_summary_but_scoped_execution_does_not(deployment, tmp_path
     assert asyncio.run(execute_chat())[-1][1]['text'] == 'chat delivered'
     assert any('Earlier decision' in str(message.content) for message in requests[0])
     assert not any(message.content == 'question past' for message in requests[0])
-    assert any(message.content == 'question tail' for message in requests[0])
+    assert any(str(message.content).endswith('\nquestion tail') for message in requests[0])
     assert sum(message.content == 'question chat' for message in requests[0]) == 1
 
     task = dict(submit(store, session, 'scoped'), input='question scoped')
@@ -618,3 +620,112 @@ def test_project_notes_are_request_only(deployment, tmp_path):
     asyncio.run(command(f'/project forget . :: {ref}'))
     assert asyncio.run(execute(run))
     assert not any('ORCHID-218' in str(message.content) for message in requests[-1])
+
+
+def test_history_tools_resolve_summary_evidence_and_task_steps(deployment, tmp_path):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from artorias_runtime.agent.checkpoints import SQLiteCheckpointProvider
+    from artorias_runtime.agent.service import DeepAgentRuntime
+    from artorias_runtime.integrations.memory.history_tools import conversation_history_tools
+    from artorias_runtime.tasks.repository import TaskRepository
+    from task_fixtures import plan_item
+
+    store, _, _ = deployment
+    session, other = store.session(), store.session()
+    old = dict(submit(store, session, 'report'), input='question report')
+    TaskRepository(store).install(old, Plan(kind='tasks', items=[
+        plan_item('analyze', 'Analyze sales'),
+        plan_item('save', 'Save report'),
+    ]), [])
+    with store.tx() as db:
+        db.execute("UPDATE task_steps SET status='delivered',result=?,result_json=? WHERE run=? AND key='save'",
+                   ('Saved report', json.dumps({'submitted': {'step_outcome': 'completed'},
+                                                'verified_deliveries': {'artifact-1': {}}}), old['id']))
+    store.finish(old, 'completed', 'The report is ready.')
+    user, assistant = store.query('SELECT id FROM messages WHERE run=? ORDER BY rowid', (old['id'],))
+    failed = dict(submit(store, session, 'failed-report'), input='question failed-report')
+    TaskRepository(store).install(failed, Plan(kind='tasks', items=[plan_item('export', 'Export report')]), [])
+    with store.tx() as db:
+        db.execute("UPDATE task_steps SET status='failed' WHERE run=?", (failed['id'],))
+    store.emit(session, failed['id'], 'task.failed', {'key': 'export', 'reason': 'Device offline'})
+    store.finish(failed, 'failed')
+    chat = submit(store, session, 'discussion')
+    complete(store, chat)
+    foreign = submit(store, other, 'foreign')
+    complete(store, foreign)
+    current = submit(store, session, 'ask')
+    future = submit(store, session, 'future')
+    complete(store, future)
+
+    def user_ref(run):
+        return store.query("SELECT id FROM messages WHERE run=? AND role='user'", (run['id'],))[0]['id']
+
+    tools = {tool.name: tool for tool in conversation_history_tools(store, current)}
+    read_interaction, read_task = tools['read_interaction'], tools['read_task']
+    ref = {'message_ref': assistant['id']}
+    interaction = read_interaction.invoke({**ref, 'limit': 3})
+    assert interaction['content'] == 'The'
+    assert interaction['message_refs'] == {'user': user['id'], 'assistant': assistant['id']}
+    assert read_interaction.invoke({**ref, 'offset': interaction['next_offset']})['content'] == ' report is ready.'
+    assert len({step['task_ref'] for step in interaction['steps']}) == 2
+    saved = next(step for step in interaction['steps'] if step['step_key'] == 'save')
+    delivery = read_task.invoke({'task_ref': saved['task_ref'], 'step_ref': {
+        'run_id': saved['run_id'], 'step_key': saved['step_key'],
+    }})
+    assert delivery['delivery']['content'] == 'Saved report'
+    assert delivery['outcome'] == 'completed'
+    assert delivery['artifact_refs'] == ['artifact-1']
+    assert read_interaction.invoke({'message_ref': user_ref(chat)})['steps'] == []
+    failed_chat = read_interaction.invoke({'message_ref': user_ref(failed)})
+    assert 'assistant' not in failed_chat['message_refs']
+    step, = failed_chat['steps']
+    step_call = {'task_ref': step['task_ref'], 'step_ref': {'run_id': step['run_id'], 'step_key': step['step_key']}}
+    assert read_task.invoke(step_call)['failure_reason'] == 'Device offline'
+    assert read_task.invoke({'task_ref': step['task_ref']})['steps'][0]['message_ref'] == user_ref(failed)
+    assert read_task.invoke({**step_call, 'task_ref': interaction['steps'][0]['task_ref']}) == {'status': 'unavailable'}
+    for hidden in (foreign, current, future):
+        assert read_interaction.invoke({'message_ref': user_ref(hidden)}) == {'status': 'unavailable'}
+    assert read_interaction.invoke({'message_ref': user_ref(old)})['steps'] == interaction['steps']
+
+    requests = []
+
+    class Model(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            assert {'read_interaction', 'read_task'} <= {tool.name for tool in tools}
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            requests.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    class Workspace:
+        def describe(self):
+            return {}
+
+    class Memory:
+        async def context(self, run, *, include_current):
+            assert include_current
+            return {'entries': [{'message_ids': [assistant['id']], 'text': 'Report discussion'}]}, [
+                dict(run=current['id'], id=user_ref(current), role='user', content='What happened?'),
+            ]
+
+    model = Model(disable_streaming=True, messages=iter([
+        AIMessage(content='', tool_calls=[{'name': 'read_interaction', 'args': ref, 'id': 'recall', 'type': 'tool_call'}]),
+        AIMessage(content='The report is ready.'),
+    ]))
+    engine = DeepAgentRuntime(
+        tmp_path, store, model_factory=lambda: model, workspace_factory=lambda _: Workspace(),
+        tool_factory=lambda *_: [], checkpoint_provider=SQLiteCheckpointProvider(tmp_path/'history-checkpoints.sqlite'),
+    )
+    engine.session_memory = Memory()
+
+    async def execute():
+        return [event async for event in engine.execute(dict(current, input='What happened?'))]
+
+    asyncio.run(execute())
+    assert any(message.name == 'artorias_session_summary' and assistant['id'] in message.content
+               for message in requests[0])
+    assert any(isinstance(message, ToolMessage) and 'The report is ready.' in message.content
+               for message in requests[-1])

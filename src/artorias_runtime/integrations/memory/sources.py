@@ -21,6 +21,11 @@ def migrate(db):
             PRIMARY KEY(session, ordinal)
         );
         CREATE TABLE IF NOT EXISTS memory_command_runs (run TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS interaction_search_cursor (
+            id INTEGER NOT NULL UNIQUE, position BIGINT NOT NULL
+        );
+        INSERT OR IGNORE INTO interaction_search_cursor(id,position) VALUES(1,0);
+        CREATE TABLE IF NOT EXISTS interaction_search_pending (run TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS memory_projects (
             id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL,
             location TEXT NOT NULL, root TEXT NOT NULL, UNIQUE(owner,location,root)
@@ -60,6 +65,20 @@ class ScopeResolver:
         return {'source': row['source'], 'owner': row['principal'] or ('local-' + row['source']),
                 'session': session}
 
+    @classmethod
+    def same_owner(cls, db, session, other):
+        try:
+            return cls.session(db, session)['owner'] == cls.session(db, other)['owner']
+        except KeyError:
+            return False
+
+    # Callers first validate the origin session. NULL represents the local owner.
+    VISIBLE_SESSIONS = """
+        SELECT s.id FROM sessions s LEFT JOIN session_owners o ON o.session=s.id
+        LEFT JOIN session_owners origin ON origin.session=?
+        WHERE o.principal=origin.principal OR (o.principal IS NULL AND origin.principal IS NULL)
+    """
+
     def resolve(self, session, *, owner=None, run=None, task=None):
         with self.store.snapshot() as db:
             scope = self.session(db, session)
@@ -67,8 +86,13 @@ class ScopeResolver:
                 raise KeyError(session)
             if run and not db.execute("SELECT 1 FROM runs WHERE id=? AND session=?", (run, session)).fetchone():
                 raise KeyError(run)
-            if task and not db.execute("SELECT 1 FROM tasks WHERE id=? AND session=?", (task, session)).fetchone():
-                raise KeyError(task)
+            if task:
+                from artorias_runtime.tasks.access import require_execution_task, require_task
+
+                if run:
+                    require_execution_task(db, session, run, task)
+                else:
+                    require_task(db, session, task)
             return scope
 
 
