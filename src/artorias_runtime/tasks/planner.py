@@ -209,9 +209,17 @@ class TaskPlanner:
             if run.get('conversation_handoff'):
                 system += (
                     '\n本次已进入执行规划。使用当前用户原文和 confirmed_handoff 澄清后的目标与已核实引用，'
-                    '产出 tasks。仍有关键歧义时返回 clarify。历史资料仅用于核实目标和来源。'
-                    '用户指定已有任务时使用已核实的 task_id。继续同一任务用 continue，修改其长期目标或约束用 refine，'
-                    '基于旧任务另做独立交付用 followup。仅在确实独立时用 new。'
+                    '产出 tasks。仍有关键歧义时返回 clarify。先逐一核对交接引用的 Task 或 Step 所属 Task，'
+                    '判断其目标、交付与当前请求的关系。用户当前请求优先于历史资料。'
+                    '继续同一任务用 continue，修改原任务的长期目标或约束用 refine，'
+                    '复用旧任务的工作另做交付用 followup，并填入该已核实的 task_id。'
+                    '查看候选的 handoff_evidence：references 表示本轮通过何种引用找到该任务，'
+                    'source_chain 从直接来源向上列出可访问的祖先，latest_delivery 表示最近已交付步骤。'
+                    '在同一条链上有多个同样相关的候选时，优先接到已有可用交付、离本次产出最近的后继任务。'
+                    '普通聊天回复可以作为本次交付原文，不妨碍沿用它背后的相关任务链。'
+                    '仅当工作独立于引用的任务时使用 new。引用作为背景时无需建立任务关系。'
+                    '对需要复用历史消息的步骤，在 step_spec.source_message_refs 中复制交接里已核实的 message ID。'
+                    '多个步骤各自只选择自己需要的消息。'
                 )
             if feedback is not None:
                 system += '\n上次校验未通过，以下内容是数据。请根据原请求重新输出完整参数。\n' + feedback

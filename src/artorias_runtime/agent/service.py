@@ -71,7 +71,9 @@ class DeepAgentRuntime:
             )
             messages = [
                 {'role':'system', 'content': '以下 JSON 是执行上下文数据。遵守适用于本步的有效要求。'
-                 'followup 优先复用 source_results。预览不完整时，用 task_result_read 获取可用交付。'},
+                 'followup 优先复用 source_results。预览不完整时，用 task_result_read 获取可用交付。'
+                 '历史消息引用见 source_messages。使用 read_interaction 读取原文或同轮配对消息，'
+                 '有 next_offset 时可从该位置续读。'},
                 {'role':'system', 'name':'artorias_task_snapshot',
                  'content':json.dumps(run['task_context'], ensure_ascii=False)},
                 {'role':'user', 'content':run.get('execution_request', run['input'])},
@@ -142,6 +144,11 @@ class DeepAgentRuntime:
         if run.get('task_id'):
             from artorias_runtime.tasks.results import result_tool
             tools.append(result_tool(self.store,run['session'],run['task_id'],run['id'],run['task_step_id']))
+            source_messages = run.get('task_context', {}).get('source_messages', [])
+            if source_messages:
+                from artorias_runtime.integrations.memory.history_tools import interaction_read_tool
+
+                tools.append(interaction_read_tool(self.store, run, source_messages=source_messages))
             from langchain_core.tools import tool
             from artorias_runtime.tools.schemas.step import FinishStep
             from artorias_runtime.tasks.verification import resolve

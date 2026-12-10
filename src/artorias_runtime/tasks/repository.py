@@ -1,5 +1,6 @@
 import json
 import logging
+from artorias_runtime.integrations.memory.sources import ScopeResolver
 from artorias_runtime.integrations.search.models import IndexUnavailable
 from artorias_shared.ids import uid
 from artorias_runtime.integrations.search.tasks.indexing import TaskSearch
@@ -31,19 +32,40 @@ class TaskRepository:
 
     def candidates(self, session, text):
         return self.search.candidates(session, text)
-    def referenced_candidates(self, session, task_refs, candidates):
+    def referenced_candidates(self, session, task_refs, candidates, *, origins=None):
         by_id = {candidate['id']: candidate for candidate in candidates}
         with self.store.snapshot() as db:
             for task_id in dict.fromkeys(task_refs):
-                if task_id in by_id:
-                    continue
                 row = require_task(db, session, task_id)
                 candidate = {key: row[key] for key in ('id', 'goal', 'status', 'revision', 'source_task', 'updated_at')}
+                signals = list(dict.fromkeys(['explicit', *by_id.get(task_id, {}).get('recall_sources', [])]))
                 candidate.update(summary=row['summary'][-2000:], effective_requirements=requirements_for(row),
-                                 recall_sources=['explicit'], session_id=row['session'])
+                                 recall_sources=signals, session_id=row['session'])
+                if origins:
+                    candidate['handoff_evidence'] = self._handoff_evidence(db, session, row, origins[task_id])
                 by_id[task_id] = candidate
         explicit = {task_id: by_id[task_id] for task_id in task_refs}
         return list((explicit | by_id).values())[:20]
+
+    @staticmethod
+    def _handoff_evidence(db, session, task, refs):
+        ancestors = []
+        seen = {task['id']}
+        parent_id = task['source_task']
+        while parent_id and parent_id not in seen and len(ancestors) < 4:
+            try:
+                parent = require_task(db, session, parent_id)
+            except KeyError:
+                break
+            ancestors.append(parent_id)
+            seen.add(parent_id)
+            parent_id = parent['source_task']
+        latest = db.execute(f"""SELECT s.run AS run_id,s.key AS step_key,s.updated_at AS delivered_at
+            FROM task_steps s JOIN runs r ON r.id=s.run
+            WHERE s.task=? AND s.status='delivered' AND r.session IN ({ScopeResolver.VISIBLE_SESSIONS})
+            ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 1""", (task['id'], session)).fetchone()
+        return {'references': refs, 'source_chain': ancestors,
+                'latest_delivery': dict(latest) if latest else None}
 
     def install(self, run, plan, candidates):
         existing = self.store.query('SELECT plan FROM task_plans WHERE run=?', (run['id'],))
@@ -64,7 +86,19 @@ class TaskRepository:
             if any(owners.get(key) != group for key in refs):
                 raise PlanInstallError('依赖步骤必须属于同一个任务', {'code': 'cross_task_dependency'})
         ordered = ordered_steps(plan.items)
+        messages = list(dict.fromkeys(
+            source['reference']['ref'] for source in (run.get('conversation_handoff') or {}).get('sources', [])
+            if source['reference']['kind'] == 'message'
+        ))
         for item in ordered:
+            refs = item.step_spec.source_message_refs
+            if refs is None and len(ordered) == 1 and messages:
+                item.step_spec.source_message_refs = messages
+            elif refs is not None and (len(set(refs)) != len(refs) or not set(refs) <= set(messages)):
+                raise PlanInstallError('步骤消息引用必须来自本轮已核实的交接，且不能重复。', {
+                    'code': 'invalid_source_message_reference', 'step_key': item.key,
+                    'field': 'step_spec.source_message_refs', 'available_ids': messages,
+                })
             if item.relation == 'new':
                 if item.task_id: raise ValueError('New task cannot reference an existing ID')
             elif item.task_id not in allowed:

@@ -1,4 +1,5 @@
 import json
+from artorias_runtime.integrations.memory.history import ConversationHistory
 from artorias_runtime.integrations.memory.sources import ScopeResolver
 from .access import require_execution_task, require_task
 from .attempts import attempt_overview, previous_attempt
@@ -17,6 +18,12 @@ class ContextBuilder:
         old=store.query('SELECT body FROM context_snapshots WHERE run=? AND key=?',(run['id'],step['key']))
         if old:
             body = json.loads(old[0]['body'])
+            history = ConversationHistory(store, run)
+            for source in body.get('source_messages', []):
+                page = history.read_interaction(source['message_ref'], 0, 1, accessible=True)
+                if page['status'] != 'ok':
+                    raise PermissionError('交接消息已不可用')
+                source['message_refs'] = page['message_refs']
             with store.snapshot() as db:
                 for result in [*body.get('source_results', []), *body['history']]:
                     reference = result.get('result_ref')
@@ -51,6 +58,25 @@ class ContextBuilder:
         body["claim_scope"] = claim_scope(scope["step_spec"], effective["criteria"])
         # A character budget, intentionally not advertised as a token budget.
         essential=len(json.dumps(body,ensure_ascii=False))+len(scope['step_spec']['goal'] if isolated else run['input'])
+        message_refs = scope['step_spec'].get('source_message_refs')
+        if message_refs:
+            history = ConversationHistory(store, run)
+            sources = []
+            body['source_messages'] = []
+            for ref in message_refs:
+                page = history.read_interaction(ref, 0, 8000, accessible=True)
+                if page['status'] != 'ok':
+                    raise PermissionError('交接消息已不可用')
+                record = {key: page[key] for key in ('message_ref', 'message_refs', 'run_id', 'role', 'total_chars')}
+                record.update(content='', next_offset=0 if page['total_chars'] else None)
+                body['source_messages'].append(record)
+                sources.append((record, page))
+            essential += len(json.dumps({'source_messages': body['source_messages']}, ensure_ascii=False))
+            for record, page in sources:
+                cost = len(json.dumps(page['content'], ensure_ascii=False))
+                if essential + cost <= self.budget:
+                    record.update(content=page['content'], next_offset=page['next_offset'])
+                    essential += cost
         if essential>self.budget: raise ValueError('Required context exceeds budget; refine the request')
         attempt = previous_attempt(store, run['session'], step['task'], run['id'])
         if not attempt and task['source_task']:

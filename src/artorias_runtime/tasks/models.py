@@ -112,6 +112,9 @@ class StepSpec(PlanObject):
         default_factory=list, description="适用于本步的任务标准 ID，或本步骤新增标准的 client_ref。空列表使用任务必选标准。本地验收键留在 local_reviews。",
     )
     wait_for: list[Wait] = Field(default_factory=list, description="如果当前Step需要依赖 前序Step的产物被用户确认 才能执行，则填写该字段；普通先后顺序依赖只填 depends_on。")
+    source_message_refs: list[str] | None = Field(
+        default=None, max_length=6, description="Historical message IDs from the verified conversation handoff that this step needs.",
+    )
 
 
 class PlannedStep(PlanObject):

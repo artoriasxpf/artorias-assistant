@@ -91,6 +91,11 @@ class DraftStepSpec(SchemaObject):
     wait_for: list[DraftWait] = Field(
         description="Required. User confirmation gates on earlier steps. Use [] for no gates. Use depends_on for ordinary ordering.",
     )
+    source_message_refs: list[str] | None = Field(
+        default=None, max_length=6,
+        description="Copy the verified message IDs this step must reuse from confirmed_handoff.sources. "
+                    "Use [] if none apply. A single step inherits all verified messages when omitted.",
+    )
 
 
 class DraftStep(SchemaObject):

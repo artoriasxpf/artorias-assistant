@@ -11,8 +11,8 @@ from .history import ConversationHistory
 
 class InteractionRef(SchemaObject):
     message_ref: str = Field(min_length=1, max_length=128, description=(
-        'Required. Copy a message_ref from recent history, a message ID cited by the summary, '
-        'or the source message_ref from read_task.'
+        'Required. Copy the ID of the message whose text you need. In a step, use message_ref or '
+        'one of the paired message_refs from source_messages. In chat, use a verified history reference.'
     ))
     offset: int = Field(default=0, ge=0, description='Optional. Character offset into this message. Use next_offset to continue.')
     limit: int = Field(default=2000, ge=1, le=4000, description='Optional. Maximum characters of the selected message.')
@@ -31,20 +31,33 @@ class TaskReadArgs(SchemaObject):
     step_offset: int = Field(default=0, ge=0, le=2**63-7, description='Optional. For the task overview, use next_step_offset to list more steps.')
 
 
-def conversation_history_tools(store, run, *, accessible_tasks=False):
+def interaction_read_tool(store, run, *, accessible=False, source_messages=None):
     history = ConversationHistory(store, run)
+    allowed = None if source_messages is None else frozenset(
+        ref for source in source_messages
+        for ref in (source['message_ref'], *source.get('message_refs', {}).values())
+    )
 
     @tool(args_schema=InteractionRef)
     def read_interaction(message_ref: str, offset: int = 0, limit: int = 2000) -> dict:
-        """Read a cited historical message in an accessible session and find tasks triggered by its interaction.
-        Use it when a summary omits the facts needed for the answer. Either the user message or final
-        reply identifies the interaction. For the other speaker's text, read their returned message ref.
-        Example: read_interaction(message_ref="<ID cited by the summary>").
+        """Read one message from an accessible historical interaction and get the paired message references.
+        Use it when the original conversation text is needed. A step can read only its assigned interactions.
+        Request the other speaker's message separately or continue the same message at next_offset.
+        Example: read_interaction(message_ref="<message ID from source_messages>", offset=0).
         """
+        if allowed is not None and message_ref not in allowed:
+            return {'status': 'unavailable'}
         try:
-            return history.read_interaction(message_ref, offset, limit, accessible=accessible_tasks)
+            return history.read_interaction(message_ref, offset, limit, accessible=accessible or allowed is not None)
         except KeyError:
             return {'status': 'unavailable'}
+
+    return read_interaction
+
+
+def conversation_history_tools(store, run, *, accessible_tasks=False):
+    history = ConversationHistory(store, run)
+    read_interaction = interaction_read_tool(store, run, accessible=accessible_tasks)
 
     @tool(args_schema=TaskReadArgs)
     def read_task(task_ref: str, step_ref: dict | None = None, offset: int = 0,

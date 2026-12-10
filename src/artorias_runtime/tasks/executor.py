@@ -73,19 +73,20 @@ class TaskRuntime:
             planning_run = run
             if handoff is not None:
                 handoff = await asyncio.to_thread(entry.refresh_sources, handoff)
-                task_refs = [
-                    source['reference']['ref'] for source in handoff['sources']
-                    if source['reference']['kind'] in ('task', 'step')
-                ]
+                task_origins = {}
                 for source in handoff['sources']:
-                    if source['reference']['kind'] == 'message':
-                        task_refs.extend(step['task_ref'] for step in source['record']['steps'])
-                query = ' '.join(dict.fromkeys(task_refs)) + '\n' + query + '\n' + handoff['request']
+                    ref = source['reference']
+                    if ref['kind'] == 'message':
+                        for task_id in dict.fromkeys(step['task_ref'] for step in source['record']['steps']):
+                            task_origins.setdefault(task_id, []).append(ref)
+                    else:
+                        task_origins.setdefault(ref['ref'], []).append(ref)
+                query = ' '.join(task_origins) + '\n' + query + '\n' + handoff['request']
                 planning_run = dict(run, conversation_handoff=handoff)
             candidates = await asyncio.to_thread(self.repo.candidates, run['session'], query)
             if handoff is not None:
                 candidates = await asyncio.to_thread(
-                    self.repo.referenced_candidates, run['session'], task_refs, candidates,
+                    self.repo.referenced_candidates, run['session'], task_origins, candidates, origins=task_origins,
                 )
             try:
                 plan = await self.plan(planning_run, candidates, install=self.repo.install)
