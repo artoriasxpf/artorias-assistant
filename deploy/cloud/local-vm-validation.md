@@ -10,7 +10,7 @@ macOS
                                       │ Lima 端口转发
                                       ▼
 Linux VM（Docker Compose）
-├─ search          18766
+├─ memory          18766
 ├─ runtime-a       18767
 ├─ runtime-b       18768
 ├─ runtime-router  18770
@@ -26,14 +26,14 @@ Linux VM（Docker Compose）
 - 用户自助注册、发布本机 workspace、执行任务；
 - 数据卷、日志、停机恢复。
 
-> 本文只针对 macOS + Lima。生产多宿主机部署请使用 PostgreSQL、独立 Search 和真正的负载均衡。
+> 本文只针对 macOS + Lima。生产多宿主机部署请使用 PostgreSQL、独立 Memory 和真正的负载均衡。
 
 ## 1. 端口
 
 | 服务 | 端口 |
 |---|---|
 | API / SSE | 18765 |
-| Search | 18766 |
+| Memory | 18766 |
 | Runtime A / B | 18767 / 18768 |
 | Gateway / WebSocket | 18769 |
 | Runtime Router | 18770 |
@@ -61,7 +61,7 @@ limactl start artorias
 limactl shell artorias
 ```
 
-建议至少 4 CPU / 8 GB。需要同时构建两个 Python 镜像和 Search 镜像。
+建议至少 4 CPU / 8 GB。需要同时构建两个 Python 镜像和 Memory 镜像。
 
 ## 3. 在 VM 中安装 Docker
 
@@ -139,7 +139,7 @@ Failed to extract archive: ... I/O operation failed during extraction
 network timeout. Try increasing UV_HTTP_TIMEOUT
 ```
 
-当前仓库的 Dockerfile 只提高了超时，不包含代理配置。需要构建容器走代理时，**临时**在 `deploy/cloud/Dockerfile` 和 `services/search/Dockerfile` 中分别增加：
+当前仓库的 Dockerfile 只提高了超时，不包含代理配置。需要构建容器走代理时，**临时**在 `deploy/cloud/Dockerfile` 和 `services/memory/Dockerfile` 中分别增加：
 
 ```dockerfile
 ARG HTTP_PROXY
@@ -307,7 +307,7 @@ python3 init_config.py
 
 - 读取 `.env.example`；
 - 生成 `.env`；
-- 缺失的 `ARTORIAS_RUNTIME_TOKEN`、`ARTORIAS_SEARCH_TOKEN`、`ARTORIAS_GATEWAY_RUNTIME_TOKEN` 自动生成；
+- 缺失的 `ARTORIAS_RUNTIME_TOKEN`、`ARTORIAS_MEMORY_TOKEN`、`ARTORIAS_GATEWAY_RUNTIME_TOKEN` 自动生成；
 - 保留已有的非空值；
 - 不会生成 `identities.json`，当前使用自助注册。
 
@@ -321,9 +321,9 @@ cat .env
 
 ```dotenv
 ARTORIAS_SERVER_DATA_MOUNT=server-data
-ARTORIAS_SEARCH_DATA_MOUNT=search-data
+ARTORIAS_MEMORY_DATA_MOUNT=search-data
 ARTORIAS_RUNTIME_LEASED=1
-ARTORIAS_SEARCH_MODE=remote
+ARTORIAS_MEMORY_MODE=remote
 ```
 
 默认使用 Docker 命名卷，不需要在 `/home/artoriasx` 下建目录。
@@ -332,7 +332,7 @@ ARTORIAS_SEARCH_MODE=remote
 
 ```dotenv
 ARTORIAS_SERVER_DATA_MOUNT=/home/artoriasx/artorias-data/server
-ARTORIAS_SEARCH_DATA_MOUNT=/home/artoriasx/artorias-data/search
+ARTORIAS_MEMORY_DATA_MOUNT=/home/artoriasx/artorias-data/search
 ```
 
 然后：
@@ -355,20 +355,20 @@ docker compose --env-file .env up --build -d
 
 ```bash
 docker compose ps
-docker compose logs -f search
+docker compose logs -f memory
 docker compose logs -f api gateway
 ```
 
 `runtime-a` 有 healthcheck，API 会等它；`runtime-b` 不阻塞启动。
 
-验证 Search：
+验证 Memory：
 
 ```bash
 set -a
 . ./.env
 set +a
 
-curl -fsS -H "Authorization: Bearer $ARTORIAS_SEARCH_TOKEN" \
+curl -fsS -H "Authorization: Bearer $ARTORIAS_MEMORY_TOKEN" \
   http://127.0.0.1:18766/readyz
 ```
 
@@ -390,7 +390,7 @@ portForwards:
     guestPort: 18769
     hostIP: "127.0.0.1"
     hostPort: 18769
-  # 可选：Search 调试
+  # 可选：Memory 调试
   - guestIP: "127.0.0.1"
     guestPort: 18766
     hostIP: "127.0.0.1"
@@ -489,7 +489,7 @@ docker compose ps
 docker compose logs --tail=50 api gateway runtime-a
 ```
 
-期望：`search`、`runtime-a`、`runtime-b`、`api`、`gateway`、`runtime-router` 都处于 running。
+期望：`memory`、`runtime-a`、`runtime-b`、`api`、`gateway`、`runtime-router` 都处于 running。
 
 ### 10.2 浏览器
 
@@ -549,7 +549,7 @@ docker compose --env-file .env up -d runtime-a runtime-b
 
 ### 10.6 可选：使用 PostgreSQL
 
-默认是 SQLite。需要 PostgreSQL 时，**API、Runtime A/B、Gateway** 使用同一个 PostgreSQL；Search 仍用 SQLite，Device 仍用本机 SQLite。
+默认是 SQLite。需要 PostgreSQL 时，**API、Runtime A/B、Gateway** 使用同一个 PostgreSQL；任务检索索引仍用 SQLite，Device 仍用本机 SQLite。
 
 #### 方式 A：在 VM 内启动 PostgreSQL 容器
 
@@ -670,7 +670,7 @@ docker compose --env-file .env \
 
 #### 注意
 
-- PostgreSQL 模式要求 `ARTORIAS_RUNTIME_LEASED=1`、多用户/自助注册、独立 Search；Compose 默认已满足。
+- PostgreSQL 模式要求 `ARTORIAS_RUNTIME_LEASED=1`、多用户/自助注册、独立 Memory；Compose 默认已满足。
 - 旧 SQLite 数据不会自动迁移到 PostgreSQL；切换前备份，切换后使用新库。
 - `postgres-local.yaml` 的 5432 只适合 VM 内访问，不要把端口暴露到公网。
 - 如果 5432 被占用，改 PostgreSQL 服务端口和 DSN，或改用外部 PostgreSQL。

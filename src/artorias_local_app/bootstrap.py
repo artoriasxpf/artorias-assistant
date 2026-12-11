@@ -89,6 +89,8 @@ def create_app(data=None, runtime_factory=None):
         from artorias_runtime.integrations.search.worker import SearchSyncWorker
         search_sync = SearchSyncWorker(runtime.repo.search)
         search_client = runtime.repo.search.index.client
+    from artorias_runtime.integrations.memory.worker import wire_memory
+    memory = wire_memory(store, runtime) if hasattr(runtime, 'task_planner') else None
     scheduler = Scheduler(store, runtime)
     from artorias_device.folder_picker import pick_folder
     from .cloud_account import cloud_account_router
@@ -104,17 +106,20 @@ def create_app(data=None, runtime_factory=None):
                 await execution_service.recover(lambda ctx:create_workspace(store,ctx['session'],ctx['run'],ctx['task'],registry=registry,step_key=ctx.get('step')))
             worker = asyncio.create_task(scheduler.loop())
             sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
+            memory_relay = asyncio.create_task(memory.relay()) if memory else None
             try:
                 cloud_device.restore()
                 yield
             finally:
                 await cloud_device.close()
-                workers = [worker] + ([sync_worker] if sync_worker else [])
+                workers = [task for task in (worker, memory_relay, sync_worker) if task]
                 for task in workers:
                     task.cancel()
                 for task in workers:
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
+                if memory:
+                    memory.client.close()
                 if search_client:
                     search_client.close()
     import artorias_web
@@ -124,4 +129,7 @@ def create_app(data=None, runtime_factory=None):
         web_root=Path(artorias_web.__file__).parent, lifespan=lifespan,
         folder_picker=folder_picker)
     app.include_router(cloud_account_router(cloud_device))
+    from artorias_runtime.integrations.memory.summary_source import mount_source
+    if memory:
+        mount_source(app, store, runtime)
     return app

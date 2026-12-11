@@ -1,5 +1,7 @@
 include:
-  - services/search/compose.yaml
+  - path:
+      - services/memory/compose.yaml
+      - services/memory/compose.local-memory.yaml
 
 services:
   assistant:
@@ -12,14 +14,17 @@ services:
         ENV UV_PYTHON_DOWNLOADS=never
         COPY pyproject.toml uv.lock ./
         COPY src ./src
-        COPY services/search/pyproject.toml ./services/search/
+        COPY services/memory/pyproject.toml ./services/memory/
         RUN uv sync --locked --no-dev --no-editable
     command: ["/app/.venv/bin/artorias-server", "--factory", "artorias_local_app.bootstrap:create_app", "--host", "0.0.0.0"]
     environment:
       ARTORIAS_DATA: /data
-      ARTORIAS_SEARCH_MODE: remote
-      ARTORIAS_SEARCH_URL: http://search:8766
-      ARTORIAS_SEARCH_TOKEN: ${ARTORIAS_SEARCH_TOKEN:?Set ARTORIAS_SEARCH_TOKEN}
+      ARTORIAS_MEMORY_MODE: remote
+      ARTORIAS_MEMORY_URL: http://memory:8766
+      ARTORIAS_MEMORY_ENABLED: ${ARTORIAS_MEMORY_ENABLED:-0}
+      ARTORIAS_MEMORY_TOKEN: ${ARTORIAS_MEMORY_TOKEN:-}
+      ARTORIAS_MEMORY_TIMEOUT: ${ARTORIAS_MEMORY_TIMEOUT:-3}
+      ARTORIAS_MEMORY_SOURCE_TOKEN: ${ARTORIAS_MEMORY_SOURCE_TOKEN:-}
       ARTORIAS_MODEL_PROVIDER:
       ARTORIAS_MODEL:
       DEEPSEEK_API_KEY:
@@ -29,7 +34,7 @@ services:
       ANTHROPIC_API_KEY:
       ANTHROPIC_BASE_URL:
     depends_on:
-      search:
+      memory:
         condition: service_healthy
     ports:
       - "127.0.0.1:8765:8765"

@@ -1,9 +1,11 @@
 import json
 import logging
+from artorias_runtime.integrations.memory.sources import ScopeResolver
 from artorias_runtime.integrations.search.models import IndexUnavailable
 from artorias_shared.ids import uid
 from artorias_runtime.integrations.search.tasks.indexing import TaskSearch
-from .errors import CriterionReferenceError, PlanInstallError
+from .access import require_execution_task, require_task
+from .errors import CriterionReferenceError, PlanInstallError, TaskRevisionConflict
 from .requirements import requirements_for, initial_requirements, apply_patch
 from .models import Plan, TaskDefinition, stored_review_rules
 from .ordering import ordered_steps, task_group
@@ -30,6 +32,41 @@ class TaskRepository:
 
     def candidates(self, session, text):
         return self.search.candidates(session, text)
+    def referenced_candidates(self, session, task_refs, candidates, *, origins=None):
+        by_id = {candidate['id']: candidate for candidate in candidates}
+        with self.store.snapshot() as db:
+            for task_id in dict.fromkeys(task_refs):
+                row = require_task(db, session, task_id)
+                candidate = {key: row[key] for key in ('id', 'goal', 'status', 'revision', 'source_task', 'updated_at')}
+                signals = list(dict.fromkeys(['explicit', *by_id.get(task_id, {}).get('recall_sources', [])]))
+                candidate.update(summary=row['summary'][-2000:], effective_requirements=requirements_for(row),
+                                 recall_sources=signals, session_id=row['session'])
+                if origins:
+                    candidate['handoff_evidence'] = self._handoff_evidence(db, session, row, origins[task_id])
+                by_id[task_id] = candidate
+        explicit = {task_id: by_id[task_id] for task_id in task_refs}
+        return list((explicit | by_id).values())[:20]
+
+    @staticmethod
+    def _handoff_evidence(db, session, task, refs):
+        ancestors = []
+        seen = {task['id']}
+        parent_id = task['source_task']
+        while parent_id and parent_id not in seen and len(ancestors) < 4:
+            try:
+                parent = require_task(db, session, parent_id)
+            except KeyError:
+                break
+            ancestors.append(parent_id)
+            seen.add(parent_id)
+            parent_id = parent['source_task']
+        latest = db.execute(f"""SELECT s.run AS run_id,s.key AS step_key,s.updated_at AS delivered_at
+            FROM task_steps s JOIN runs r ON r.id=s.run
+            WHERE s.task=? AND s.status='delivered' AND r.session IN ({ScopeResolver.VISIBLE_SESSIONS})
+            ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 1""", (task['id'], session)).fetchone()
+        return {'references': refs, 'source_chain': ancestors,
+                'latest_delivery': dict(latest) if latest else None}
+
     def install(self, run, plan, candidates):
         existing = self.store.query('SELECT plan FROM task_plans WHERE run=?', (run['id'],))
         if existing:
@@ -49,7 +86,19 @@ class TaskRepository:
             if any(owners.get(key) != group for key in refs):
                 raise PlanInstallError('依赖步骤必须属于同一个任务', {'code': 'cross_task_dependency'})
         ordered = ordered_steps(plan.items)
+        messages = list(dict.fromkeys(
+            source['reference']['ref'] for source in (run.get('conversation_handoff') or {}).get('sources', [])
+            if source['reference']['kind'] == 'message'
+        ))
         for item in ordered:
+            refs = item.step_spec.source_message_refs
+            if refs is None and len(ordered) == 1 and messages:
+                item.step_spec.source_message_refs = messages
+            elif refs is not None and (len(set(refs)) != len(refs) or not set(refs) <= set(messages)):
+                raise PlanInstallError('步骤消息引用必须来自本轮已核实的交接，且不能重复。', {
+                    'code': 'invalid_source_message_reference', 'step_key': item.key,
+                    'field': 'step_spec.source_message_refs', 'available_ids': messages,
+                })
             if item.relation == 'new':
                 if item.task_id: raise ValueError('New task cannot reference an existing ID')
             elif item.task_id not in allowed:
@@ -60,7 +109,10 @@ class TaskRepository:
         plan.items = ordered
         default = self.workspaces.snapshot_run(run['id'],run['session'])
         for tid in dict.fromkeys(i.task_id for i in ordered if i.relation in ('continue', 'refine')):
-            self.workspaces.task_binding(tid, run['session'])
+            try:
+                self.workspaces.authorized_task_binding(tid, run['session'])
+            except (KeyError, PermissionError) as exc:
+                raise PlanInstallError('任务或其工作空间不可用。', {'code': 'task_unavailable', 'task_id': tid}) from exc
         with self.store.tx() as c:
             saved = c.execute('SELECT plan FROM task_plans WHERE run=?',(run['id'],)).fetchone()
             if saved:
@@ -125,20 +177,25 @@ class TaskRepository:
     def _install_task(self, c, run, item, allowed, default):
         reused = item.relation in ('continue', 'refine')
         tid = item.task_id if reused else uid()
+        source_task = None
+        if item.task_id:
+            try:
+                source_task = require_task(c, run['session'], item.task_id)
+            except KeyError as exc:
+                raise PlanInstallError('任务不可用。', {'code': 'task_unavailable', 'task_id': item.task_id}) from exc
+            # Keep using the revision the planner actually saw, also for followup.
+            if source_task['revision'] != allowed[item.task_id]['revision']:
+                raise TaskRevisionConflict(item.task_id)
         if reused:
-            row = c.execute('SELECT * FROM tasks WHERE id=? AND session=?', (tid, run['session'])).fetchone()
-            if row is None: raise ValueError('Task outside session')
-            task = dict(row)
+            task = dict(source_task)
             baseline = requirements_for(task)
             revision = task['revision']
-            # Detect stale planner state even when it proposed no patch.
-            if revision != allowed[tid]['revision']: raise ValueError('Task revision conflict; replan required')
         else:
             baseline = initial_requirements(item)
             revision = 0
         patch = item.task_patch
         if reused and patch.expected_revision != revision:
-            raise ValueError('Task patch revision conflict')
+            raise TaskRevisionConflict(item.task_id)
         effective, aliases = apply_patch(baseline, patch, run['input'])
         goal, constraints, criteria = (
             effective['goal'], json.dumps(effective['constraints'],ensure_ascii=False),
@@ -149,7 +206,7 @@ class TaskRepository:
             if applied != revision:
                 changed = c.execute("UPDATE tasks SET status='open',goal=?,constraints=?,criteria=?,revision=? WHERE id=? AND revision=?",
                     (goal,constraints,criteria,applied,tid,revision))
-                if changed.rowcount != 1: raise ValueError('Task revision conflict')
+                if changed.rowcount != 1: raise TaskRevisionConflict(tid)
         else:
             c.execute("INSERT INTO tasks(id,session,source_task,goal,constraints,criteria,status,revision) VALUES(?,?,?,?,?,?,'open',?)",
                 (tid,run['session'],item.task_id,goal,constraints,criteria,applied))
@@ -165,6 +222,7 @@ class TaskRepository:
         with self.store.tx() as c:
             if run.get('unit_id') and work.owned(c, run) is None:
                 return None
+            require_execution_task(c, run['session'], run['id'], step['task'])
             current = c.execute("""SELECT t.revision FROM task_steps s JOIN tasks t ON s.task=t.id
                 WHERE s.run=? AND s.key=?""", (run['id'], step['key'])).fetchone()
             if current[0] != step['applied_revision']:

@@ -1,9 +1,12 @@
+from .access import require_execution_task
+from .errors import TaskRevisionConflict
 from .models import Plan, FinishStep
 from .ordering import ordered_steps
 from .verification import assess
 from .repository import TaskRepository
 from .context import ContextBuilder
 from .planner import TaskPlanner
+from .conversation import ConversationEntry
 from .reply import compose_reply, fallback_reply, needs_composition
 import asyncio
 import json
@@ -29,8 +32,67 @@ class TaskRuntime:
                 item.pop('analysis', None)
             plan = Plan.model_validate(saved_plan)
         else:
-            candidates=await asyncio.to_thread(self.repo.candidates, run['session'], run['input'])
-            plan=await self.plan(run,candidates,install=self.repo.install)
+            projects = getattr(self, 'project_memory', None)
+            if projects:
+                reply = await projects.apply(run)
+                if reply is not None:
+                    yield 'assistant.final', {'text': reply}
+                    return
+            preferences = getattr(self, 'user_preferences', None)
+            if preferences:
+                reply = await preferences.apply(run)
+                if reply is not None:
+                    yield 'assistant.final', {'text': reply}
+                    return
+            handoff = None
+            if self.planner is None and hasattr(self.engine, 'converse') and not (
+                run.get('device_resume') or run.get('decision')
+            ):
+                entry = ConversationEntry(self.store, run)
+                state, handoff = entry.load()
+                if state is None:
+                    answer = None
+                    choices = await asyncio.to_thread(entry.prior_choices)
+                    conversation_run = dict(run, prior_task_choices=choices) if choices else run
+                    async with aclosing(self.engine.converse(conversation_run, entry.tools(self.repo.search))) as events:
+                        async for kind, payload in events:
+                            if kind == 'assistant.final':
+                                answer = payload['text']
+                            else:
+                                yield kind, payload
+                    if answer is None:
+                        state, handoff = entry.load()
+                        if state is None:
+                            raise ValueError('会话没有产生回复或规划请求。')
+                    else:
+                        state, handoff = entry.answer(answer)
+                if state == 'answered':
+                    yield 'assistant.final', {'text': handoff['text']}
+                    return
+            query = run['input']
+            planning_run = run
+            if handoff is not None:
+                handoff = await asyncio.to_thread(entry.refresh_sources, handoff)
+                task_origins = {}
+                for source in handoff['sources']:
+                    ref = source['reference']
+                    if ref['kind'] == 'message':
+                        for task_id in dict.fromkeys(step['task_ref'] for step in source['record']['steps']):
+                            task_origins.setdefault(task_id, []).append(ref)
+                    else:
+                        task_origins.setdefault(ref['ref'], []).append(ref)
+                query = ' '.join(task_origins) + '\n' + query + '\n' + handoff['request']
+                planning_run = dict(run, conversation_handoff=handoff)
+            candidates = await asyncio.to_thread(self.repo.candidates, run['session'], query)
+            if handoff is not None:
+                candidates = await asyncio.to_thread(
+                    self.repo.referenced_candidates, run['session'], task_origins, candidates, origins=task_origins,
+                )
+            try:
+                plan = await self.plan(planning_run, candidates, install=self.repo.install)
+            except TaskRevisionConflict:
+                yield 'assistant.final', {'text': '规划期间任务版本已变更。请核对最新任务要求后，重新确认本次要执行的操作。'}
+                return
             yield 'task.plan',plan.model_dump()
             # Surface the requirements patches that actually took effect: the plan
             # only carries intent, the step rows carry the applied revisions.
@@ -69,6 +131,8 @@ class TaskRuntime:
         }
         pending=False
         for step in steps:
+            with self.store.snapshot() as db:
+                require_execution_task(db, run['session'], run['id'], step['task'])
             if step['status'] == 'failed' and run.get('dispatch_work'):
                 raise ValueError(f"工作步骤 {step['key']} 未能交付，请查看单元执行结果")
             if step['status']=='needs_replan':
@@ -166,7 +230,9 @@ class TaskRuntime:
         if any(locations):
             recent = self.store.query(
                 """SELECT role,content FROM messages WHERE session=? AND
-                   rowid < (SELECT rowid FROM messages WHERE id=?) ORDER BY rowid DESC LIMIT 6""",
+                   rowid < (SELECT rowid FROM messages WHERE id=?)
+                   AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=messages.run)
+                   ORDER BY rowid DESC LIMIT 6""",
                 (run['session'], step['source_message_id']),
             )
             user_texts = [run['input'], *(row['content'] for row in recent if row['role'] == 'user')]
@@ -175,6 +241,7 @@ class TaskRuntime:
         isolated = bool(self.store.query('SELECT 1 FROM task_steps WHERE run=? AND key<>? LIMIT 1',
                                          (run['id'], step['key'])))
         return dict(run, allowed_tool_groups=groups, interaction_locations=interaction_locations,
+                    project_locations_unresolved=len(interaction_locations) < sum(bool(item) for item in locations),
                     step_key=step['key'], task_step_id=step['key'], task_id=step['task'],
                     thread_id=run['id']+':'+step['key'],
                     task_context=self.context.build(run, step, isolated=isolated),
@@ -183,10 +250,12 @@ class TaskRuntime:
     async def execute_unit(self, run):
         step = self.store.query('SELECT * FROM task_steps WHERE run=? AND key=?',
                                 (run['id'], run['step_key']))[0]
-        revision = self.store.query('SELECT revision FROM tasks WHERE id=?', (step['task'],))[0]['revision']
+        with self.store.snapshot() as db:
+            revision = require_execution_task(db, run['session'], run['id'], step['task'])['revision']
         if revision != step['applied_revision']:
             raise ValueError('任务要求已修改，当前步骤需要重新规划')
         if run['submission']:
+            self.repo.workspaces.authorized_task_binding(step['task'], run['session'], run['id'])
             return self._settle_unit(run, step, json.loads(run['submission']))
         scoped = self._scope(run, step)
         if run.get('decision'):

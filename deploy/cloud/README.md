@@ -1,23 +1,23 @@
 # 分进程部署与验收
 
-此清单适用于一台 Linux 虚拟机内的 Docker Compose 2.20+。API、Gateway、Search、Runtime A 和 Runtime B 分别运行在各自的容器中。API 和 Gateway 监听虚拟机回环地址，Search 的容器端口发布到虚拟机回环地址。内部 Nginx 把 API 请求分配给两个 Runtime。多用户入口提供 JSON 与 SSE。
+此清单适用于一台 Linux 虚拟机内的 Docker Compose 2.20+。API、Gateway、Memory、Runtime A 和 Runtime B 分别运行在各自的容器中。API 和 Gateway 监听虚拟机回环地址，Memory 通过宿主网络监听虚拟机回环地址。内部 Nginx 把 API 请求分配给两个 Runtime。多用户入口提供 JSON 与 SSE。
 
 > macOS + Lima 的完整验证步骤（含代理、端口转发、device 注册）见 [local-vm-validation.md](local-vm-validation.md)。
 
 
-Cloud 使用独立端口。本地 All-in-One 继续使用 `8765`，默认本地 Search 使用 `8766`。同一台 Mac 上可将 VM 内的 Cloud API 和 Gateway 分别通过 SSH 转发到 Mac 的 `18765`、`18769`。
+Cloud 使用独立端口。本地 All-in-One 继续使用 `8765`，默认本地 Memory 使用 `8766`。同一台 Mac 上可将 VM 内的 Cloud API 和 Gateway 分别通过 SSH 转发到 Mac 的 `18765`、`18769`。
 
 | 云端服务 | 端口 |
 | --- | --- |
 | API / SSE | 18765 |
-| Search | 18766 |
+| Memory | 18766 |
 | Runtime A / B | 18767 / 18768 |
 | Gateway / WebSocket | 18769 |
 | Runtime Router | 18770 |
 
 ## 首次运行
 
-在本目录运行以下命令。`init_config.py` 从本目录的 `.env.example` 生成 `.env`，首次生成 Runtime、Gateway、Search 的服务间令牌和独立的 Provider 凭证加密密钥。重复执行会补充缺失项和空白令牌，并保留已有非空值。旧部署缺少独立加密密钥时，补入空值以继续用原 Runtime 令牌解密已有凭证。
+在本目录运行以下命令。`init_config.py` 从本目录的 `.env.example` 生成 `.env`，首次生成 Runtime、Gateway、Memory 的服务间令牌、Memory 来源令牌和独立的 Provider 凭证加密密钥。重复执行会补充缺失项和空白令牌，并保留已有非空值。旧部署缺少独立加密密钥时，补入空值以继续用原 Runtime 令牌解密已有凭证。
 
 ```bash
 python3 init_config.py
@@ -25,7 +25,7 @@ docker compose --env-file .env config --quiet
 docker compose --env-file .env up --build -d
 ```
 
-模板集中列出了服务地址、存储挂载、数据库连接、调度、上下文和 Provider 地址。默认启用自助注册、租约调度和独立 Search。两个 Runtime 共享 SQLite 时需要保留租约调度。切换 PostgreSQL 使用下文的 Compose 覆盖文件。
+模板集中列出了服务地址、存储挂载、数据库连接、调度、上下文和 Provider 地址。默认启用自助注册、租约调度和独立 Memory。两个 Runtime 共享 SQLite 时需要保留租约调度。切换 PostgreSQL 使用下文的 Compose 覆盖文件。
 
 默认部署使用网页注册账户，用户在 Mac 上配对后发布工作空间。使用本机 SSH 转发或者在虚拟机配置 HTTPS 入口，浏览器才能从虚拟机外访问 API，设备才能连接 Gateway。首次配置个人模型凭证在服务启动之后进行。
 
@@ -36,10 +36,12 @@ docker compose --env-file .env up --build -d
 | API | `/state/app.sqlite` | 用户、模型目录、个人凭证密文、设备与工作空间登记，与 Runtime 和 Gateway 共用 `ARTORIAS_SERVER_DATA_MOUNT` |
 | Runtime A / B | `/state/app.sqlite` 及同一数据目录下的文件 | 会话、任务、事件、租约及 SQLite 模式下的 LangGraph Checkpoint 共用 `app.sqlite`。设备工作空间的原始文件和版本 Blob 位于设备侧 |
 | Gateway | `/state/app.sqlite` | 消息投递、回执和设备状态，与 Runtime 共库，WebSocket 连接状态在进程内 |
-| Search | `/data/search.sqlite` | 独立 SQLite 索引库，使用 `ARTORIAS_SEARCH_DATA_MOUNT` |
-| 外部 PostgreSQL | PostgreSQL 实例的 `data_directory` | `postgres.yaml` 仅传入 `ARTORIAS_POSTGRES_DSN`，业务数据和 PostgreSQL Checkpoint 由外部数据库管理。Search 仍用 SQLite，设备继续管理自己的文件和 Blob |
+| Memory | `/data/search.sqlite`、`/data/memory.sqlite` | Task Search 索引与会话摘要库；默认使用 `ARTORIAS_MEMORY_DATA_MOUNT`，Memory 可用独立的 `ARTORIAS_MEMORY_DSN` 或 `ARTORIAS_MEMORY_DB` |
+| 外部 PostgreSQL | PostgreSQL 实例的 `data_directory` | `postgres.yaml` 仅传入 `ARTORIAS_POSTGRES_DSN`，业务数据和 PostgreSQL Checkpoint 由外部数据库管理。任务检索索引仍用 SQLite，设备继续管理自己的文件和 Blob |
 
 两个 `*_MOUNT` 参数指定虚拟机里的挂载来源，Compose 固定容器内的挂载目标。默认来源是 Docker 命名卷，卷名带 Compose 项目前缀，例如 `artorias-split_server-data`。用 `docker volume inspect` 查看实际位置。也可以在 `.env` 填写虚拟机上的绝对路径，提前创建目录并给容器 UID `10001` 写权限。切换来源时需停机迁移原数据。
+
+升级旧配置时，把原任务检索配置中的地址、令牌、超时和挂载值分别迁到 `ARTORIAS_MEMORY_URL`、`ARTORIAS_MEMORY_TOKEN`、`ARTORIAS_MEMORY_TIMEOUT` 和 `ARTORIAS_MEMORY_DATA_MOUNT`。自定义索引路径或集合分别填入 `ARTORIAS_MEMORY_INDEX_DB` 和 `ARTORIAS_MEMORY_INDEX_COLLECTIONS`。默认保留既有卷名和索引文件路径。
 
 ## 工作空间登记与本机状态
 
@@ -62,7 +64,7 @@ Cloud Compose 固定启用自助注册。公开接口 `POST /api/auth/register` 
 
 ## 升级、故障与验收
 
-升级前停止写入进程，按实际部署备份数据卷或绑定目录、外部 PostgreSQL 和 `.env`。启动时 Search 就绪后启动 Runtime，Runtime A 就绪后启动 API。停机使用与启动时相同的 `-f` 文件组合执行 `docker compose down`，保留卷。回退有数据结构变更的版本时同时还原对应版本的数据快照。
+升级前停止写入进程，按实际部署备份数据卷或绑定目录、外部 PostgreSQL 和 `.env`。启动时 Memory 就绪后启动 Runtime，Runtime A 就绪后启动 API。停机使用与启动时相同的 `-f` 文件组合执行 `docker compose down`，保留卷。回退有数据结构变更的版本时同时还原对应版本的数据快照。
 
 本次设备表名迁移需要一起升级 API、Runtime 和 Gateway。启动时自动迁移已有自助注册数据、配对票据、设备在线记录与能力缓存，并保留设备 ID、Workspace ID 和本机凭证。旧 `ARTORIAS_USER_WORKSPACES` 静态导入入口已下线。仅通过旧静态配置登记的目录需从本机重新发布，目录文件仍保存在原位置。
 
@@ -76,7 +78,7 @@ uv run --locked --extra dev pytest -q tests/test_device_gateway.py tests/test_de
 
 ## 跨宿主机运行 Runtime
 
-使用生产 PostgreSQL 或预建的测试库。在 `.env` 填写虚拟机内的 API、Runtime 和 Gateway 都可访问的 `ARTORIAS_POSTGRES_DSN`。覆盖文件向这些服务传入同一个 DSN 并安装 `postgres` extra。Runtime 使用租约调度，并连接同一个独立 Search。用户账号、设备及 Workspace 记录共库。
+使用生产 PostgreSQL 或预建的测试库。在 `.env` 填写虚拟机内的 API、Runtime 和 Gateway 都可访问的 `ARTORIAS_POSTGRES_DSN`。覆盖文件向这些服务传入同一个 DSN 并安装 `postgres` extra。Runtime 使用租约调度，并连接同一个独立 Memory。用户账号、设备及 Workspace 记录共库。
 
 同机可先用以下命令验证 PostgreSQL 部署。Compose 的默认拓扑仍是同机，跨节点时由部署平台启动对应进程，配置服务地址和 TLS。
 

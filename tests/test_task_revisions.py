@@ -133,6 +133,9 @@ def test_context_recalls_five_by_delivery_time_without_keyword_ranking(tmp_path)
         conn.execute("UPDATE task_steps SET updated_at='2025-01-01T00:00:00.000Z'")
         # A later-inserted Step can be delivered earlier than a preceding Step.
         for day in [7,2,5,4,3,6]:
+            ref = f'run-{day}'
+            conn.execute("INSERT INTO runs(id,session,turn,request_key,input,status) VALUES(?,?,?,?,?,'completed')",
+                         (ref, sid, ref, ref, 'historical run'))
             conn.execute("""
                 INSERT INTO task_steps(run,key,task,scope,status,result,updated_at,base_revision,applied_revision,baseline_requirements,effective_requirements,task_patch)
                 VALUES(?,'history',?,'{}','delivered',?,?,0,0,'{}','{}','{}')

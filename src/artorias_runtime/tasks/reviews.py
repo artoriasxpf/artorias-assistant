@@ -4,6 +4,8 @@ import json
 
 from artorias_shared.reviews import Decision
 from artorias_shared.ids import uid
+from artorias_runtime.integrations.memory.sources import publish
+from .access import require_execution_task
 from .memory import dump, event, refresh
 
 
@@ -74,6 +76,7 @@ def decide(store, search, session, rid, decision):
         ).fetchone()
         if row is None:
             raise KeyError(rid)
+        task = require_execution_task(c, session, row["run"], row["task_id"])
         if (decision.criterion_version, decision.evidence_version) != (
             row["criterion_version"],
             row["evidence_version"],
@@ -89,9 +92,6 @@ def decide(store, search, session, rid, decision):
             ):
                 return {"state": state}
             raise ValueError("该确认已关闭：" + row["state"])
-        task = c.execute(
-            "SELECT * FROM tasks WHERE id=?", (row["task_id"],)
-        ).fetchone()
         if (
             not row["local"]
             and json.loads(task["criteria"]).get(row["criterion_id"], {}).get("v")
@@ -146,6 +146,7 @@ def decide(store, search, session, rid, decision):
             "review.resolved",
             {"id": rid, "state": state, "feedback": decision.feedback},
         )
+        publish(c, session, "review.resolved", row["run"], step=row["step_key"], version=aid)
         refresh(c, task["id"], search)
         if changed.rowcount:
             wake(c, row["run"])

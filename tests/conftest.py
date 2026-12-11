@@ -7,7 +7,7 @@ def embedded_search_for_unit_tests(monkeypatch):
 
     Remote integration tests explicitly inject OutboxTextIndex or opt into remote mode.
     """
-    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'embedded')
+    monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'embedded')
 
 
 @pytest.fixture(autouse=True)

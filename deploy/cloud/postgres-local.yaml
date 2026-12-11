@@ -18,6 +18,10 @@ services:
       timeout: 5s
       retries: 20
 
+  memory:
+    depends_on:
+      postgres:
+        condition: service_healthy
   api:
     depends_on:
       postgres:

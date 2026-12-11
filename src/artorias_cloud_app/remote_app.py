@@ -20,8 +20,8 @@ from artorias_runtime.workspace.routing import WorkspaceService
 def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     data = data_directory()
     dsn = os.getenv('ARTORIAS_POSTGRES_DSN')
-    if dsn and (not leased or not multi_user or os.getenv('ARTORIAS_SEARCH_MODE') == 'embedded'):
-        raise ValueError('PostgreSQL 运行时需要租约调度、多用户模式及独立 Search')
+    if dsn and (not leased or not multi_user or os.getenv('ARTORIAS_MEMORY_MODE') == 'embedded'):
+        raise ValueError('PostgreSQL 运行时需要租约调度、多用户模式及独立 Memory 服务')
     store = open_cloud_store(data/'app.sqlite')
     store.bind_identity_mode(multi_user)
     from artorias_device_gateway.app import Mailbox
@@ -78,6 +78,8 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     engine = DeepAgentRuntime(data,store,checkpoint_provider=checkpoint,workspace_factory=WorkspaceFactory(store,workspace_registry),
                               tool_factory=partial(build_tools,execution_service=service))
     tasks = TaskRuntime(data,store,engine=engine)
+    from artorias_runtime.integrations.memory.worker import wire_memory
+    memory = wire_memory(store, tasks)
     scheduler = Scheduler(store,tasks,leased=leased)
 
     index = tasks.repo.search.index
@@ -89,10 +91,12 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
                     await service.recover(lambda ctx: WorkspaceService(
                         store,ctx['session'],ctx['run'],ctx['task'],registry=workspace_registry,
                         step_key=ctx.get('step')))
-                    if getattr(index, 'remote', False):
-                        from artorias_runtime.integrations.search.worker import SearchSyncWorker
-                        await SearchSyncWorker(tasks.repo.search).run()
-                    else:
+                    async with asyncio.TaskGroup() as group:
+                        if memory:
+                            group.create_task(memory.relay())
+                        if getattr(index, 'remote', False):
+                            from artorias_runtime.integrations.search.worker import SearchSyncWorker
+                            group.create_task(SearchSyncWorker(tasks.repo.search).run())
                         await asyncio.Event().wait()
             except OwnershipBusy:
                 await asyncio.sleep(1)
@@ -109,12 +113,14 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
                     maintenance.cancel()
                     scheduler_task.cancel()
             await asyncio.gather(*(runner.close() for runner in [*runners.values(), *dynamic_runners.values()]))
+            if memory:
+                memory.client.close()
             if getattr(index,'remote',False):
                 index.client.close()
 
     from artorias_runtime.application.service import AssistantService
     commands = AssistantService(store, scheduler, tasks.repo.search)
-    return data, store, commands, lifespan, workspace_registry
+    return data, store, commands, lifespan, workspace_registry, tasks
 
 
 def create_runtime_app(*, workspace_registry=None):
@@ -124,7 +130,7 @@ def create_runtime_app(*, workspace_registry=None):
     leased = os.environ.get("ARTORIAS_RUNTIME_LEASED", "0") == "1"
     registration = registration_enabled()
     identities = None if registration else user_identities()
-    _, store, commands, lifespan, registry = build_runtime(
+    _, store, commands, lifespan, registry, tasks = build_runtime(
         workspace_registry, leased=leased, multi_user=registration or identities is not None,
     )
     before_submit = None
@@ -137,7 +143,10 @@ def create_runtime_app(*, workspace_registry=None):
     if identities:
         from artorias_runtime.application.user_sessions import UserCommands
         commands = UserCommands(store, commands, registry=registry, before_submit=before_submit)
-    return command_app(commands, runtime_token(), identities=identities, lifespan=lifespan)
+    app = command_app(commands, runtime_token(), identities=identities, lifespan=lifespan)
+    from artorias_runtime.integrations.memory.summary_source import mount_source
+    mount_source(app, store, tasks)
+    return app
 
 
 def create_app(*, workspace_registry=None):
@@ -147,6 +156,9 @@ def create_app(*, workspace_registry=None):
     load_dotenv()
     if registration_enabled() or user_identities():
         raise ValueError("用户身份模式需使用独立 API 和 Runtime 入口")
-    data, store, commands, lifespan, workspace_registry = build_runtime(workspace_registry)
-    return create_http_app(data,store,commands,workspace_registry=workspace_registry,
+    data, store, commands, lifespan, workspace_registry, tasks = build_runtime(workspace_registry)
+    app = create_http_app(data,store,commands,workspace_registry=workspace_registry,
                            web_root=Path(artorias_web.__file__).parent,lifespan=lifespan)
+    from artorias_runtime.integrations.memory.summary_source import mount_source
+    mount_source(app, store, tasks)
+    return app

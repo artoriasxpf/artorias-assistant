@@ -14,7 +14,7 @@
 | `workspace/connectors/remote_device.py` | 已有远程 Connector 边界 | 补文件操作传输，处理同步 Workspace 接口与异步网络 I/O |
 | `artorias_local_app/runner.py` 与 `artorias_device/tools/workspace_runner.py` | Runner HTTP 入口、`prepare/start/status/cancel`、`runner.sqlite` | 将 Runner 启动入口归入设备包，新增主动连接 Gateway 的客户端，以及文件操作回执 |
 | `tasks/verification.py` 与 `api/app.py` | 变更和版本的业务校验 | 将直接查询 `blob_root` 后读本机路径的调用替换为按 Workspace、设备和版本取内容 |
-| `services/search` | 现有 HTTP API、独立索引库、部署与测试 | 迁移 Server 侧 Search 客户端和 Outbox 消费者的包归属，服务目录保持现状 |
+| `services/memory` | 现有 HTTP API、独立索引库、部署与测试 | 迁移 Server 侧 Search 客户端和 Outbox 消费者的包归属，服务目录保持现状 |
 
 ## 2. 目录与依赖
 
@@ -28,7 +28,7 @@
 | `artorias_shared` | 现有业务模型、ID、事件、Workspace 与执行契约、跨进程 DTO 和 Protocol | Python 库 |
 | `artorias_local_app` | 装配 API、Scheduler、Runtime 与本机设备适配器 | 本地 All-in-One |
 | `artorias_cloud_app` | 装配 API、Runtime、Gateway 的进程入口和远程连接器 | 同一发行版提供各服务入口，分别部署 |
-| `services/search` | 现有 Search 服务 | 保持现有独立部署 |
+| `services/memory` | 现有 Search 服务 | 保持现有独立部署 |
 
 同一目标版本删除 `artorias_server` 包及其旧导入。API 拥有对外协议与读查询，Runtime 拥有执行状态迁移及其事务。共享包仅发布契约。两个装配入口负责选择具体实现。实施提交可以分批，发布验收覆盖下述两种拓扑。
 

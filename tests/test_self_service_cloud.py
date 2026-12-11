@@ -34,15 +34,19 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
     monkeypatch.setenv('ARTORIAS_DATA', str(state))
     monkeypatch.setenv('ARTORIAS_CLOUD_REGISTRATION', '1')
     monkeypatch.setenv('ARTORIAS_RUNTIME_LEASED', '1')
-    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'embedded')
+    monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'embedded')
     monkeypatch.setenv('ARTORIAS_RUNTIME_TOKEN', 'r'*32)
     monkeypatch.setenv('ARTORIAS_GATEWAY_RUNTIME_TOKEN', 'g'*32)
     monkeypatch.setenv('ARTORIAS_USER_IDENTITIES', str(tmp_path/'unused-identities.json'))
     monkeypatch.setenv('DEEPSEEK_API_KEY', 'unused-deployment-key')
 
-    plan = {'kind': 'tasks', 'tasks': [{'initial_requirements': {'goal': 'Write a note'},
-              'steps': [{'key': 'note', 'step_spec': {'goal': 'Write the note'}}]}]}
+    plan = {'kind': 'tasks', 'question': '', 'tasks': [{
+        'relation': 'new', 'initial_requirements': {'goal': 'Write a note', 'constraints': [], 'criteria': []},
+        'steps': [planner._example_step('note', 'Write the note')],
+    }]}
     fake = FakeModel(disable_streaming=True, messages=iter([
+        AIMessage(content='', tool_calls=[{'name': 'plan_task', 'id': 'plan-note',
+                                           'args': {'request': 'Write note.txt'}}]),
         AIMessage(content=json.dumps(plan)),
         AIMessage(content='', tool_calls=[{'name': 'project_write', 'id': 'write-note',
                                            'args': {'path': 'note.txt', 'content': 'cloud task'}}]),
@@ -68,7 +72,7 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
     root.mkdir()
 
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [Path('src').resolve(),
-                                                                Path('services/search/src').resolve()])))
+                                                                Path('services/memory/src').resolve()])))
     with TestClient(runtime_app) as internal, launch(
         'artorias_cloud_app.gateway:create_app', env,
         lambda client: client.get('/routes/probe/presence').status_code == 401,

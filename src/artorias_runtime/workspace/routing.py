@@ -22,7 +22,7 @@ class WorkspaceService(WorkspaceAuthorizationPort, WorkspaceGrantPort, Workspace
         self.permissions = Permissions(store)
         self.once = ContextVar("operation_file_permission", default=None)
         self.registry=registry or ConnectorRegistry()
-        w=self.catalog.task_binding(task,session) if task else self.catalog.current(session)
+        w = self.catalog.authorized_task_binding(task, session, run) if task else self.catalog.current(session)
         self.workspace = self.catalog.snapshot_run(run, session, task or '', w) if run else w
         self.root = self.workspace['root']
         self.owner = self.catalog.owner(session)

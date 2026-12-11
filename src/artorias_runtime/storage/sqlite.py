@@ -6,6 +6,7 @@ from artorias_shared.ids import uid
 from artorias_runtime.model_provider.metadata import initialize_model_metadata
 
 from artorias_runtime.scheduler import leases
+from artorias_runtime.integrations.memory import sources as memory_sources
 from .device_schema import initialize_devices
 from .migrations import ensure_timestamps, rename_business_tasks
 
@@ -67,6 +68,7 @@ class Store:
             rename_business_tasks(c)
             initialize_model_metadata(c, seed_provider_keys=self.seed_provider_keys)
             initialize_devices(c)
+            memory_sources.migrate(c)
 
     @contextmanager
     def tx(self):
@@ -162,6 +164,11 @@ class Store:
                 return result
     def finish(self,run,status,text=None,*,approval=None):
         with self.tx() as c:
+            if status == 'completed' and text is not None and memory_sources.enabled():
+                if c.execute('''SELECT 1 FROM interaction_commits WHERE run=?
+                    UNION ALL SELECT 1 FROM messages m JOIN memory_command_runs c ON c.run=m.run
+                    WHERE m.run=? AND m.role='assistant' LIMIT 1''', (run['id'], run['id'])).fetchone():
+                    return
             if status == 'cancelled':
                 current = c.execute('SELECT status FROM runs WHERE id=?',(run['id'],)).fetchone()
                 if not current or current[0] not in ('queued','running','waiting','awaiting_review','work_waiting','work_active','device_waiting'):
@@ -197,8 +204,11 @@ class Store:
                 c.execute("UPDATE task_step_waits SET state='cancelled' WHERE run=? AND state='pending'",(run['id'],))
             if text is not None:
                 from artorias_runtime.work.repository import event
+                final_message_id = uid()
                 c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',
-                          (uid(), run['session'], run['id'], 'assistant', text))
+                          (final_message_id, run['session'], run['id'], 'assistant', text))
+                if status == 'completed' and memory_sources.enabled():
+                    memory_sources.complete_interaction(c, run['session'], run['id'], final_message_id)
                 event(c, run, 'assistant.final', {'text': text})
                 event(c, run, 'run.completed', {})
             if status in ('failed', 'cancelled', 'completed', 'interrupted') and c.execute(
@@ -211,6 +221,10 @@ class Store:
                 )
             if status == 'cancelled':
                 event(c, run, 'run.cancelled', {})
+            if status in ('completed', 'failed', 'cancelled', 'interrupted'):
+                c.execute("""INSERT OR IGNORE INTO interaction_search_pending(run)
+                    SELECT ? WHERE NOT EXISTS (SELECT 1 FROM memory_command_runs WHERE run=?)""",
+                    (run['id'], run['id']))
             if approval is not None:
                 c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'approval.requested',?)",
                           (run['session'],run['id'],json.dumps(approval,ensure_ascii=False)))

@@ -308,9 +308,9 @@ def task_group_runtimes(request, tmp_path, monkeypatch):
     from artorias_runtime.storage.postgres.store import PostgresStore
 
     schema = 'test_group_' + uuid4().hex
-    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'remote')
-    monkeypatch.setenv('ARTORIAS_SEARCH_TOKEN', 'test')
-    monkeypatch.setenv('ARTORIAS_SEARCH_URL', 'http://127.0.0.1:1')
+    monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'remote')
+    monkeypatch.setenv('ARTORIAS_MEMORY_TOKEN', 'test')
+    monkeypatch.setenv('ARTORIAS_MEMORY_URL', 'http://127.0.0.1:1')
     try:
         yield (PostgresStore(dsn, tmp_path/'a'/'app.sqlite', schema=schema),
                PostgresStore(dsn, tmp_path/'b'/'app.sqlite', schema=schema), True)

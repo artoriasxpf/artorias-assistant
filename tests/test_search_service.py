@@ -8,9 +8,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from artorias_search_service.engine.sqlite_index import SQLiteTextIndex
+from artorias_memory_service.engine.sqlite_index import SQLiteTextIndex
 from artorias_runtime.integrations.search.models import IndexUnavailable, Scope
-from artorias_search_service.api.app import create_app
+from artorias_memory_service.api.app import create_app
 from artorias_runtime.integrations.search.outbox import OutboxTextIndex
 from artorias_runtime.integrations.search.client import SearchClient
 from artorias_runtime.integrations.search.client import SearchProtocolError
@@ -191,8 +191,8 @@ def test_remote_index_failure_rolls_back_cursor_and_snapshot(remote, monkeypatch
 
 def test_network_outside_business_transaction_and_default_remote(remote, monkeypatch):
     store, repo, worker, client, *_ = remote
-    monkeypatch.setenv('ARTORIAS_SEARCH_MODE', 'remote')
-    monkeypatch.setenv('ARTORIAS_SEARCH_TOKEN', 'secret')
+    monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'remote')
+    monkeypatch.setenv('ARTORIAS_MEMORY_TOKEN', 'secret')
     default_repo = TaskRepository(store)
     assert default_repo.search.index.remote
     default_repo.search.index.client.close()
@@ -212,7 +212,7 @@ def test_network_outside_business_transaction_and_default_remote(remote, monkeyp
 
 def test_client_import_does_not_load_tokenizer():
     result = subprocess.run([sys.executable, '-c',
-        "import sys; import artorias_runtime.integrations.search.client; assert 'artorias_search_service' not in sys.modules and 'jieba' not in sys.modules"], capture_output=True)
+        "import sys; import artorias_runtime.integrations.search.client; assert 'artorias_memory_service' not in sys.modules and 'jieba' not in sys.modules"], capture_output=True)
     assert result.returncode == 0, result.stderr
 
 
@@ -265,3 +265,60 @@ def test_restart_reuses_source_and_pending_events(remote):
     assert store.query('SELECT * FROM search_sync_state') == before
     drain(SearchSyncWorker(restarted.search))
     assert hits(client, session, 'quartz')
+
+
+def test_conversation_projections_hydrate_and_scope_remote_hits(remote):
+    from artorias_runtime.integrations.memory.history_search_tools import conversation_search_tools
+    from artorias_runtime.integrations.memory.history_tools import conversation_history_tools
+    from artorias_runtime.integrations.search.conversation import INTERACTIONS, OWNER_TASKS
+
+    store, repo, worker, client, *_ = remote
+    active, same_owner, foreign = [store.session() for _ in range(3)]
+    current_task_run, current_step = add_task(store, repo, active, '季度销售报告')
+    store.finish(current_task_run, 'completed', '销售报告已经完成')
+    other_task_run, other_step = add_task(store, repo, same_owner, '季度销售报告')
+    store.finish(other_task_run, 'completed', '另一份销售报告')
+    foreign_task_run, foreign_step = add_task(store, repo, foreign, '季度销售报告')
+    store.finish(foreign_task_run, 'completed', '外部销售报告')
+    store.submit(active, '设备离线时如何恢复', 'discussion')
+    discussion = store.claim()
+    store.finish(discussion, 'completed', '我们讨论了设备离线恢复策略')
+    store.submit(active, '设备离线秘密指令', 'memory-command')
+    command = store.claim()
+    with store.tx() as db:
+        db.execute('INSERT INTO memory_command_runs(run) VALUES(?)', (command['id'],))
+    store.finish(command, 'completed', '指令完成')
+    store.submit(active, '我想找回历史', 'question')
+    current = store.claim()
+
+    with store.tx() as db:
+        db.executemany('INSERT INTO session_owners(session,principal) VALUES(?,?)',
+                       [(active, 'a'), (same_owner, 'a'), (foreign, 'b')])
+    store.bind_identity_mode(True)
+
+    search_tasks, search_interactions = conversation_search_tools(repo.search, current)
+    read_interaction, read_task = conversation_history_tools(store, current, accessible_tasks=True)
+    assert search_tasks.invoke({'task_ref': other_step['task'], 'scope': 'accessible_sessions'})['status'] == 'ok'
+    assert search_interactions.invoke({'query': '设备离线'})['status'] == 'unavailable'
+    for sync in (worker, SearchSyncWorker(repo.search, collection=OWNER_TASKS),
+                 SearchSyncWorker(repo.search, collection=INTERACTIONS)):
+        drain(sync)
+
+    assert [hit['task_ref'] for hit in search_tasks.invoke({'query': '销售报告'})['hits']] == [current_step['task']]
+    across = search_tasks.invoke({'query': '销售报告', 'scope': 'accessible_sessions'})
+    assert {hit['task_ref'] for hit in across['hits']} == {current_step['task'], other_step['task']}
+    assert read_task.invoke({'task_ref': other_step['task']})['session_id'] == same_owner
+    assert read_task.invoke({'task_ref': foreign_step['task']}) == {'status': 'unavailable'}
+    assert search_tasks.invoke({'task_ref': foreign_step['task'], 'scope': 'accessible_sessions'}) == {
+        'status': 'unavailable', 'hits': [],
+    }
+    found = search_interactions.invoke({'query': '设备离线', 'role': 'assistant', 'date_from': '2000-01-01'})
+    assert [hit['run_id'] for hit in found['hits']] == [discussion['id']]
+    assert '恢复策略' in read_interaction.invoke({'message_ref': found['hits'][0]['message_ref']})['content']
+    assert search_interactions.invoke({'query': '设备离线', 'date_to': '2000-01-01'})['hits'] == []
+    assert [hit['run_id'] for hit in search_interactions.invoke({'query': '设备离线'})['hits']] == [discussion['id']]
+
+    # Remote search may still hold a document after the authoritative message disappears.
+    with store.tx() as db:
+        db.execute('DELETE FROM messages WHERE run=?', (discussion['id'],))
+    assert search_interactions.invoke({'query': '设备离线'})['hits'] == []

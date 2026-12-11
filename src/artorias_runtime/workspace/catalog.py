@@ -174,6 +174,15 @@ CREATE TABLE IF NOT EXISTS resource_changes(change_id TEXT PRIMARY KEY, task_id 
             db.execute('INSERT OR IGNORE INTO run_workspace_bindings(run,task,workspace_id,access) VALUES(?,?,?,?)',
                        (run,task,workspace['id'],workspace.get('binding_access', 'write')))
         return self._binding(self.store.query(query, (run, task))[0])
+    def authorized_task_binding(self, task, session, run=None):
+        from artorias_runtime.tasks.access import require_execution_task, require_task
+
+        with self.store.snapshot() as db:
+            row = require_execution_task(db, session, run, task) if run else require_task(db, session, task)
+        workspace = self.task_binding(task, row['session'])
+        self.access_for(workspace, self.owner(session))
+        return workspace
+
     def task_binding(self, task, session):
         query = 'SELECT workspace_id,access FROM task_workspaces WHERE task=?'
         rows=self.store.query(query,(task,))

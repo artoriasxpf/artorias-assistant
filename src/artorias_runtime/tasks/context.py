@@ -1,4 +1,7 @@
 import json
+from artorias_runtime.integrations.memory.history import ConversationHistory
+from artorias_runtime.integrations.memory.sources import ScopeResolver
+from .access import require_execution_task, require_task
 from .attempts import attempt_overview, previous_attempt
 from .requirements import requirements_for
 from .verification import claim_scope
@@ -8,13 +11,34 @@ class ContextBuilder:
         self.repo, self.budget = repo, budget
     def build(self, run, step, *, isolated=False):
         store=self.repo.store
+        with store.snapshot() as db:
+            task = require_execution_task(db, run['session'], run['id'], step['task'])
+            if task['source_task']:
+                require_task(db, run['session'], task['source_task'])
         old=store.query('SELECT body FROM context_snapshots WHERE run=? AND key=?',(run['id'],step['key']))
         if old:
             body = json.loads(old[0]['body'])
+            history = ConversationHistory(store, run)
+            for source in body.get('source_messages', []):
+                page = history.read_interaction(source['message_ref'], 0, 1, accessible=True)
+                if page['status'] != 'ok':
+                    raise PermissionError('交接消息已不可用')
+                source['message_refs'] = page['message_refs']
+            with store.snapshot() as db:
+                for result in [*body.get('source_results', []), *body['history']]:
+                    reference = result.get('result_ref')
+                    if reference:
+                        owner = db.execute('SELECT session FROM runs WHERE id=?', (reference['run_id'],)).fetchone()
+                        if owner is None or not ScopeResolver.same_owner(db, run['session'], owner['session']):
+                            raise PermissionError('历史任务结果已不可用')
+                attempt = body.get('previous_attempt')
+                if attempt:
+                    owner = db.execute('SELECT session FROM runs WHERE id=?', (attempt['run'],)).fetchone()
+                    if owner is None or not ScopeResolver.same_owner(db, run['session'], owner['session']):
+                        raise PermissionError('历史任务结果已不可用')
             if isolated:
                 body['history'] = [entry for entry in body['history'] if entry['role'] == 'task_result']
             return body
-        task=store.query('SELECT * FROM tasks WHERE id=? AND session=?',(step['task'],run['session']))[0]
         scope=json.loads(step['scope'])
         dependencies=[]
         for key in dict.fromkeys([*scope['depends_on'], *(w['step_key'] for w in scope['step_spec']['wait_for'])]):
@@ -34,6 +58,25 @@ class ContextBuilder:
         body["claim_scope"] = claim_scope(scope["step_spec"], effective["criteria"])
         # A character budget, intentionally not advertised as a token budget.
         essential=len(json.dumps(body,ensure_ascii=False))+len(scope['step_spec']['goal'] if isolated else run['input'])
+        message_refs = scope['step_spec'].get('source_message_refs')
+        if message_refs:
+            history = ConversationHistory(store, run)
+            sources = []
+            body['source_messages'] = []
+            for ref in message_refs:
+                page = history.read_interaction(ref, 0, 8000, accessible=True)
+                if page['status'] != 'ok':
+                    raise PermissionError('交接消息已不可用')
+                record = {key: page[key] for key in ('message_ref', 'message_refs', 'run_id', 'role', 'total_chars')}
+                record.update(content='', next_offset=0 if page['total_chars'] else None)
+                body['source_messages'].append(record)
+                sources.append((record, page))
+            essential += len(json.dumps({'source_messages': body['source_messages']}, ensure_ascii=False))
+            for record, page in sources:
+                cost = len(json.dumps(page['content'], ensure_ascii=False))
+                if essential + cost <= self.budget:
+                    record.update(content=page['content'], next_offset=page['next_offset'])
+                    essential += cost
         if essential>self.budget: raise ValueError('Required context exceeds budget; refine the request')
         attempt = previous_attempt(store, run['session'], step['task'], run['id'])
         if not attempt and task['source_task']:
@@ -46,12 +89,7 @@ class ContextBuilder:
                     essential += cost
                     break
         if task['source_task']:
-            source_steps=store.query("""
-                SELECT s.run,s.key,s.result FROM task_steps s
-                JOIN tasks t ON t.id=s.task
-                WHERE t.id=? AND t.session=? AND s.status='delivered' AND s.run!=?
-                ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 3
-            """,(task['source_task'],run['session'],run['id']))
+            source_steps = self._source_steps(run, task['source_task'])
             for source in source_steps:
                 result=source['result']
                 entry={
@@ -68,8 +106,11 @@ class ContextBuilder:
                         break
                 essential+=size
                 body['source_results'].append(with_preview)
-        recent=[] if isolated else store.query("SELECT m.* FROM messages m JOIN runs r ON r.id=m.run WHERE m.role='user' AND m.session=? AND r.status='completed' AND m.run!=? ORDER BY m.rowid DESC LIMIT 6",(run['session'],run['id']))
-        related=store.query("SELECT run,key,result FROM task_steps WHERE task=? AND status='delivered' AND run!=? ORDER BY updated_at DESC,rowid DESC LIMIT 5",(step['task'],run['id']))
+        recent=[] if isolated else store.query("SELECT m.* FROM messages m JOIN runs r ON r.id=m.run WHERE m.role='user' AND m.session=? AND r.status='completed' AND m.run!=? AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=m.run) ORDER BY m.rowid DESC LIMIT 6",(run['session'],run['id']))
+        related=store.query(f"""SELECT s.run,s.key,s.result FROM task_steps s JOIN runs r ON r.id=s.run
+            WHERE s.task=? AND s.status='delivered' AND s.run!=?
+              AND r.session IN ({ScopeResolver.VISIBLE_SESSIONS})
+            ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 5""", (step['task'],run['id'],run['session']))
         related=[{'id':m['run']+':'+m['key'],'run':m['run'],'role':'task_result','content':m['result'][:4000], 'result_ref':{'run_id':m['run'],'step_key':m['key']}} for m in related]
         used=set()
         for m in related+list(reversed(recent)):
@@ -87,3 +128,23 @@ class ContextBuilder:
         if isolated:
             body['history'] = [entry for entry in body['history'] if entry['role'] == 'task_result']
         return body
+
+    def _source_steps(self, run, source_task):
+        store = self.repo.store
+        base = f"""SELECT s.run,s.key,s.result FROM task_steps s JOIN runs r ON r.id=s.run
+            WHERE s.task=? AND r.session IN ({ScopeResolver.VISIBLE_SESSIONS}) AND s.status='delivered' AND s.run!=?"""
+        params = (source_task, run['session'], run['id'])
+        handoff = store.query("SELECT payload FROM conversation_entries WHERE run=? AND state='planning_requested'",
+                             (run['id'],))
+        refs = (item['reference'] for item in json.loads(handoff[0]['payload'])['sources']) if handoff else ()
+        pinned = {}
+        for ref in refs:
+            if ref['kind'] == 'step' and ref['ref'] == source_task:
+                key = (ref['step']['run_id'], ref['step']['step_key'])
+                rows = store.query(base + ' AND s.run=? AND s.key=?', (*params, *key))
+                if rows:
+                    pinned[key] = rows[0]
+                if len(pinned) == 3:
+                    return list(pinned.values())
+        recent = store.query(base + ' ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 3', params)
+        return list((pinned | {(row['run'], row['key']): row for row in recent}).values())[:3]

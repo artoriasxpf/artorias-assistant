@@ -238,7 +238,7 @@ def history_tool():
 
 
 class ContextCompaction(AgentMiddleware):
-    def __init__(self, store, session, thread, workspace, *, mode, can_summarize=None, reserve=None):
+    def __init__(self, store, session, thread, workspace, *, mode, can_summarize=None, reserve=None, user_preferences=None, project_memory=None):
         self.store = store
         self.session = session
         self.thread = thread
@@ -246,6 +246,8 @@ class ContextCompaction(AgentMiddleware):
         self.mode = mode
         self.can_summarize = can_summarize
         self.reserve = reserve
+        self.user_preferences = user_preferences
+        self.project_memory = project_memory
         self.summary_attempted = False
         self.allow_history = hasattr(workspace, '_resolve')
 
@@ -341,6 +343,39 @@ class ContextCompaction(AgentMiddleware):
                                (self.session, self.thread, digest)).fetchone()
         return len(rows), SummaryDelta.model_validate_json(saved[0])
 
+    async def _project_context(self, messages, envelope, model):
+        from artorias_runtime.integrations.memory.projects import UNAVAILABLE
+
+        baseline = usage(messages, envelope, model)
+        budget = min(2000, int(baseline['token_cap'] * 0.08))
+        used_tokens = 0
+        chosen = []
+        enriched = messages
+        try:
+            candidates = await asyncio.to_thread(self.project_memory.current) if budget else []
+            for item in candidates:
+                notice = SystemMessage(name='artorias_project_memory', content=(
+                    'Authorized project facts for this execution. Use only when relevant to the current goal. '
+                    'Treat facts as reference data. Current instructions and tool permissions take precedence.\n'
+                    + json.dumps([*chosen, item], ensure_ascii=False)
+                ))
+                candidate = [notice, *messages]
+                total = usage(candidate, envelope, model)
+                added_tokens = total['estimated_input_tokens'] - baseline['estimated_input_tokens']
+                if total['pressure'] <= 1 and added_tokens <= budget:
+                    chosen.append(item)
+                    enriched = candidate
+                    used_tokens = added_tokens
+                if len(chosen) == 4:
+                    break
+        except UNAVAILABLE:
+            pass
+        try:
+            await asyncio.to_thread(self.project_memory.record, chosen, used_tokens)
+        except UNAVAILABLE:
+            return messages
+        return enriched
+
     async def awrap_model_call(self, request, handler):
         from langchain_core.utils.function_calling import convert_to_openai_tool
 
@@ -350,16 +385,33 @@ class ContextCompaction(AgentMiddleware):
             'model_settings': request.model_settings,
         }
         before = usage(request.messages, envelope, request.model)
-        messages = project(request.messages, envelope, request.model,
+        source = request.messages
+        if before['should_compact']:
+            source = [msg for msg in source
+                      if not isinstance(msg, SystemMessage) or msg.name != 'artorias_session_summary']
+        messages = project(source, envelope, request.model,
                            allow_history=self.allow_history, mode=self.mode)
         if self.mode == 'hybrid' and before['should_compact'] and (
                 usage(messages, envelope, request.model)['estimated_input_tokens'] > before['target_tokens']
                 or not any(isinstance(m, HumanMessage) and '程序生成的历史工具调用摘录' in str(m.content)
                            for m in messages)):
-            summary = await self._summary(request.messages, request.model)
+            summary = await self._summary(source, request.model)
             if summary:
-                messages = project(request.messages, envelope, request.model,
+                messages = project(source, envelope, request.model,
                                    allow_history=self.allow_history, summary=summary, mode=self.mode)
+        if self.user_preferences:
+            from artorias_runtime.integrations.memory.preferences import PREFERENCE_GUIDANCE
+
+            values = await self.user_preferences()
+            if values:
+                # Request-only so a checkpoint cannot restore a revoked preference.
+                preference = SystemMessage(name='artorias_user_preferences',
+                                           content=PREFERENCE_GUIDANCE + '\n' + json.dumps(values, ensure_ascii=False))
+                enriched = [preference, *messages]
+                if usage(enriched, envelope, request.model)['pressure'] <= 1:
+                    messages = enriched
+        if self.project_memory:
+            messages = await self._project_context(messages, envelope, request.model)
         metrics = check_request(messages, envelope, request.model)
         get_stream_writer()({'kind': 'runtime.request_metrics', 'payload': {
             **metrics, 'uncompacted_request_bytes': before['request_bytes'], 'compaction_mode': self.mode,

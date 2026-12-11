@@ -88,23 +88,23 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
-    { name = "artorias-search-service" },
+    { name = "artorias-memory-service" },
     { name = "httpx" },
     { name = "pytest" },
+]
+memory = [
+    { name = "artorias-memory-service" },
 ]
 postgres = [
     { name = "langgraph-checkpoint-postgres" },
     { name = "psycopg", extra = ["binary"] },
 ]
-search = [
-    { name = "artorias-search-service" },
-]
 
 [package.metadata]
 requires-dist = [
+    { name = "artorias-memory-service", marker = "extra == 'dev'", editable = "services/memory" },
+    { name = "artorias-memory-service", marker = "extra == 'memory'", editable = "services/memory" },
     { name = "cryptography", specifier = ">=42,<51" },
-    { name = "artorias-search-service", marker = "extra == 'dev'", directory = "services/search" },
-    { name = "artorias-search-service", marker = "extra == 'search'", directory = "services/search" },
     { name = "deepagents", specifier = "==0.7.35" },
     { name = "fastapi", specifier = "==0.141.1" },
     { name = "httpx", specifier = ">=0.27,<1" },
@@ -121,14 +121,15 @@ requires-dist = [
     { name = "uvicorn", specifier = "==0.52.1" },
     { name = "websockets", specifier = ">=15,<18" },
 ]
-provides-extras = ["postgres", "dev", "search"]
+provides-extras = ["postgres", "dev", "memory"]
 
 [[package]]
-name = "artorias-search-service"
+name = "artorias-memory-service"
 version = "0.1.0"
-source = { directory = "services/search" }
+source = { editable = "services/memory" }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "jieba" },
     { name = "pydantic" },
     { name = "uvicorn" },
@@ -137,13 +138,14 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = "==0.141.1" },
-    { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27,<1" },
+    { name = "httpx", specifier = ">=0.27,<1" },
     { name = "jieba", specifier = "==0.42.1" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2,<4" },
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "uvicorn", specifier = "==0.52.1" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["dev", "postgres"]
 
 [[package]]
 name = "bracex"

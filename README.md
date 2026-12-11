@@ -4,39 +4,39 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 ## 本机一键启动
 
-在仓库根目录运行 `uv run --locked --extra search artorias-assistant --search managed`，打开 http://127.0.0.1:8765。启动器管理独立 Search 子进程、端口及令牌，正常退出或收到 SIGTERM 后会回收该子进程。Search 索引默认保存在本机数据目录的 search/search.sqlite。已有独立 Search 时可选择 `--search external`。auto 模式在配置了 ARTORIAS_SEARCH_URL 时选择外部服务。
+在仓库根目录运行 `uv run --locked --extra memory artorias-assistant --memory managed`，打开 http://127.0.0.1:8765。启动器管理独立 Memory 子进程、端口及令牌，正常退出或收到 SIGTERM 后会回收该子进程。Search 索引默认保存在本机数据目录的 search/search.sqlite。已有独立 Memory 时可选择 `--memory external`。auto 模式在配置了 `ARTORIAS_MEMORY_URL` 时选择外部服务。
 
 云端同机双 Runtime、设备连接方式与验收命令见[拆分部署手册](deploy/cloud/README.md)。
 
-## 使用外部 Search 启动
+## 使用外部 Memory 启动
 
-本地开发需要 Python 3.11+ 和 uv。默认以两个进程运行 Assistant 和 Search Service。
+本地开发需要 Python 3.11+ 和 uv。默认以两个进程运行 Assistant 和 Memory Service。
 
-1. 在仓库根目录创建配置文件并生成 Search 令牌。
+1. 在仓库根目录创建配置文件并生成 Memory 令牌。
 
    ```bash
    test -f .env || cp .env.example .env
    openssl rand -hex 32
    ```
 
-   编辑 `.env`。默认示例使用 DeepSeek，填入 `DEEPSEEK_API_KEY`，并把生成的随机值填入 `ARTORIAS_SEARCH_TOKEN`。切换模型供应商时同时填写对应的模型 ID 和密钥。
+   编辑 `.env`。默认示例使用 DeepSeek，填入 `DEEPSEEK_API_KEY`。使用外部 Memory 或 Compose 时，将共享随机令牌填入 `ARTORIAS_MEMORY_TOKEN`。切换模型供应商时同时填写对应的模型 ID 和密钥。
 
-2. 在终端一启动 Search Service。
+2. 在终端一启动 Memory Service。
 
    ```bash
-   cd services/search
-   uv run --locked --env-file ../../.env artorias-search --host 127.0.0.1 --port 8766
+   cd services/memory
+   uv run --locked --env-file ../../.env artorias-memory --host 127.0.0.1 --port 8766
    ```
 
 3. 在另一个终端回到仓库根目录，启动 Assistant。
 
    ```bash
-   uv run --locked --env-file .env artorias-assistant
+   uv run --locked --env-file .env artorias-assistant --memory external
    ```
 
-打开 [Assistant](http://127.0.0.1:8765)。Search 提供 [Admin 调试台](http://127.0.0.1:8766/admin)，输入相同的令牌可运行就绪检查。两个启动命令都使用锁文件，首次运行时 uv 会安装对应项目的依赖。默认监听回环地址，本地令牌和 Host/Origin 校验面向本机访问。
+打开 [Assistant](http://127.0.0.1:8765)。Memory 提供 [Admin 调试台](http://127.0.0.1:8766/admin)，输入相同的令牌可运行就绪检查。两个启动命令都使用锁文件，首次运行时 uv 会安装对应项目的依赖。默认监听回环地址，本地令牌和 Host/Origin 校验面向本机访问。
 
-如需单进程开发，在 `.env` 设置 `ARTORIAS_SEARCH_MODE=embedded`，再从根目录运行 `uv run --locked --extra search --env-file .env artorias-assistant`。使用仓库的 Compose 启动时，从根目录运行 `docker compose --env-file .env up --build -d`。Compose 使用独立 Search 容器和数据卷，默认通过 `http://search:8766` 连通两个服务。只有 Compose 文件显式传入的变量才会进入容器，调优项或 Runner 设置需要添加到对应服务的 `environment`。 [Search Service 说明](services/search/README.md) · [部署设计](docs/design/search_service_deployment.md)
+如需单进程开发，在 `.env` 设置 `ARTORIAS_MEMORY_MODE=embedded`，再从根目录运行 `uv run --locked --extra memory --env-file .env artorias-assistant`。使用仓库的 Compose 启动时，从根目录运行 `docker compose --env-file .env up --build -d`。Compose 使用独立 Memory 容器和数据卷，默认通过 `http://memory:8766` 连通两个服务。只有 Compose 文件显式传入的变量才会进入容器，调优项或 Runner 设置需要添加到对应服务的 `environment`。 [Memory Service 说明](services/memory/README.md) · [部署设计](docs/design/search_service_deployment.md)
 
 ## 当前能力
 
@@ -57,7 +57,7 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 | `src/artorias_device/` | 工作区文件、变更日志、Blob 和沙箱执行 |
 | `src/artorias_shared/` | 工作区和执行协议、共享类型 |
 | `src/artorias_web/` | 网页静态资源 |
-| `services/search/` | 独立分词、关键词检索、索引同步 API 和测试 |
+| `services/memory/` | 独立分词、关键词检索、索引同步 API 和测试 |
 | `docs/` | 产品、架构、设计、事件参考和发布说明 |
 
 ## 配置参考
@@ -82,15 +82,15 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 | 配置 | 作用与默认值 |
 |---|---|
 | `ARTORIAS_DATA` | Assistant 数据目录，默认 `./data`。本地 CLI 可用 `--data` 覆盖 |
-| `ARTORIAS_PORT` | 本地 Assistant CLI 端口，默认 `8765`，可用 `--port` 覆盖。Search 和 `artorias-server` 各自使用启动参数 |
+| `ARTORIAS_PORT` | 本地 Assistant CLI 端口，默认 `8765`，可用 `--port` 覆盖。Memory 和 `artorias-server` 各自使用启动参数 |
 | `ARTORIAS_WORKSPACE` | 可选。默认本地工作区的现有绝对路径。未配置时使用数据目录下的 `workspaces/default`，已保存的绑定继续生效 |
 | `ARTORIAS_DEVICE_ID` | 可选。首次初始化时设定设备标识。已有数据库使用已保存的标识 |
-| `ARTORIAS_SEARCH_MODE` | 默认 `remote`，也支持需要 `search` extra 的 `embedded` |
-| `ARTORIAS_SEARCH_URL` | Assistant 的独立 Search 地址，默认 `http://127.0.0.1:8766` |
-| `ARTORIAS_SEARCH_TOKEN` | 独立 Search 的共享令牌。Assistant、Search 进程及 Admin 请求使用同一值 |
-| `ARTORIAS_SEARCH_TIMEOUT` | Assistant 请求 Search 的超时秒数，默认 `3` |
-| `ARTORIAS_SEARCH_DB` | Search Service 独立索引库，默认 `search-data/search.sqlite`，相对于 Search 的启动目录 |
-| `ARTORIAS_SEARCH_COLLECTIONS` | Search Service 允许的索引集合，默认 `tasks`，多个集合用逗号分隔 |
+| `ARTORIAS_MEMORY_MODE` | 默认 `remote`，也支持需要 `memory` extra 的 `embedded` |
+| `ARTORIAS_MEMORY_URL` | Assistant 的独立 Memory 地址，默认 `http://127.0.0.1:8766` |
+| `ARTORIAS_MEMORY_TOKEN` | 独立 Memory 的共享令牌。Runtime、Memory 服务及 Admin 请求使用同一值 |
+| `ARTORIAS_MEMORY_TIMEOUT` | Assistant 请求 Memory 的超时秒数，默认 `3` |
+| `ARTORIAS_MEMORY_INDEX_DB` | Memory Service 独立索引库，默认 `search-data/search.sqlite`，相对于 Memory 的启动目录 |
+| `ARTORIAS_MEMORY_INDEX_COLLECTIONS` | Memory Service 允许的索引集合，默认 `tasks`，多个集合用逗号分隔 |
 
 ### 调度与模型上下文
 
@@ -122,10 +122,10 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 ## 数据、排障和测试
 
-- Assistant 的 `app.sqlite` 保存业务数据和事件，`checkpoints.sqlite` 保存引擎状态，`blobs/` 和 `cloud/blobs/` 保存文件版本，`workspace-runner/` 保存就地执行的 job 与日志，`executions/` 由历史暂存执行服务使用。独立 Search 的 SQLite 是索引库。[事件清单](docs/reference/event_catalog.md)
-- Search 连接失败时核对监听端口和 `ARTORIAS_SEARCH_URL`，HTTP 401 时核对双方令牌。模型请求失败时核对供应商、模型 ID、密钥、地址及模型元数据。脚本失败时先查看执行阶段、退出码、日志和审批状态。
+- Assistant 的 `app.sqlite` 保存业务数据和事件，`checkpoints.sqlite` 保存引擎状态，`blobs/` 和 `cloud/blobs/` 保存文件版本，`workspace-runner/` 保存就地执行的 job 与日志，`executions/` 由历史暂存执行服务使用。独立 Memory 的 SQLite 是索引库。[事件清单](docs/reference/event_catalog.md)
+- Memory 连接失败时核对监听端口和 `ARTORIAS_MEMORY_URL`，HTTP 401 时核对双方令牌。模型请求失败时核对供应商、模型 ID、密钥、地址及模型元数据。脚本失败时先查看执行阶段、退出码、日志和审批状态。
 - `project_read` 续页时把上一页的 `next_offset` 和 `version` 分别传给 `offset` 和 `expected_version`。内容版本变化后从首页重新读取。
-- 本地数据库及 Blob 清理前，先停止服务并按需备份。运行 `uv run --locked python scripts/reset_local_data.py` 预览，再加 `--apply` 执行清理。清理范围包括业务库、检查点和两组 Blob。真实工作区文件、执行目录以及独立 Search 数据库需分别管理。
+- 本地数据库及 Blob 清理前，先停止服务并按需备份。运行 `uv run --locked python scripts/reset_local_data.py` 预览，再加 `--apply` 执行清理。清理范围包括业务库、检查点和两组 Blob。真实工作区文件、执行目录以及独立 Memory 数据库需分别管理。
 
 在仓库根目录运行 Assistant 测试。
 
@@ -133,13 +133,13 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 uv run --locked --extra dev pytest -q
 ```
 
-在 `services/search/` 运行同一命令可测试独立 Search。可选真实 macOS Seatbelt 测试使用 `uv run --locked --extra dev pytest tests/test_workspace_runner.py::test_seatbelt_runner_executes_when_available -q`，需要当前环境允许应用 `sandbox-exec`。
+在 `services/memory/` 运行同一命令可测试独立 Memory。可选真实 macOS Seatbelt 测试使用 `uv run --locked --extra dev pytest tests/test_workspace_runner.py::test_seatbelt_runner_executes_when_available -q`，需要当前环境允许应用 `sandbox-exec`。
 
 进一步阅读可参考 [本机架构](docs/architecture/local_deepagents_architecture.md)、[云端架构](docs/architecture/cloud_runtime_architecture.md) 和 [权限设计](docs/design/permissions.md)。历史变更见 [Changelog](CHANGELOG.md)，版本说明见 [docs/releases](docs/releases/)。
 
 ### 在一台机器上分别启动 API 和 Runtime
 
-此配置用于服务拆分联调。两个进程使用相同的本机数据目录，启动一个 Runtime。先按现有说明启动 Search 并配置 Runner 路由，再在两个终端加载同一份配置。将随机服务凭证写入本机 .env 的 ARTORIAS_RUNTIME_TOKEN，长度至少 32 位。它仅用于两个服务之间的调用。
+此配置用于服务拆分联调。两个进程使用相同的本机数据目录，启动一个 Runtime。先按现有说明启动 Memory 并配置 Runner 路由，再在两个终端加载同一份配置。将随机服务凭证写入本机 .env 的 ARTORIAS_RUNTIME_TOKEN，长度至少 32 位。它仅用于两个服务之间的调用。
 
 ```bash
 # 终端 1
@@ -164,4 +164,4 @@ uv run artorias-server --factory artorias_cloud_app.api:create_app --port 18765
 
 ### 跨宿主机 Runtime
 
-安装 PostgreSQL 依赖，并为所有 Runtime 和 Gateway 配置同一个 `ARTORIAS_POSTGRES_DSN`。首次启动会在 PostgreSQL 的 `artorias_runtime` schema 中初始化业务表，Checkpoint 表随首次执行创建。使用独立 Search，设置 `ARTORIAS_RUNTIME_LEASED=1` 和多用户身份配置。详细说明见[部署手册](deploy/cloud/README.md)。
+安装 PostgreSQL 依赖，并为所有 Runtime 和 Gateway 配置同一个 `ARTORIAS_POSTGRES_DSN`。首次启动会在 PostgreSQL 的 `artorias_runtime` schema 中初始化业务表，Checkpoint 表随首次执行创建。使用独立 Memory，设置 `ARTORIAS_RUNTIME_LEASED=1` 和多用户身份配置。详细说明见[部署手册](deploy/cloud/README.md)。

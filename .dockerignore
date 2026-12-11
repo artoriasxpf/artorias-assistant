@@ -4,6 +4,6 @@
 !src/
 !src/**
 !services/
-!services/search/
-!services/search/pyproject.toml
+!services/memory/
+!services/memory/pyproject.toml
 **/__pycache__/
