@@ -104,13 +104,12 @@ class Connection:
 
 
 class PostgresStore(Store):
-    def __init__(self, dsn, path, *, schema=SCHEMA, seed_provider_keys=True):
+    def __init__(self, dsn, path, *, schema=SCHEMA):
         if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
             raise ValueError("Invalid runtime schema")
         self.schema = schema
         self.dsn = dsn
         self.path = str(path)  # Local artifact directory used by the runtime and workspace catalog.
-        self.seed_provider_keys = seed_provider_keys
         with self.connect() as conn:
             conn.execute('SELECT pg_advisory_xact_lock(%s,%s)', (LOCK_NAMESPACE, WRITE_LOCK))
             conn.execute(f'CREATE SCHEMA IF NOT EXISTS {self.schema}')

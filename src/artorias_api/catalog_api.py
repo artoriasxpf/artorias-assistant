@@ -1,12 +1,12 @@
 """Authenticated model management routes. Credentials never leave the provider store."""
 import json
-import os
 import sqlite3
 from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, HttpUrl, model_validator
+from artorias_runtime.model_provider.settings import default_local_model
 
 
 class ModelForm(BaseModel):
@@ -153,12 +153,9 @@ def catalog_router(store):
         rows = store.query('SELECT selected_model,reasoning_level FROM sessions WHERE id=?', (sid,))
         if not rows:
             raise HTTPException(404, '会话不存在')
-        default_name = os.getenv('ARTORIAS_MODEL', '').strip()
-        default_provider = os.getenv('ARTORIAS_MODEL_PROVIDER', 'openai').strip().lower()
-        defaults = store.query('SELECT model_id FROM model_metadata WHERE provider=? AND model=?',
-                               (default_provider, default_name))
-        return {**rows[0], 'default_model': defaults[0]['model_id'] if defaults else None,
-                'default_name': default_name}
+        default = default_local_model(store) or {}
+        return {**rows[0], 'default_model': default.get('model_id'),
+                'default_name': default.get('model')}
 
     @router.post('/sessions/{sid}/model')
     def select(sid:str, body:Selection):

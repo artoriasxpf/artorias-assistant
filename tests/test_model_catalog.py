@@ -35,6 +35,9 @@ def test_selected_protocol_and_atomic_provider_crud(tmp_path, protocol):
         assert (selection['selected_model'], selection['reasoning_level']) == (mid, 'high')
         other = client.get('/api/sessions/'+store.session()+'/model',headers=headers).json()
         assert other['selected_model'] is None and other['reasoning_level'] is None
+        assert other['default_model'] == mid and other['default_name'] == form['model']
+        default_model = create_model(store=store)
+        assert default_model._protocol == protocol
         model = create_model(store=store,session=sid)
         assert post('sessions/'+sid+'/model',dict(model_id=mid,reasoning_level=None)).is_success
         messages = [HumanMessage(content='plan')]

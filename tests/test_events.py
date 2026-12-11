@@ -38,7 +38,6 @@ def test_tool_failure_returns_error_result(tmp_path, monkeypatch):
         AIMessage(content='', tool_calls=[{'name':'project_read','args':{'path':'missing.txt'},'id':'call_err','type':'tool_call'}]),
         AIMessage(content='文件不存在，已按错误处理'),
     ])
-    monkeypatch.setenv('ARTORIAS_MODEL', 'fake')
     monkeypatch.setattr(rt, 'create_model', lambda **_: FakeModel(disable_streaming=True, messages=replies))
     db = Store(tmp_path/'app.sqlite')
     sid = db.session(); db.submit(sid, '读文件', 'k'); run = db.claim()

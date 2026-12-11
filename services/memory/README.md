@@ -106,7 +106,7 @@ uv run --locked --extra dev pytest
 
 ### 新会话真实模型验证（F）
 
-配置 `ARTORIAS_MODEL_PROVIDER`、`ARTORIAS_MODEL` 和对应供应商的 API key。项目现有模型目录需要能识别该模型。使用项目已安装的测试环境运行：
+在本地应用的「设置 → 模型设置」配置可用的 Provider 和模型。在仓库根目录运行以下命令。模型来自 `ARTORIAS_DATA`（默认 `./data`）下的本地模型目录。
 
 ```bash
 ARTORIAS_TEST_REAL_MEMORY=1 uv run --extra dev pytest -q -s \

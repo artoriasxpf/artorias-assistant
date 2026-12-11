@@ -1,9 +1,5 @@
 name: artorias-split
 
-x-provider-urls: &provider-urls
-  DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
-  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
-  ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.anthropic.com}
 x-process: &process
   build:
     context: ../..
@@ -14,15 +10,14 @@ x-process: &process
 x-runtime: &runtime
   <<: *process
   environment:
-    <<: *provider-urls
     ARTORIAS_DATA: /state
     ARTORIAS_RUNTIME_TOKEN: ${ARTORIAS_RUNTIME_TOKEN:?}
     ARTORIAS_GATEWAY_RUNTIME_TOKEN: ${ARTORIAS_GATEWAY_RUNTIME_TOKEN:?}
     ARTORIAS_GATEWAY_URL: ${ARTORIAS_GATEWAY_URL:-http://127.0.0.1:18769}
     ARTORIAS_CLOUD_REGISTRATION: "1"
     ARTORIAS_PROVIDER_VAULT_SECRET: ${ARTORIAS_PROVIDER_VAULT_SECRET:-}
-    ARTORIAS_RUNTIME_LEASED: ${ARTORIAS_RUNTIME_LEASED:-1}
-    ARTORIAS_MEMORY_MODE: ${ARTORIAS_MEMORY_MODE:-remote}
+    ARTORIAS_RUNTIME_LEASED: "1"
+    ARTORIAS_MEMORY_MODE: remote
     ARTORIAS_MEMORY_URL: ${ARTORIAS_MEMORY_URL:-http://127.0.0.1:18766}
     ARTORIAS_MEMORY_ENABLED: ${ARTORIAS_MEMORY_ENABLED:-0}
     ARTORIAS_MEMORY_TOKEN: ${ARTORIAS_MEMORY_TOKEN:-}
@@ -90,7 +85,6 @@ services:
     <<: *process
     command: [artorias-server, --factory, artorias_cloud_app.api:create_app, --port, "18765"]
     environment:
-      <<: *provider-urls
       ARTORIAS_DATA: /state
       ARTORIAS_CLOUD_REGISTRATION: "1"
       ARTORIAS_PROVIDER_VAULT_SECRET: ${ARTORIAS_PROVIDER_VAULT_SECRET:-}
@@ -105,7 +99,6 @@ services:
     <<: *process
     command: [artorias-server, --factory, artorias_cloud_app.gateway:create_app, --port, "18769"]
     environment:
-      <<: *provider-urls
       ARTORIAS_DATA: /state
       ARTORIAS_CLOUD_REGISTRATION: "1"
       ARTORIAS_GATEWAY_RUNTIME_TOKEN: ${ARTORIAS_GATEWAY_RUNTIME_TOKEN:?}

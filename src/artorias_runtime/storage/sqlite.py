@@ -24,9 +24,8 @@ class StoreConnection(sqlite3.Connection):
 
 
 class Store:
-    def __init__(self, path, *, seed_provider_keys=True):
+    def __init__(self, path):
         self.path = str(path)
-        self.seed_provider_keys = seed_provider_keys
         self._schema_version = None
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             if db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
@@ -66,7 +65,7 @@ class Store:
             c.executescript((Path(__file__).parents[1]/"work"/"schema.sql").read_text())
         with self.tx() as c:
             rename_business_tasks(c)
-            initialize_model_metadata(c, seed_provider_keys=self.seed_provider_keys)
+            initialize_model_metadata(c)
             initialize_devices(c)
             memory_sources.migrate(c)
 

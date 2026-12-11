@@ -58,7 +58,7 @@ class StreamingToolModel(FakeModel):
 def test_real_deepagents_tool_loop(tmp_path,monkeypatch):
     import artorias_runtime.agent.service as rt
     model=StreamingToolModel(messages=iter([AIMessage(content='',tool_calls=[{'name':'project_write','args':{'path':'hello.py','content':'print(42)'},'id':'call_1','type':'tool_call'}]),AIMessage(content='文件已生成')]))
-    monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda **_: model)
+    monkeypatch.setattr(rt,'create_model',lambda **_: model)
     db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'写代码','k');run=db.claim()
     async def execute():return [e async for e in DeepAgentRuntime(tmp_path,db).execute(run)]
     events=asyncio.run(execute())
@@ -132,7 +132,7 @@ def test_approval_reject_resume(tmp_path,monkeypatch):
     import artorias_runtime.agent.service as rt
     replies=iter([AIMessage(content='',tool_calls=[{'name':'run_python','args':{'path':'x.py'},'id':'code1','type':'tool_call'}]),AIMessage(content='已取消运行')])
     model=FakeModel(disable_streaming=True,messages=replies)
-    monkeypatch.setenv('ARTORIAS_MODEL','fake');monkeypatch.setattr(rt,'create_model',lambda **_: model)
+    monkeypatch.setattr(rt,'create_model',lambda **_: model)
     db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'运行','k');run=db.claim()
     from functools import partial
     from artorias_local_app.bootstrap import create_workspace
@@ -259,7 +259,7 @@ def test_exhausted_finish_repairs_preserve_pending_and_summary(tmp_path):
     assert sum(request["stage"] == "step_repair" for request in repairs) == 2
 
 
-def test_finish_step_logs_each_failed_json_repair(tmp_path, monkeypatch):
+def test_finish_step_logs_each_failed_json_repair(tmp_path):
     from artorias_runtime.scheduler.service import Scheduler
     from artorias_runtime.tasks.executor import TaskRuntime
     from artorias_runtime.tasks.models import Plan
@@ -267,7 +267,6 @@ def test_finish_step_logs_each_failed_json_repair(tmp_path, monkeypatch):
     class FakeJSONModel(FakeModel):
         structured_output_mode: str = "json_object"
 
-    monkeypatch.setenv("ARTORIAS_STRUCTURED_OUTPUT_MODE", "auto")
     malformed = '{"final_text": "' + 'a' * 2000
     model = FakeJSONModel(disable_streaming=True, messages=iter([
         AIMessage(content="仅回复了正文"),

@@ -25,7 +25,7 @@ docker compose --env-file .env config --quiet
 docker compose --env-file .env up --build -d
 ```
 
-模板集中列出了服务地址、存储挂载、数据库连接、调度、上下文和 Provider 地址。默认启用自助注册、租约调度和独立 Memory。两个 Runtime 共享 SQLite 时需要保留租约调度。切换 PostgreSQL 使用下文的 Compose 覆盖文件。
+模板集中列出了服务地址、存储挂载、数据库连接、调度、上下文和 Provider 地址。Cloud Compose 固定启用自助注册和租约调度，并通过 HTTP 访问独立 Memory。切换 PostgreSQL 使用下文的 Compose 覆盖文件。
 
 默认部署使用网页注册账户，用户在 Mac 上配对后发布工作空间。使用本机 SSH 转发或者在虚拟机配置 HTTPS 入口，浏览器才能从虚拟机外访问 API，设备才能连接 Gateway。首次配置个人模型凭证在服务启动之后进行。
 
@@ -53,7 +53,7 @@ Mac 上的 `cloud-device` 保存设备凭证、Workspace ID 到本机绝对路�
 
 ## 模型目录与凭证
 
-- 首次初始化数据库会创建 `model_provider` 和 `model_metadata`，并预置 DeepSeek 及其模型元数据。API、Runtime 和 Gateway 使用同一个数据库，`.env` 中的 Provider Base URL 仅在该 Provider 首次写入目录时生效。
+- 首次初始化数据库会创建 `model_provider` 和 `model_metadata`，并预置 DeepSeek 的官方 Base URL 和模型元数据。API、Runtime 和 Gateway 使用同一个数据库。厂商地址和个人 API Key 均从数据库读取。
 - 用户在服务启动后注册或登录，在云端网页的「设置 → 模型设置」保存个人 Provider API Key。凭证密文存入 `user_model_credentials`。云端模型调用只读取会话所属账户的个人凭证。
 - 管理员可在服务运行期间通过受控数据库运维更新 `model_provider`、`model_metadata`。云端网页目前只开放个人凭证设置。`model_metadata.model` 是厂商 API 模型名，`model_id` 是会话选择用的内部 ID。还需填写请求协议、上下文窗口、输出上限和结构化能力。新请求从数据库读取目录，修改后刷新页面即可看到符合条件的模型。
 

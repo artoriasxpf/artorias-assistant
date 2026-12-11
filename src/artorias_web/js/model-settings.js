@@ -45,12 +45,13 @@ function findModel(id) {
   return providers.flatMap(p => p.models).find(m => m.model_id === id);
 }
 function canSelect(provider, model) {
-  return !isCloud() || (provider.configured && model.context_window_tokens && model.max_output_tokens
-    && ['json_object', 'json_schema'].includes(model.body_mode));
+  const configured = isCloud() ? provider.configured : provider.masked_key;
+  return configured && provider.base_url && model.context_window_tokens && model.max_output_tokens
+    && (!isCloud() || ['json_object', 'json_schema'].includes(model.body_mode));
 }
 function renderSelection() {
-  const active = findModel(selection.selected_model) || findModel(selection.default_model);
-  if (isCloud() && !active) {
+  const active = findModel(selection.selected_model || selection.default_model);
+  if (!active) {
     $('sessionModelButton').textContent = '配置会话模型';
     return;
   }
@@ -74,7 +75,7 @@ $('sessionModelButton').onclick = guarded(async () => {
   const id = session;
   await loadSessionModels(id);
   if (id !== session) return;
-  if (isCloud() && !providers.some(p => p.models.some(m => canSelect(p, m)))) {
+  if (!providers.some(p => p.models.some(m => canSelect(p, m)))) {
     await openPage('models');
     return;
   }
@@ -269,7 +270,8 @@ pf.onsubmit=guarded(async()=>{
   if (!provider) data.models=staged;
   const saved=await api(provider?'providers/'+provider.id:'providers',data);
   if(saved.id) expanded.add(saved.id);
-  $('providerDialog').close(); await refresh();
+  $('providerDialog').close();
+  if (session) await loadSessionModels(session); else await refresh();
 });
 function choices(selected) {
   const group=$('effortChoices');
@@ -305,7 +307,7 @@ mf.onsubmit=guarded(async()=>{
     $('draftList').replaceChildren(modelTable(staged));
   } else {
     await api(currentModel?'models/'+currentModel.model_id:'providers/'+provider.id+'/models',m);
-    await refresh();
+    if (session) await loadSessionModels(session); else await refresh();
   }
   $('modelDialog').close();
 });

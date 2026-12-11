@@ -2,6 +2,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -405,10 +406,11 @@ def test_preference_conflicts_and_delayed_source(deployment):
 @pytest.mark.skipif(os.getenv('ARTORIAS_TEST_REAL_MEMORY') != '1', reason='configured provider opt-in required')
 def test_real_model_summarizes_new_session(deployment, monkeypatch):
     from artorias_runtime.model_provider.factory import create_model
-    from artorias_runtime.model_provider.settings import ModelSettings
     from artorias_runtime.model_provider.tokens import count_input_tokens
 
-    settings = ModelSettings.from_env()
+    catalog_path = Path(os.getenv('ARTORIAS_DATA') or './data') / 'app.sqlite'
+    assert catalog_path.is_file(), 'Configure a provider in local Model Settings before running this test'
+    model = create_model(store=Store(catalog_path))
     store, client, _ = deployment
     session = store.session()
     fact = 'WILLOW-1729'
@@ -424,8 +426,7 @@ def test_real_model_summarizes_new_session(deployment, monkeypatch):
     relay = MemoryRelay(store, client)
     while relay.relay_once():
         pass
-    assert asyncio.run(run_worker(deployment, monkeypatch,
-                                  model=lambda session: create_model(settings, store=store, session=session)))
+    assert asyncio.run(run_worker(deployment, monkeypatch, model=lambda session: model))
     run = submit(store, session, 'continue')
     messages = store.query('SELECT id,role,content FROM messages WHERE session=? AND run=?',
                            (session, covered['id']))

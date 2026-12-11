@@ -26,13 +26,18 @@ def test_real_constructor(provider,module,cls,monkeypatch,tmp_path):
     assert isinstance(model,getattr(importlib.import_module(module),cls))
     assert hasattr(model,'bind_tools')
 
-def test_env_isolation(monkeypatch):
-    monkeypatch.setenv('ARTORIAS_MODEL_PROVIDER','deepseek');monkeypatch.setenv('ARTORIAS_MODEL','test')
-    monkeypatch.delenv('DEEPSEEK_API_KEY',raising=False);monkeypatch.setenv('OPENAI_API_KEY','wrong-provider')
-    with pytest.raises(ValueError,match='DEEPSEEK_API_KEY'):ModelSettings.from_env()
-    monkeypatch.setenv('DEEPSEEK_API_KEY','secret');config=ModelSettings.from_env()
-    assert config.api_key=='secret' and 'secret' not in repr(config)
-    assert config.base_url=='https://api.deepseek.com'
+def test_legacy_environment_does_not_seed_or_select_a_model(monkeypatch, tmp_path):
+    monkeypatch.setenv('ARTORIAS_MODEL_PROVIDER', 'deepseek')
+    monkeypatch.setenv('ARTORIAS_MODEL', 'deepseek-v4-pro')
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'legacy-key')
+    monkeypatch.setenv('DEEPSEEK_BASE_URL', 'https://legacy.example.test')
+
+    store = Store(tmp_path / 'models.sqlite')
+    assert store.query("SELECT base_url,api_key FROM model_provider WHERE id='deepseek'") == [
+        {'base_url': 'https://api.deepseek.com', 'api_key': ''},
+    ]
+    with pytest.raises(ValueError, match='模型设置'):
+        create_model(store=store, session=store.session())
 
 def test_anthropic_blocks():
     assert text_content([{'type':'thinking','thinking':'private'},{'type':'text','text':'hello'},{'type':'text','text':' world'}])=='hello world'
@@ -153,7 +158,6 @@ def test_structured_provider_wire_payload(monkeypatch, tmp_path, provider, name,
     from artorias_runtime.tasks.models import Plan
     from artorias_runtime.tools.schemas.step import FinishStep
 
-    monkeypatch.delenv('ARTORIAS_STRUCTURED_OUTPUT_MODE', raising=False)
     endpoints = {'openai': 'https://api.openai.com/v1', 'anthropic': 'https://api.anthropic.com',
                  'deepseek': 'https://api.deepseek.com'}
     model = provider_fixture(ModelSettings(provider, model_name, 'offline-key', endpoints[provider]), tmp_path)

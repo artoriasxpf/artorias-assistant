@@ -30,12 +30,11 @@ def registration_enabled():
 
 
 def open_cloud_store(path):
-    seed_provider_keys = not registration_enabled()
     if dsn := os.getenv('ARTORIAS_POSTGRES_DSN'):
         from artorias_runtime.storage.postgres.store import PostgresStore
-        return PostgresStore(dsn, path, seed_provider_keys=seed_provider_keys)
+        return PostgresStore(dsn, path)
     from artorias_runtime.storage.sqlite import Store
-    return Store(path, seed_provider_keys=seed_provider_keys)
+    return Store(path)
 
 
 def cloud_accounts(store):

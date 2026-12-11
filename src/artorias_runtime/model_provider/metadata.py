@@ -1,6 +1,5 @@
 """SQLite catalog of limits and capabilities for selectable provider models."""
 import json
-import os
 from dataclasses import dataclass, field
 
 
@@ -13,16 +12,15 @@ class ModelMetadata:
     capabilities: dict = field(default_factory=dict)
 
 
-def ensure_provider(db, provider, *, seed_api_key=True):
+def ensure_provider(db, provider):
     urls = {'deepseek': 'https://api.deepseek.com', 'openai': 'https://api.openai.com/v1',
             'anthropic': 'https://api.anthropic.com'}
     db.execute("""INSERT INTO model_provider(id,name,base_url,api_key) VALUES(?,?,?,?)
                   ON CONFLICT(id) DO NOTHING""", (
-        provider, provider, os.getenv(provider.upper()+'_BASE_URL') or urls.get(provider, ''),
-        os.getenv(provider.upper()+'_API_KEY', '') if seed_api_key else ''))
+        provider, provider, urls.get(provider, ''), ''))
 
 
-def initialize_model_metadata(db, *, seed_provider_keys=True):
+def initialize_model_metadata(db):
     db.execute("""
         CREATE TABLE IF NOT EXISTS model_metadata (
             provider TEXT NOT NULL,
@@ -67,7 +65,7 @@ def initialize_model_metadata(db, *, seed_provider_keys=True):
                    "supports_reasoning INTEGER DEFAULT 0"):
         db.execute('ALTER TABLE model_metadata ADD COLUMN ' + column)
     for provider, in db.execute('SELECT DISTINCT provider FROM model_metadata').fetchall():
-        ensure_provider(db, provider, seed_api_key=seed_provider_keys)
+        ensure_provider(db, provider)
     db.execute("""UPDATE model_metadata SET provider_id=provider, model_id=lower(hex(randomblob(16))),
         protocol=CASE provider WHEN 'anthropic' THEN 'anthropic_messages' ELSE 'chat_completions' END,
         body_mode=CASE provider WHEN 'deepseek' THEN 'json_object' ELSE 'json_schema' END,
@@ -100,7 +98,7 @@ class ModelMetadataRepository:
     def upsert(self, metadata: ModelMetadata):
         provider = metadata.provider.strip().lower()
         with self.store.tx() as db:
-            ensure_provider(db, provider, seed_api_key=self.store.seed_provider_keys)
+            ensure_provider(db, provider)
             db.execute("""
                 INSERT INTO model_metadata
                     (provider, model, context_window_tokens, max_output_tokens, capabilities_json,

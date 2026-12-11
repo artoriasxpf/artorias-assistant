@@ -19,7 +19,7 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
    openssl rand -hex 32
    ```
 
-   编辑 `.env`。默认示例使用 DeepSeek，填入 `DEEPSEEK_API_KEY`。使用外部 Memory 或 Compose 时，将共享随机令牌填入 `ARTORIAS_MEMORY_TOKEN`。切换模型供应商时同时填写对应的模型 ID 和密钥。
+   使用外部 Memory 或 Compose 时，在 `.env` 的 `ARTORIAS_MEMORY_TOKEN` 填入共享随机令牌。
 
 2. 在终端一启动 Memory Service。
 
@@ -62,18 +62,11 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 ## 配置参考
 
-[.env.example](.env.example) 按运行场景分组。下表的默认值以源码为准，模板为便于启动预选 DeepSeek。
+[.env.example](.env.example) 按运行场景分组。下表的默认值以源码为准。
 
 ### 模型与结构化输出
 
-| 配置 | 作用与默认值 |
-|---|---|
-| `ARTORIAS_MODEL_PROVIDER` | 选择 `deepseek`、`openai` 或 `anthropic`，源码默认 `openai` |
-| `ARTORIAS_MODEL` | 必填。填写账号可用且支持工具调用的模型 ID |
-| `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY` | 只需填写所选供应商的密钥 |
-| `DEEPSEEK_BASE_URL`、`OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL` | 可选。对应默认地址为 `https://api.deepseek.com`、`https://api.openai.com/v1`、`https://api.anthropic.com` |
-
-打开侧栏齿轮的「模型设置」可管理 Provider、接口地址、API Key 及模型能力。密钥保存在本地运行服务的 SQLite 数据库中，管理 API 只返回掩码。会话顶部可选择模型和推理档位，下一次 agent loop 启动时生效。模型的正文结构化能力用于规划和参数修复，工具 strict 能力用于三个提交工具。
+首次发送消息前，打开侧栏齿轮的「模型设置」，填写 Provider 的 Base URL 和 API Key，并确认其模型配置。本地密钥保存在 SQLite，管理 API 只返回掩码。未指定模型的本地会话按 Provider 名称和模型名称使用第一个可用模型。可在输入框下方选择本会话的模型和推理档位，设置从下一次 agent loop 开始生效。模型的正文结构化能力用于规划和参数修复，工具 strict 能力用于三个提交工具。
 
 模型的上下文窗口和输出上限从 `app.sqlite` 的 `model_metadata` 读取。DeepSeek Flash、V4 Pro 和旧 Flash 别名已内置。选择其他模型前，按实际 API 模型 ID 登记 `context_window_tokens` 和 `max_output_tokens`。[模型元数据与上下文预算](docs/design/context_compaction.md) · [结构化输出](docs/design/structured_model_output.md)
 

@@ -20,7 +20,7 @@ from artorias_runtime.work import repository as work
 def store(request, tmp_path):
     path = tmp_path/'app.sqlite'
     if request.param == 'sqlite':
-        yield Store(path, seed_provider_keys=False)
+        yield Store(path)
         return
 
     dsn = os.getenv('ARTORIAS_TEST_POSTGRES_DSN')
@@ -32,7 +32,7 @@ def store(request, tmp_path):
 
     schema = 'test_dialect_' + uuid4().hex
     try:
-        yield PostgresStore(dsn, path, schema=schema, seed_provider_keys=False)
+        yield PostgresStore(dsn, path, schema=schema)
     finally:
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))

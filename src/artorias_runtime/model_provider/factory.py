@@ -1,11 +1,10 @@
-import os
 import json
 from functools import lru_cache
 from copy import deepcopy
 from urllib.parse import urlsplit
 
 from .metadata import ModelMetadata, ModelMetadataRepository, model_token_limits
-from .settings import ModelSettings
+from .settings import ModelSettings, default_local_model
 from .structured import _openai_schema
 
 
@@ -51,16 +50,14 @@ def create_model(settings: ModelSettings | None = None, *, store, session=None):
             JOIN model_metadata m ON m.model_id=s.selected_model JOIN model_provider p ON p.id=m.provider_id
             WHERE s.id=?""",(session,))
         if not rows:
-            rows = store.query("""SELECT m.*,p.base_url,p.api_key,NULL AS reasoning_level FROM model_metadata m
-                JOIN model_provider p ON p.id=m.provider_id WHERE m.provider=? AND m.model=?""",
-                (os.getenv('ARTORIAS_MODEL_PROVIDER','openai'),os.getenv('ARTORIAS_MODEL','')))
-        if rows:
-            row = rows[0]
-            if not row['api_key']:
-                raise ValueError('请在模型设置中配置 Provider 的 API Key')
-            settings = ModelSettings(row['provider'],row['model'],row['api_key'],row['base_url'])
-        else:
-            settings = ModelSettings.from_env()
+            default = default_local_model(store)
+            if default is None:
+                raise ValueError('请在模型设置中配置 Provider 的 Base URL、API Key 和模型')
+            rows = [default]
+        row = rows[0]
+        if not row['api_key'].strip() or not row['base_url'].strip():
+            raise ValueError('请在模型设置中补全所选 Provider 的 Base URL 和 API Key')
+        settings = ModelSettings(row['provider'],row['model'],row['api_key'],row['base_url'])
     row = rows[0] if rows else {}
     if rows:
         metadata = ModelMetadata(row['provider'], row['model'], row['context_window_tokens'],

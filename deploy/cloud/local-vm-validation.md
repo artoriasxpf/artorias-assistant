@@ -322,8 +322,6 @@ cat .env
 ```dotenv
 ARTORIAS_SERVER_DATA_MOUNT=server-data
 ARTORIAS_MEMORY_DATA_MOUNT=search-data
-ARTORIAS_RUNTIME_LEASED=1
-ARTORIAS_MEMORY_MODE=remote
 ```
 
 默认使用 Docker 命名卷，不需要在 `/home/artoriasx` 下建目录。
@@ -673,7 +671,7 @@ docker compose --env-file .env \
 
 #### 注意
 
-- PostgreSQL 模式要求 `ARTORIAS_RUNTIME_LEASED=1`、多用户/自助注册、独立 Memory；Compose 默认已满足。
+- Cloud Compose 固定启用租约调度、自助注册和独立 Memory，满足 PostgreSQL 运行要求。
 - 旧 SQLite 数据不会自动迁移到 PostgreSQL；切换前备份，切换后使用新库。
 - `postgres-local.yaml` 的 5432 只适合 VM 内访问，不要把端口暴露到公网。
 - 如果 5432 被占用，改 PostgreSQL 服务端口和 DSN，或改用外部 PostgreSQL。
