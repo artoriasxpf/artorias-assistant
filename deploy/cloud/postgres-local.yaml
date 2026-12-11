@@ -4,6 +4,7 @@
 services:
   postgres:
     image: postgres:16
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
     network_mode: host
     restart: unless-stopped
     environment:
@@ -18,10 +19,25 @@ services:
       timeout: 5s
       retries: 20
 
-  memory:
+  postgres-memory-init:
+    image: postgres:16
+    network_mode: host
+    restart: "no"
+    environment:
+      PGHOST: 127.0.0.1
+      PGDATABASE: artorias
+      PGUSER: artorias
+      PGPASSWORD: ${ARTORIAS_POSTGRES_PASSWORD:?Set ARTORIAS_POSTGRES_PASSWORD}
+    entrypoint: ["psql", "--no-psqlrc", "--no-password", "--set", "ON_ERROR_STOP=1", "--file", "/init-memory.sql"]
+    volumes:
+      - ./init-memory.sql:/init-memory.sql:ro
     depends_on:
       postgres:
         condition: service_healthy
+  memory:
+    depends_on:
+      postgres-memory-init:
+        condition: service_completed_successfully
   api:
     depends_on:
       postgres:

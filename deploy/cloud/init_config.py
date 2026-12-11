@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import secrets
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 
 def settings(content):
@@ -13,6 +14,16 @@ def settings(content):
         if separator and not key.startswith('#'):
             values[key.strip()] = value.strip()
     return values
+
+
+def memory_dsn(runtime_dsn):
+    value = runtime_dsn.strip('"\'')
+    parts = urlsplit(value)
+    if parts.scheme not in ('postgres', 'postgresql') or 'dbname' in parse_qs(parts.query, keep_blank_values=True):
+        return None
+    if not parts.path or parts.path in ('/', '/artorias_memory'):
+        return None
+    return urlunsplit(parts._replace(path='/artorias_memory'))
 
 
 def initialize(base):
@@ -30,6 +41,9 @@ def initialize(base):
     # Earlier deployments encrypted with the runtime token when no vault secret was set.
     if 'ARTORIAS_RUNTIME_TOKEN' in generated and not existing.get('ARTORIAS_PROVIDER_VAULT_SECRET', '').strip('"\''):
         generated['ARTORIAS_PROVIDER_VAULT_SECRET'] = secrets.token_hex(32)
+    if not existing.get('ARTORIAS_MEMORY_DSN', '').strip('"\''):
+        if dsn := memory_dsn(existing.get('ARTORIAS_POSTGRES_DSN', '')):
+            generated['ARTORIAS_MEMORY_DSN'] = f"'{dsn}'"
 
     defaults.update(generated)
     if exists:

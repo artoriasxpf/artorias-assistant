@@ -1,4 +1,4 @@
-# Use with compose.yaml and point all runtime processes at one reachable PostgreSQL database.
+# Use with compose.yaml. Runtime and Memory use separate databases.
 x-postgres: &postgres
   build:
     args:
@@ -11,3 +11,6 @@ services:
   runtime-a: *postgres
   runtime-b: *postgres
   gateway: *postgres
+  memory:
+    environment:
+      ARTORIAS_MEMORY_DSN: ${ARTORIAS_MEMORY_DSN:?Set the PostgreSQL DSN for the separate Memory database}

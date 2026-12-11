@@ -549,17 +549,18 @@ docker compose --env-file .env up -d runtime-a runtime-b
 
 ### 10.6 可选：使用 PostgreSQL
 
-默认是 SQLite。需要 PostgreSQL 时，**API、Runtime A/B、Gateway** 使用同一个 PostgreSQL；任务检索索引仍用 SQLite，Device 仍用本机 SQLite。
+默认是 SQLite。使用 PostgreSQL 时，**API、Runtime A/B、Gateway** 共用业务数据库 `artorias`。Memory 使用同一实例上的 `artorias_memory` 数据库。任务和会话检索索引及 Device 状态仍用 SQLite。
 
 #### 方式 A：在 VM 内启动 PostgreSQL 容器
 
-仓库已提供 [postgres-local.yaml](postgres-local.yaml)，它只负责启动 PostgreSQL；[postgres.yaml](postgres.yaml) 负责给应用注入 DSN 并安装 `postgres` extra。
+仓库已提供 [postgres-local.yaml](postgres-local.yaml)，它负责启动 PostgreSQL 并创建缺失的 Memory 数据库。[postgres.yaml](postgres.yaml) 分别注入业务和记忆 DSN。
 
 1. 在 `.env` 设置密码和 DSN：
 
    ```dotenv
    ARTORIAS_POSTGRES_PASSWORD=change-me
    ARTORIAS_POSTGRES_DSN=postgresql://artorias:change-me@127.0.0.1:5432/artorias
+   ARTORIAS_MEMORY_DSN=postgresql://artorias:change-me@127.0.0.1:5432/artorias_memory
    ```
 
    密码建议先用字母数字，避免 URL 特殊字符；有特殊字符时要做 URL 编码。
@@ -615,6 +616,7 @@ docker compose --env-file .env up -d runtime-a runtime-b
 ```dotenv
 ARTORIAS_POSTGRES_PASSWORD=change-me
 ARTORIAS_POSTGRES_DSN=postgresql://artorias:change-me@127.0.0.1:5432/artorias
+ARTORIAS_MEMORY_DSN=postgresql://artorias:change-me@127.0.0.1:5432/artorias_memory
 ```
 
 先在本地 Dockerfile 临时加入 4.3 节的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` ARG 和 RUN 前缀，然后：
@@ -657,6 +659,7 @@ docker compose --env-file .env \
 
 ```dotenv
 ARTORIAS_POSTGRES_DSN=postgresql://user:pass@host:5432/artorias
+ARTORIAS_MEMORY_DSN=postgresql://memory_user:pass@host:5432/artorias_memory
 ```
 
 然后只加 `postgres.yaml`：
@@ -666,7 +669,7 @@ docker compose --env-file .env \
   -f compose.yaml -f postgres.yaml up --build -d
 ```
 
-`postgres.yaml` **不会启动 PostgreSQL 本身**，只给 API/Runtime/Gateway 注入 DSN 并安装 `postgres` extra。
+`postgres.yaml` 使用已运行的 PostgreSQL 和预先创建好的两个数据库，分别给 API/Runtime/Gateway 和 Memory 注入 DSN。
 
 #### 注意
 

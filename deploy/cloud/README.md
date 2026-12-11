@@ -37,7 +37,7 @@ docker compose --env-file .env up --build -d
 | Runtime A / B | `/state/app.sqlite` 及同一数据目录下的文件 | 会话、任务、事件、租约及 SQLite 模式下的 LangGraph Checkpoint 共用 `app.sqlite`。设备工作空间的原始文件和版本 Blob 位于设备侧 |
 | Gateway | `/state/app.sqlite` | 消息投递、回执和设备状态，与 Runtime 共库，WebSocket 连接状态在进程内 |
 | Memory | `/data/search.sqlite`、`/data/memory.sqlite` | Task Search 索引与会话摘要库；默认使用 `ARTORIAS_MEMORY_DATA_MOUNT`，Memory 可用独立的 `ARTORIAS_MEMORY_DSN` 或 `ARTORIAS_MEMORY_DB` |
-| 外部 PostgreSQL | PostgreSQL 实例的 `data_directory` | `postgres.yaml` 仅传入 `ARTORIAS_POSTGRES_DSN`，业务数据和 PostgreSQL Checkpoint 由外部数据库管理。任务检索索引仍用 SQLite，设备继续管理自己的文件和 Blob |
+| PostgreSQL | PostgreSQL 实例的 `data_directory` | `ARTORIAS_POSTGRES_DSN` 指向业务库，保存运行状态和 Checkpoint。 `ARTORIAS_MEMORY_DSN` 指向同一实例的独立 Memory 库，保存摘要、偏好和项目记忆。任务和会话的关键词索引仍使用 Memory 卷中的 SQLite |
 
 两个 `*_MOUNT` 参数指定虚拟机里的挂载来源，Compose 固定容器内的挂载目标。默认来源是 Docker 命名卷，卷名带 Compose 项目前缀，例如 `artorias-split_server-data`。用 `docker volume inspect` 查看实际位置。也可以在 `.env` 填写虚拟机上的绝对路径，提前创建目录并给容器 UID `10001` 写权限。切换来源时需停机迁移原数据。
 
@@ -78,17 +78,17 @@ uv run --locked --extra dev pytest -q tests/test_device_gateway.py tests/test_de
 
 ## 跨宿主机运行 Runtime
 
-使用生产 PostgreSQL 或预建的测试库。在 `.env` 填写虚拟机内的 API、Runtime 和 Gateway 都可访问的 `ARTORIAS_POSTGRES_DSN`。覆盖文件向这些服务传入同一个 DSN 并安装 `postgres` extra。Runtime 使用租约调度，并连接同一个独立 Memory。用户账号、设备及 Workspace 记录共库。
+在同一个 PostgreSQL 实例建两个数据库。API、Runtime 和 Gateway 从 `ARTORIAS_POSTGRES_DSN` 连接业务库，Memory 从 `ARTORIAS_MEMORY_DSN` 连接独立数据库。使用 PostgreSQL 连接 URL 时，`init_config.py` 可以用原连接的地址和凭证补齐空白的 Memory DSN，将数据库名替换为 `artorias_memory`。外部实例如使用独立角色，请显式填写该角色的 Memory DSN，并预先创建数据库。
 
 同机可先用以下命令验证 PostgreSQL 部署。Compose 的默认拓扑仍是同机，跨节点时由部署平台启动对应进程，配置服务地址和 TLS。
 
-如果 VM 内还没有 PostgreSQL，可同时使用 `postgres-local.yaml` 启动一个本地 PostgreSQL 容器；完整的 `.env`、启动、验证和停机命令见 [local-vm-validation.md 的 PostgreSQL 一节](local-vm-validation.md#106-可选使用-postgresql)。
+如果使用 `postgres-local.yaml`，同一个 PostgreSQL 容器保存 `artorias` 和 `artorias_memory` 两个库，开发环境共用 `artorias` 角色。一次性服务 `postgres-memory-init` 会在 Memory 启动前创建缺失的 Memory 库，已有 PostgreSQL 数据卷也适用。完整的启动和验证步骤见 [local-vm-validation.md 的 PostgreSQL 一节](local-vm-validation.md#106-可选使用-postgresql)。
 
 ```bash
 docker compose --env-file .env -f compose.yaml -f postgres.yaml up --build -d
 ```
 
-数据库角色应能在专用数据库中创建 `artorias_runtime` schema 和对象。Runtime 启动时自动初始化业务仓储，LangGraph 首次执行时初始化 Checkpoint 表。旧版 `artorias-migrate-postgres` 命令生成的是早期独立迁移结构，实际 Runtime 使用自己的 schema。已有 SQLite 会话和待续跑 Checkpoint 不会自动导入。升级已有部署前先在旧后端完成待运行任务并备份。
+业务库角色需能创建 `artorias_runtime` schema 和对象，Memory 库角色需能创建 `artorias_memory` schema 和对象。Runtime 和 Memory 启动时初始化自己的表，LangGraph 首次执行时初始化 Checkpoint 表。旧版 `artorias-migrate-postgres` 命令生成的是早期独立迁移结构。已有 SQLite 会话、Checkpoint、摘要、用户偏好和项目记忆不会自动迁入 PostgreSQL。升级已有部署前先在旧后端完成待运行任务并备份。
 
 当前 PostgreSQL 事务通过事务级 advisory lock 串行化短业务写入，以维持调度、幂等和 SSE 事件顺序。多个 Runtime 可同时运行模型和工具。持久化文件与 Blob 继续保存在已配置的设备卷，使用相同位置身份的设备重连后提供访问。
 
