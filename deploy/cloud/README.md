@@ -55,7 +55,8 @@ Mac 上的 `cloud-device` 保存设备凭证、Workspace ID 到本机绝对路�
 
 - 首次初始化数据库会创建 `model_provider` 和 `model_metadata`，并预置 DeepSeek 的官方 Base URL 和模型元数据。API、Runtime 和 Gateway 使用同一个数据库。厂商地址和个人 API Key 均从数据库读取。
 - 用户在服务启动后注册或登录，在云端网页的「设置 → 模型设置」保存个人 Provider API Key。凭证密文存入 `user_model_credentials`。云端模型调用只读取会话所属账户的个人凭证。
-- 管理员可在服务运行期间通过受控数据库运维更新 `model_provider`、`model_metadata`。云端网页目前只开放个人凭证设置。`model_metadata.model` 是厂商 API 模型名，`model_id` 是会话选择用的内部 ID。还需填写请求协议、上下文窗口、输出上限和结构化能力。新请求从数据库读取目录，修改后刷新页面即可看到符合条件的模型。
+- 要启用云端目录管理，先注册并登录，从 `GET /api/auth/me` 取得账户的 `id`，填入部署 `.env` 的 `ARTORIAS_CLOUD_MODEL_ADMIN_IDS`，多个 ID 用逗号分隔。重建 API 容器后，名单内的账户可通过「设置 → 模型设置」增删改共享 Provider 和模型。
+- 个人 API Key 仍通过「配置 Key」保存。更改 Provider 的 Base URL 会清除该 Provider 下所有已保存的个人 Key，需要用户重新配置。删除 Provider 会移除其模型及个人凭证。
 
 
 ## 验证自助注册

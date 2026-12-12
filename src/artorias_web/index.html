@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Artorias Assistant</title>
-    <link rel="stylesheet" href="/static/css/styles.css?v=workspace-navigation">
+    <link rel="stylesheet" href="/static/css/styles.css?v=fluid-conversation">
     <script type="module" src="/static/js/reload.js"></script>
     <script type="module" src="/static/js/app.js?v=workspace-navigation"></script>
   </head>
@@ -53,27 +53,25 @@
       </header>
       <div id="timeline" tabindex="0" aria-label="消息与事件">
         <button id="loadOlder" class="timeline-navigation" type="button" hidden>加载更早的回合</button>
-        <section id="log" class="content-column" role="log" aria-label="会话记录"></section>
+        <section id="log" role="log" aria-label="会话记录"></section>
         <p id="empty">发送一条消息开始会话。</p>
       </div>
       <div class="composer-area">
-        <div class="content-column">
-          <div class="timeline-shortcuts">
-            <button id="pendingTurn" class="timeline-navigation" type="button" hidden>待处理事项</button>
-            <button id="backToLatest" class="timeline-navigation" type="button" hidden>回到最新 ↓</button>
+        <div class="timeline-shortcuts">
+          <button id="pendingTurn" class="timeline-navigation" type="button" hidden>待处理事项</button>
+          <button id="backToLatest" class="timeline-navigation" type="button" hidden>回到最新 ↓</button>
+        </div>
+        <form id="composer">
+          <textarea id="input" aria-label="消息" rows="3" placeholder="给 Artorias 发消息"></textarea>
+          <div class="composer-actions">
+            <span id="status" role="status"></span>
+            <button id="cancel" type="button" hidden>停止</button>
+            <button id="send" type="submit" class="primary" disabled>发送 <span aria-hidden="true">↑</span></button>
           </div>
-          <form id="composer">
-            <textarea id="input" aria-label="消息" rows="3" placeholder="给 Artorias 发消息"></textarea>
-            <div class="composer-actions">
-              <span id="status" role="status"></span>
-              <button id="cancel" type="button" hidden>停止</button>
-              <button id="send" type="submit" class="primary" disabled>发送 <span aria-hidden="true">↑</span></button>
-            </div>
-          </form>
-          <div class="workspace-bar">
-            <button id="workspace" type="button" disabled>选择工作空间</button>
-            <button id="sessionModelButton" type="button" aria-haspopup="dialog" disabled>选择模型</button>
-          </div>
+        </form>
+        <div class="workspace-bar">
+          <button id="workspace" type="button" disabled>选择工作空间</button>
+          <button id="sessionModelButton" type="button" aria-haspopup="dialog" disabled>选择模型</button>
         </div>
       </div>
     </main>
@@ -123,6 +121,7 @@
     <dialog id="cloudCredentialDialog" aria-labelledby="cloudCredentialTitle">
       <form id="cloudCredentialForm" class="settings-form">
         <h2 id="cloudCredentialTitle">Provider API Key</h2>
+        <p id="cloudCredentialUrl" class="dialog-hint"></p>
         <label>个人 API Key<input type="password" name="api_key" autocomplete="new-password" required></label>
         <p id="cloudCredentialStatus" role="alert" hidden></p>
         <div class="dialog-actions"><button type="button" data-close>取消</button><button class="primary" type="submit">保存凭证</button></div>
@@ -137,13 +136,17 @@
           <label for="sessionEffort">思考程度</label>
           <select id="sessionEffort"></select>
         </div>
-        <p class="dialog-hint">设置仅用于当前会话，从下一次 agent loop 开始生效。</p>
-        <div class="dialog-actions"><button type="button" data-close>取消</button><button class="primary">保存</button></div>
+        <p id="sessionModelHint" class="dialog-hint"></p>
+        <div class="dialog-actions">
+          <button type="button" data-close>取消</button>
+          <button id="sessionModelSettings" type="button" hidden>前往模型设置</button>
+          <button id="sessionModelSave" class="primary" type="submit">保存</button>
+        </div>
       </form>
     </dialog>
     <dialog id="providerDialog"><form id="providerForm" class="settings-form"><h2>Provider</h2>
       <label>名称<input name="name" required></label><label>Base URL<input name="base_url" type="url" required></label>
-      <label>API Key<input name="api_key" type="password" autocomplete="new-password"></label>
+      <label id="providerKeyField">API Key<input name="api_key" type="password" autocomplete="new-password"></label>
       <section id="draftModels"><button type="button" id="stageModel" class="dashed">＋ 添加模型</button><div id="draftList" class="model-table-scroll"></div></section>
       <div class="dialog-actions"><button type="button" data-close>取消</button><button class="primary">保存</button></div></form></dialog>
     <dialog id="modelDialog"><form id="modelForm" class="settings-form"><h2>模型</h2>

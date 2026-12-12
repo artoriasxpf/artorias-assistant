@@ -26,6 +26,7 @@ def create_app():
             client.close()
 
     if registration_enabled():
+        from artorias_api.catalog_api import catalog_management_router
         from artorias_api.user_app import user_app
         from .devices import DeviceDirectory
         from .model_credentials import credentials_router
@@ -36,6 +37,7 @@ def create_app():
         app.include_router(identities.router())
         app.include_router(DeviceDirectory(store).router(identities))
         app.include_router(credentials_router(store, identities))
+        app.include_router(catalog_management_router(store, authorize=identities.require_catalog_admin))
 
         from fastapi.responses import FileResponse, JSONResponse
         from fastapi.staticfiles import StaticFiles

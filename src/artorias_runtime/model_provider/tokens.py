@@ -42,7 +42,7 @@ def _estimate(text: str) -> int:
 def count_input_tokens(messages, envelope=None) -> InputTokenCount:
     """Estimate the input for ledger and preflight without invoking the provider."""
     payload = {**(envelope or {}), 'messages': [
-        message.model_dump(exclude={'artifact', 'usage_metadata', 'response_metadata'},
+        message.model_dump(exclude={'id', 'artifact', 'usage_metadata', 'response_metadata'},
                            exclude_defaults=True)
         if isinstance(message, BaseMessage) else message for message in messages
     ]}

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 
 from .client import Unavailable
 from .sources import ScopeResolver
@@ -21,43 +22,19 @@ class SessionMemory:
             log.warning('session memory read unavailable')
             return None, set()
 
-    async def context(self, run, *, include_current=False):
-        """Read the summary and the completed conversation since its coverage boundary."""
+    async def context(self, run):
+        """Read the validated summary and turns it does not cover."""
         try:
-            return await asyncio.to_thread(self._context, run, include_current)
+            return await asyncio.to_thread(self._context, run)
         except (*Unavailable, KeyError, ValueError):
             log.warning('session memory context unavailable')
             return None, []
 
-    def _context(self, run, include_current):
+    def _context(self, run):
         summary, _ = self._read(run, [])
         if not summary:
             return None, []
-        rows = self.store.query("""WITH boundary AS (
-                SELECT MAX(accepted_order) AS covered_order
-                FROM interaction_commits WHERE session=? AND ordinal<=?
-            ), current_turn AS (
-                SELECT MIN(rowid) AS first_message FROM messages WHERE session=? AND run=? AND role='user'
-            ), turns AS (
-                SELECT r.id,r.status,c.ordinal,COALESCE(c.accepted_order, (
-                    SELECT MIN(u.rowid) FROM messages u
-                    WHERE u.session=r.session AND u.run=r.id AND u.role='user')) AS accepted_order
-                FROM runs r LEFT JOIN interaction_commits c ON c.run=r.id WHERE r.session=?
-            )
-            SELECT m.id,m.run,m.role,m.content FROM messages m
-            JOIN turns r ON r.id=m.run
-            CROSS JOIN boundary b CROSS JOIN current_turn t
-            WHERE m.session=? AND NOT EXISTS (SELECT 1 FROM memory_command_runs mc WHERE mc.run=m.run)
-            AND (
-                (?=1 AND m.run=?)
-                OR (m.run<>? AND r.status='completed' AND r.accepted_order<t.first_message AND m.rowid<t.first_message
-                    AND (r.ordinal>? OR (r.ordinal IS NULL AND r.accepted_order>b.covered_order)))
-            )
-            ORDER BY r.accepted_order,m.rowid""", (
-                run['session'], summary['covered_ordinal'], run['session'], run['id'], run['session'],
-                run['session'], int(include_current), run['id'], run['id'], summary['covered_ordinal'],
-            ))
-        return summary, rows
+        return summary, _history(store=self.store, run=run, covered_ordinal=summary['covered_ordinal'])
 
     def _read(self, run, recent_ids):
         scope = self.scope.resolve(run['session'], run=run['id'])
@@ -98,3 +75,58 @@ class SessionMemory:
         if len(json.dumps(summary, ensure_ascii=False)) > 5000:
             return None, set()
         return summary, covered_ids
+
+
+@dataclass(frozen=True)
+class SessionHistory:
+    current_request: str
+    summary: dict | None
+    recent: list[dict]
+
+
+async def session_history(store, memory, run, *, fallback_turns):
+    summary, recent = await memory.context(run) if memory else (None, [])
+    if not summary:
+        recent = fallback_history(store, run, max_turns=fallback_turns)
+    return SessionHistory(run['input'], summary, recent)
+
+
+def fallback_history(store, run, *, max_turns):
+    return _history(store, run, max_turns=max_turns)
+
+
+def _history(store, run, *, covered_ordinal=None, max_turns=None):
+    ceiling = 'LIMIT ?' if max_turns is not None else ''
+    params = (run['session'], run['id'], run['session'], run['id'], covered_ordinal or 0)
+    if max_turns is not None:
+        params += (max_turns,)
+    # Coverage is a commit ordinal. A terminal run without a commit is still
+    # raw history, even when it was submitted before the summary boundary.
+    return store.query(f"""WITH anchor AS (
+        SELECT MIN(rowid) AS first_message FROM messages WHERE session=? AND run=? AND role='user'
+    ), prior_turns AS (
+        SELECT r.id, MIN(u.rowid) AS first_message
+        FROM runs r JOIN messages u ON u.run=r.id AND u.session=r.session AND u.role='user'
+        LEFT JOIN interaction_commits c ON c.run=r.id AND c.session=r.session
+        CROSS JOIN anchor a
+        WHERE r.session=? AND r.id<>? AND u.rowid<a.first_message
+          AND r.status IN ('completed','failed','interrupted','cancelled')
+          AND NOT EXISTS (SELECT 1 FROM memory_command_runs mc WHERE mc.run=r.id)
+          AND (c.ordinal IS NULL OR c.ordinal > ?)
+        GROUP BY r.id ORDER BY first_message DESC {ceiling}
+    )
+    SELECT m.id,m.run,m.role,m.content FROM messages m
+    JOIN prior_turns t ON t.id=m.run CROSS JOIN anchor a
+    WHERE m.role IN ('user','assistant') AND m.rowid<a.first_message
+    ORDER BY t.first_message,m.rowid""", params)
+
+
+def task_history_users(store, run):
+    """Legacy task-memory scope: preceding completed user requests in the same session."""
+    return store.query("""
+        SELECT m.* FROM messages m JOIN runs r ON r.id=m.run AND r.session=m.session
+        WHERE m.role='user' AND m.session=? AND r.status='completed' AND m.run<>?
+          AND m.rowid < (SELECT MIN(rowid) FROM messages WHERE run=? AND session=? AND role='user')
+          AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=m.run)
+        ORDER BY m.rowid DESC LIMIT 6
+    """, (run['session'], run['id'], run['id'], run['session']))

@@ -5,10 +5,13 @@ from langchain_core.tools import tool
 
 from artorias_runtime.application.service import AssistantService
 from artorias_api.app import create_http_app
+from artorias_cloud_app.accounts import CloudAccounts
+from artorias_cloud_app.api import create_app as create_cloud_app
 from artorias_runtime.model_provider.factory import create_model
 from artorias_runtime.model_provider.structured import prepare_structured
 from artorias_runtime.storage.sqlite import Store
 from artorias_runtime.tasks.models import Plan
+from artorias_shared.cloud_accounts import Registration
 
 
 @pytest.mark.parametrize('protocol', ['responses','chat_completions','anthropic_messages'])
@@ -62,3 +65,67 @@ def test_selected_protocol_and_atomic_provider_crud(tmp_path, protocol):
         assert post('providers/'+pid+'/delete',{}).is_success
         assert not store.query('SELECT model_id FROM model_metadata WHERE model_id=?',(mid,))
         assert store.query('SELECT selected_model FROM sessions WHERE id=?',(sid,))[0]['selected_model'] is None
+
+
+def test_cloud_catalog_management_and_personal_credentials(tmp_path, monkeypatch):
+    secret = 'r' * 32
+    monkeypatch.setenv('ARTORIAS_DATA', str(tmp_path))
+    monkeypatch.setenv('ARTORIAS_CLOUD_REGISTRATION', '1')
+    monkeypatch.setenv('ARTORIAS_RUNTIME_TOKEN', secret)
+    monkeypatch.delenv('ARTORIAS_POSTGRES_DSN', raising=False)
+    store = Store(tmp_path / 'app.sqlite')
+    accounts = CloudAccounts(store, secret)
+    admin = accounts.register(Registration(username='admin', email='admin@example.test', password='password123'))
+    monkeypatch.setenv('ARTORIAS_CLOUD_MODEL_ADMIN_IDS', admin['user']['id'])
+    admin_headers = {'Authorization': 'Bearer ' + admin['access_token']}
+    with TestClient(create_cloud_app()) as client:
+        member = client.post('/api/auth/register', json={
+            'username': 'member', 'email': 'member@example.test', 'password': 'password123',
+        }).raise_for_status().json()
+        member_headers = {'Authorization': 'Bearer ' + member['access_token']}
+        assert not member['user']['can_manage_model_catalog']
+        assert client.get('/api/auth/me', headers=admin_headers).json()['can_manage_model_catalog']
+
+        provider = {'name': 'Cloud Provider', 'base_url': 'https://provider.example.test/v1'}
+        assert client.post('/api/providers', json=provider).status_code == 401
+        assert client.post('/api/providers', headers=member_headers, json=provider).status_code == 403
+        assert client.post('/api/providers', headers=admin_headers,
+                           json={**provider, 'api_key': 'shared-key'}).status_code == 422
+        pid = client.post('/api/providers', headers=admin_headers, json=provider).raise_for_status().json()['id']
+        path = f'/api/providers/{pid}'
+        personal = f'/api/model-providers/{pid}/credential'
+        listing = client.get('/api/providers', headers=admin_headers).raise_for_status().json()
+        assert next(row for row in listing if row['id'] == pid)['models'] == []
+
+        model = dict(model='cloud-model', protocol='chat_completions', context_window_tokens=16000,
+                     max_output_tokens=2048, body_mode='json_schema', tool_mode='strict')
+        assert client.post(path + '/models', headers=member_headers, json=model).status_code == 403
+        client.post(path + '/models', headers=admin_headers, json=model).raise_for_status()
+        key_form = {'api_key': 'member-key', 'base_url': provider['base_url']}
+        client.put(personal, headers=member_headers, json=key_form).raise_for_status()
+        selected = client.get('/api/models', headers=member_headers).raise_for_status().json()
+        assert [row['model'] for row in selected] == ['cloud-model']
+        mid = selected[0]['model_id']
+        assert client.get('/api/models', headers=admin_headers).raise_for_status().json() == []
+
+        assert client.post(path, headers=member_headers, json=provider).status_code == 403
+        client.post(path, headers=admin_headers, json={**provider, 'name': 'Renamed Provider'}).raise_for_status()
+        assert client.get('/api/models', headers=member_headers).raise_for_status().json()
+        client.post(f'/api/models/{mid}', headers=admin_headers,
+                    json={**model, 'model': 'new-model-id'}).raise_for_status()
+        assert client.get('/api/models', headers=member_headers).json()[0]['model'] == 'new-model-id'
+        new_url = 'https://new.example.test/v1'
+        client.post(path, headers=admin_headers, json={**provider, 'base_url': new_url}).raise_for_status()
+        assert client.get('/api/models', headers=member_headers).raise_for_status().json() == []
+        assert client.put(personal, headers=member_headers, json=key_form).status_code == 409
+        client.put(personal, headers=member_headers,
+                   json={**key_form, 'base_url': new_url}).raise_for_status()
+
+        session = store.session()
+        with store.tx() as db:
+            db.execute('UPDATE sessions SET selected_model=? WHERE id=?', (mid, session))
+        assert client.post(path + '/delete', headers=member_headers, json={}).status_code == 403
+        client.post(path + '/delete', headers=admin_headers, json={}).raise_for_status()
+        assert not store.query('SELECT 1 FROM user_model_credentials WHERE provider_id=?', (pid,))
+        assert not store.query('SELECT 1 FROM model_metadata WHERE model_id=?', (mid,))
+        assert store.query('SELECT selected_model FROM sessions WHERE id=?', (session,)) == [{'selected_model': None}]

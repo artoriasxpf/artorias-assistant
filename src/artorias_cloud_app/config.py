@@ -40,7 +40,11 @@ def open_cloud_store(path):
 def cloud_accounts(store):
     from .accounts import CloudAccounts
 
-    return CloudAccounts(store, runtime_token())
+    catalog_admins = frozenset(
+        user_id.strip() for user_id in os.getenv('ARTORIAS_CLOUD_MODEL_ADMIN_IDS', '').split(',')
+        if user_id.strip()
+    )
+    return CloudAccounts(store, runtime_token(), catalog_admins=catalog_admins)
 
 
 def gateway_runtime_token():

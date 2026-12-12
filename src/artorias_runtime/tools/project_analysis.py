@@ -33,7 +33,7 @@ class Arguments(BaseModel):
 
 class InventoryArguments(Arguments):
     snapshot_page: bool = Field(default=False, description='Default false. Enable replayable entry pages. Only root, cursor, and include_hidden may also be set.')
-    root: PathArgument = Field(default='.', description='Authorized scan root. Defaults to the workspace root.')
+    root: PathArgument = Field(default='.', description='Authorized scan directory (not a file). Defaults to the workspace root.')
     include: list[Glob] = Field(default_factory=list, max_length=20, description='Optional glob filters on relative paths or basenames. Empty includes all. Standard mode only.')
     exclude: list[Glob] = Field(default_factory=list, max_length=20, description='Optional glob exclusions. Take precedence over include. Standard mode only.')
     include_hidden: bool = Field(default=False, description='Default false. Enable to enumerate dotfiles and dot directories.')
@@ -44,7 +44,7 @@ class InventoryArguments(Arguments):
 
 class SearchArguments(Arguments):
     snapshot_page: bool = Field(default=False, description='Default false. Enable replayable literal search. Only query, root, cursor, and include_hidden may also be set.')
-    root: PathArgument | None = Field(default=None, description='Authorized search root. Defaults to the workspace root if inventory_id is also omitted.')
+    root: PathArgument | None = Field(default=None, description='Authorized search DIRECTORY (never a file path). Defaults to the workspace root when inventory_id is omitted. To search inside one known file, use project_read / project_read_many, or narrow with include.')
     inventory_id: str | None = Field(default=None, max_length=80, description='Optional inventory_id from project_inventory in this execution. Reuses its scope and filters. Omit root.')
     query: str = Field(min_length=1, max_length=256, description='Required single-line expression interpreted according to mode.')
     mode: Literal['name', 'literal', 'regex'] = Field(default='literal', description='Default literal. name matches names, literal matches exact text, and regex applies a valid pattern per line.')
@@ -297,6 +297,16 @@ class ProjectAnalysis:
         return result
 
     def search(self, args, inventory):
+        try:
+            return self._search(args, inventory)
+        except NotADirectoryError as error:
+            raise ValueError(
+                'project_search 的 root 必须是目录，不能是文件路径。'
+                '已知单个文件的内容请用 project_read 或 project_read_many，'
+                '或用 include 过滤到具体文件。'
+            ) from error
+
+    def _search(self, args, inventory):
         root = args.root or (inventory['root'] if inventory else '.')
         depth = inventory['max_depth'] if inventory else 12
         hidden = args.include_hidden if args.include_hidden is not None else bool(inventory and inventory['include_hidden'])

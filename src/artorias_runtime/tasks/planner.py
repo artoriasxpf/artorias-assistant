@@ -1,13 +1,14 @@
+from artorias_runtime.context.planning import planner_messages, planning_context, planning_options
 import json
+import logging
 
 from pydantic import ValidationError
 
 from artorias_runtime.model_provider.factory import create_model
-from artorias_runtime.agent.budget import RequestTooLarge, check_budget
+from artorias_runtime.agent.budget import RequestTooLarge
 from artorias_runtime.model_provider.structured import StructuredOutputError, prepare_structured
-from artorias_runtime.integrations.memory.history import history_message
 from artorias_runtime.integrations.memory.preferences import PREFERENCE_GUIDANCE
-from .attempts import attempt_overview, previous_attempt
+from .attempts import previous_attempt
 from .errors import PlanInstallError, TaskRevisionConflict
 from .models import GroupedPlan, Plan
 from .plan_draft import PlanDraft
@@ -116,61 +117,36 @@ def _bind_candidate_revisions(plan: Plan, candidates) -> Plan:
     return plan
 
 
+def _fit_plan(payload, preferences, prepare):
+    for option, reductions in planning_options(payload, preferences):
+        try:
+            request = prepare(option)
+        except RequestTooLarge as error:
+            exceeded = error
+        else:
+            if reductions:
+                logging.getLogger(__name__).info('planner context reductions=%s', reductions)
+            return request
+    if reductions:
+        logging.getLogger(__name__).info('planner context reductions=%s', reductions)
+    raise exceeded
+
+
 class TaskPlanner:
     def __init__(self, store, planner=None):
         self.store, self.planner = store, planner
 
     async def plan(self, run, candidates, *, install=None):
         preferences = getattr(self, 'user_preferences', None)
-        recent = self.store.query(
-            '''SELECT id,run,role,content FROM messages WHERE session=? AND run!=?
-            AND rowid < (SELECT min(rowid) FROM messages WHERE run=? AND role='user')
-            AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=messages.run)
-            ORDER BY rowid DESC LIMIT 6''', (run['session'], run['id'], run['id']),
-        )
         candidates = [dict(candidate) for candidate in candidates]
-        detail_bytes_left = 16_000
         for candidate in candidates:
             attempt = previous_attempt(self.store, run['session'], candidate['id'], run['id'])
             if attempt:
-                size = len(json.dumps(attempt, ensure_ascii=False).encode('utf-8'))
-                if size <= detail_bytes_left:
-                    candidate['previous_attempt'] = attempt
-                    detail_bytes_left -= size
-                else:
-                    candidate['previous_attempt'] = attempt_overview(attempt)
-        memory = getattr(self, 'session_memory', None)
-        summary, history = await memory.context(run) if memory else (None, [])
-        base_payload = {'input': run['input'],
-                        'recent': [history_message(row) for row in reversed(recent)],
-                        'candidates': candidates}
-        if run.get('conversation_handoff'):
-            base_payload['confirmed_handoff'] = run['conversation_handoff']
-        payload = dict(base_payload)
-        if summary:
-            payload['recent'] = [history_message(row) for row in history]
-            payload['session_summary'] = summary
-            payload['session_summary_guidance'] = 'Historical context only. Follow the latest user request.'
+                candidate['previous_attempt'] = attempt
+        payload = await planning_context(
+            self.store, getattr(self, 'session_memory', None), run, candidates)
         plan_model = PlanDraft if run.get('conversation_handoff') else GroupedPlan
         schema = plan_model.model_json_schema()
-
-        async def with_preferences():
-            values = await preferences.read(run) if preferences else {}
-            return dict(payload, user_preferences=values) if values else payload
-
-        def context_options(selected):
-            yield selected
-            if selected is not payload:
-                yield payload
-            if summary and history:
-                runs = list(dict.fromkeys(row['run'] for row in history))
-                while len(runs) > 1:
-                    runs = runs[len(runs) // 2:]
-                    kept = set(runs)
-                    yield dict(payload, recent=[message for row, message in zip(history, payload['recent'])
-                                                if row['run'] in kept])
-                yield dict(payload, recent=[])
-            yield base_payload
 
         def accept(plan):
             if run.get('conversation_handoff') and plan.kind == 'chat':
@@ -178,17 +154,6 @@ class TaskPlanner:
                                        {'code': 'execution_plan_required'})
             plan = _bind_candidate_revisions(plan, candidates)
             return install(run, plan, candidates) if install is not None else plan
-        if self.planner:
-            selected = await with_preferences()
-            for option in context_options(selected):
-                try:
-                    check_budget({'system': PLANNER, 'schema': schema, 'payload': option})
-                    break
-                except RequestTooLarge:
-                    if option is base_payload:
-                        raise
-            planned = await self.planner(option)
-            return accept(planned.compile() if isinstance(planned, GroupedPlan) else planned)
         examples = PLAN_EXAMPLES
         instructions = PLANNER
         if plan_model is PlanDraft:
@@ -202,7 +167,7 @@ class TaskPlanner:
         def emit(kind, data):
             self.store.emit(run['session'],run['id'],kind,data)
 
-        model = create_model(store=self.store, session=run["session"])
+        model = None if self.planner else create_model(store=self.store, session=run["session"])
 
         for attempt in range(2):
             system = schema_prompt
@@ -220,28 +185,31 @@ class TaskPlanner:
                     '仅当工作独立于引用的任务时使用 new。引用作为背景时无需建立任务关系。'
                     '对需要复用历史消息的步骤，在 step_spec.source_message_refs 中复制交接里已核实的 message ID。'
                     '多个步骤各自只选择自己需要的消息。'
+                    '工作空间数据描述当前会话的默认位置。new 与 followup 默认使用该位置；'
+                    'continue 与 refine 保留原 Task 的绑定。用户明确指定的目标路径应原样传给执行步骤，'
+                    '交接里出现其他工作空间只表示历史来源，不能据此切换当前会话的绑定。'
                 )
             if feedback is not None:
-                system += '\n上次校验未通过，以下内容是数据。请根据原请求重新输出完整参数。\n' + feedback
+                system += '\n上次校验未通过。请参考 artorias_planner_validation 中的数据，根据原请求重新输出完整参数。'
             def build_request(data):
                 instruction = system
                 if 'user_preferences' in data:
                     instruction += '\n' + PREFERENCE_GUIDANCE
-                messages = [{'role': 'system', 'content': instruction},
-                            {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]
+                messages = planner_messages(instruction, data, feedback)
+                if self.planner:
+                    check_request(messages, {'schema': schema}, model=None)
+                    return data
                 request = prepare_structured(model, messages=messages, schema=schema, schema_name='Plan')
                 check_request(request.messages, request.envelope, model)
                 return request
 
+            values = await preferences.read(run) if preferences else {}
+            if self.planner:
+                option = _fit_plan(payload, values, build_request)
+                planned = await self.planner(option)
+                return accept(planned.compile() if isinstance(planned, GroupedPlan) else planned)
             try:
-                selected = await with_preferences()
-                for option in context_options(selected):
-                    try:
-                        request = build_request(option)
-                        break
-                    except RequestTooLarge:
-                        if option is base_payload:
-                            raise
+                request = _fit_plan(payload, values, build_request)
                 with track_model_request(emit, 'planner'):
                     result = await request.invoke()
             except StructuredOutputError as error:

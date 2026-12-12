@@ -8,6 +8,10 @@ let user;
 let localDevice;
 let renderRequest = 0;
 
+export function canManageModelCatalog() {
+  return !isCloud() || Boolean(user?.can_manage_model_catalog);
+}
+
 function display(id, message) {
   const element = $(id);
   element.textContent = message || '';

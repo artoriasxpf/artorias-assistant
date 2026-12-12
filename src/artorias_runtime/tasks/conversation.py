@@ -85,19 +85,30 @@ class ConversationEntry:
             return [choice for choice in choices
                     if self.history.task_summary(db, choice['task_ref'], anchor, accessible=True) is not None]
 
-    def tools(self, task_search=None):
+    def tools(self, task_search=None, *, environment=None, binding=None):
         @tool(args_schema=PlanTaskArgs)
         def plan_task(request: str, source_refs: list[dict] | None = None) -> dict:
-            """Hand off actionable work to the task planner. Call alone, after any history lookups.
-            Use for work that should create or advance a task, such as saving, changing or retrying a deliverable.
-            Answer status questions and ask clarification directly. Acknowledgement means accepted for planning.
-            Example: plan_task(request="Save the confirmed sales summary as a Markdown report").
+            """Hand off work that needs actual execution. Call alone, after any relevant history lookups.
+            If memory answers the question, answer directly. If you decide to verify current workspace
+            state, call this tool even when a historical answer is known. Also call it to make changes,
+            run code, or retry work. Do not claim the check or change has happened yet.
+            Execution can use project_list, project_tree, project_inventory, project_search, project_read,
+            and project_read_many to inspect files; project_write, project_edit, project_move, and project_delete
+            to change them; or run_python and run_command where supported. Tools depend on the workspace,
+            permissions, and step. External local paths may require project_authorize.
+            Example: plan_task(request="Check whether reports/audit.md exists in the current workspace").
+            Common mistake: using an old delivery as proof that its file still exists today.
             """
             if not request.strip():
                 raise ValueError('Describe the work the user requested.')
             refs = [SourceRef.model_validate(ref) for ref in source_refs or []]
             facts = [self._resolve(ref) for ref in refs]
-            state, _ = self._save('planning_requested', {'request': request.strip(), 'sources': facts})
+            payload = {'request': request.strip(), 'sources': facts}
+            if environment is not None:
+                payload['workspace_environment'] = environment
+            if binding is not None:
+                payload['workspace_binding'] = binding
+            state, _ = self._save('planning_requested', payload)
             return {'state': state, 'run_id': self.run['id']}
 
         @tool(args_schema=TaskChoiceArgs)

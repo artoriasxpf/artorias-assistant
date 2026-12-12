@@ -131,9 +131,21 @@ def test_followup_saves_previous_delivery_without_reopening_files(tmp_path, monk
 def test_approval_reject_resume(tmp_path,monkeypatch):
     import artorias_runtime.agent.service as rt
     replies=iter([AIMessage(content='',tool_calls=[{'name':'run_python','args':{'path':'x.py'},'id':'code1','type':'tool_call'}]),AIMessage(content='已取消运行')])
-    model=FakeModel(disable_streaming=True,messages=replies)
+    requests = []
+
+    class ResumeProbe(FakeModel):
+        def _generate(self, messages, *args, **kwargs):
+            requests.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    model = ResumeProbe(disable_streaming=True, messages=replies)
     monkeypatch.setattr(rt,'create_model',lambda **_: model)
-    db=Store(tmp_path/'app.sqlite');sid=db.session();db.submit(sid,'运行','k');run=db.claim()
+    db = Store(tmp_path / 'app.sqlite')
+    sid = db.session()
+    db.submit(sid, 'earlier question', 'prior')
+    db.finish(db.claim(), 'completed', 'earlier answer')
+    db.submit(sid, '运行', 'k')
+    run = db.claim()
     from functools import partial
     from artorias_local_app.bootstrap import create_workspace
     from artorias_runtime.tools.execution_service import ExecutionService
@@ -161,8 +173,18 @@ def test_approval_reject_resume(tmp_path,monkeypatch):
     }
     with __import__('pytest').raises(ValueError):db.decide(run['id'],'approve')
     resumed=db.claim();assert resumed['id']==run['id']
+    engine = DeepAgentRuntime(tmp_path, db, tool_factory=partial(build_tools, execution_service=execution))
     second=asyncio.run(collect(resumed));assert second[-1][0]=='assistant.final'
     assert not any(kind=='tool.call' for kind,_ in second)
+    original, resumed_request = requests
+    for messages in (original, resumed_request):
+        assert [m.name for m in messages].count('artorias_workspace') == 1
+        assert [m.name for m in messages].count('artorias_file_guidance') == 1
+        assert all(m.name != 'artorias_task_snapshot' for m in messages)
+        humans = [m.content for m in messages if m.type == 'human']
+        assert len(humans) == 2 and humans[0].endswith('earlier question') and humans[1] == '运行'
+        assert sum(m.type == 'ai' and m.text.endswith('earlier answer') for m in messages) == 1
+    assert [m.tool_call_id for m in resumed_request if m.type == 'tool'] == ['code1']
 
 
 def test_invalid_finish_step_repairs_without_reexecuting_tools(tmp_path):

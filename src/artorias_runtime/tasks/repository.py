@@ -11,11 +11,11 @@ from .models import Plan, TaskDefinition, stored_review_rules
 from .ordering import ordered_steps, task_group
 from pathlib import Path
 from .memory import refresh, deliver_result
+from artorias_runtime.workspace.catalog import WorkspaceCatalog
 
 class TaskRepository:
     def __init__(self, store, *, text_index=None):
         self.store = store
-        from artorias_runtime.workspace.catalog import WorkspaceCatalog
         self.workspaces = WorkspaceCatalog(store)
         with store.tx() as c:
             schema = Path(__file__).parents[1] / 'storage' / 'task_schema.sql'
@@ -31,7 +31,12 @@ class TaskRepository:
         return self.search.prepare(force=True)
 
     def candidates(self, session, text):
-        return self.search.candidates(session, text)
+        candidates = self.search.candidates(session, text)
+        if candidates:
+            with self.store.snapshot() as db:
+                for candidate in candidates:
+                    candidate['workspace'] = self.workspaces.describe_task(db, candidate['id'], session)
+        return candidates
     def referenced_candidates(self, session, task_refs, candidates, *, origins=None):
         by_id = {candidate['id']: candidate for candidate in candidates}
         with self.store.snapshot() as db:
@@ -43,6 +48,7 @@ class TaskRepository:
                                  recall_sources=signals, session_id=row['session'])
                 if origins:
                     candidate['handoff_evidence'] = self._handoff_evidence(db, session, row, origins[task_id])
+                candidate['workspace'] = self.workspaces.describe_task(db, task_id, session)
                 by_id[task_id] = candidate
         explicit = {task_id: by_id[task_id] for task_id in task_refs}
         return list((explicit | by_id).values())[:20]
@@ -107,7 +113,9 @@ class TaskRepository:
                     'field': 'task_id', 'available_ids': list(allowed),
                 })
         plan.items = ordered
-        default = self.workspaces.snapshot_run(run['id'],run['session'])
+        binding = (run.get('conversation_handoff') or {}).get('workspace_binding')
+        workspace = dict(self.workspaces.get(binding['id']), binding_access=binding['binding_access']) if binding else None
+        default = self.workspaces.snapshot_run(run['id'], run['session'], workspace=workspace)
         for tid in dict.fromkeys(i.task_id for i in ordered if i.relation in ('continue', 'refine')):
             try:
                 self.workspaces.authorized_task_binding(tid, run['session'])

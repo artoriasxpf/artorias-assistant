@@ -53,8 +53,11 @@ class TaskRuntime:
                 if state is None:
                     answer = None
                     choices = await asyncio.to_thread(entry.prior_choices)
-                    conversation_run = dict(run, prior_task_choices=choices) if choices else run
-                    async with aclosing(self.engine.converse(conversation_run, entry.tools(self.repo.search))) as events:
+                    environment, binding = await asyncio.to_thread(
+                        self.engine.conversation_environment, self.repo.workspaces, run['session'])
+                    conversation_run = dict(run, prior_task_choices=choices, workspace_environment=environment)
+                    tools = entry.tools(self.repo.search, environment=environment, binding=binding)
+                    async with aclosing(self.engine.converse(conversation_run, tools)) as events:
                         async for kind, payload in events:
                             if kind == 'assistant.final':
                                 answer = payload['text']

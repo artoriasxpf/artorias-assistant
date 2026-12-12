@@ -2,7 +2,6 @@
 import asyncio
 import os
 from contextlib import asynccontextmanager, suppress
-from functools import partial
 from pathlib import Path
 
 from .config import cloud_accounts, data_directory, gateway_runtime_token, open_cloud_store, registration_enabled, runtime_token, user_identities
@@ -11,7 +10,6 @@ from artorias_runtime.scheduler.ownership import sqlite_scheduler_owner, Ownersh
 from artorias_runtime.scheduler.service import Scheduler
 from artorias_runtime.tasks.executor import TaskRuntime
 from artorias_runtime.tools.execution_service import ExecutionService
-from artorias_runtime.tools.registry import build_tools
 from artorias_runtime.workspace.connectors.runner import configured_runners
 from artorias_runtime.workspace.factory import WorkspaceFactory
 from artorias_runtime.workspace.routing import WorkspaceService
@@ -76,7 +74,7 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     else:
         checkpoint = SQLiteCheckpointProvider(store.path) if leased else None
     engine = DeepAgentRuntime(data,store,checkpoint_provider=checkpoint,workspace_factory=WorkspaceFactory(store,workspace_registry),
-                              tool_factory=partial(build_tools,execution_service=service))
+                              execution_service=service, runtime_location='cloud')
     tasks = TaskRuntime(data,store,engine=engine)
     from artorias_runtime.integrations.memory.worker import wire_memory
     memory = wire_memory(store, tasks)

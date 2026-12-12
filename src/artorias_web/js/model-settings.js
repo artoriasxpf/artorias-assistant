@@ -1,5 +1,5 @@
 import { api, isCloud } from './api.js';
-import { renderDevices } from './cloud.js';
+import { canManageModelCatalog, renderDevices } from './cloud.js';
 import { addCells, table } from './catalog-table.js';
 import { syncInlineSelects } from './inline-select.js';
 
@@ -42,12 +42,20 @@ export async function loadSessionModels(id) {
 }
 const effortLabel = level => level === 'none' ? '关闭思考' : level || '默认思考';
 function findModel(id) {
-  return providers.flatMap(p => p.models).find(m => m.model_id === id);
+  for (const p of providers) {
+    const model = p.models.find(m => m.model_id === id);
+    if (model && !modelBlockers(p, model).length) return model;
+  }
 }
-function canSelect(provider, model) {
-  const configured = isCloud() ? provider.configured : provider.masked_key;
-  return configured && provider.base_url && model.context_window_tokens && model.max_output_tokens
-    && (!isCloud() || ['json_object', 'json_schema'].includes(model.body_mode));
+function modelBlockers(provider, model) {
+  const blockers = [];
+  if (!(isCloud() ? provider.configured : provider.masked_key))
+    blockers.push(isCloud() ? '缺少个人 Provider API Key' : '缺少 Provider API Key');
+  if (!provider.base_url) blockers.push('缺少 Provider Base URL');
+  if (!model.context_window_tokens || !model.max_output_tokens) blockers.push('缺少上下文窗口或最大输出配置');
+  if (isCloud() && !['json_object', 'json_schema'].includes(model.body_mode))
+    blockers.push('模型未启用云端规划所需的结构化输出');
+  return blockers;
 }
 function renderSelection() {
   const active = findModel(selection.selected_model || selection.default_model);
@@ -75,26 +83,43 @@ $('sessionModelButton').onclick = guarded(async () => {
   const id = session;
   await loadSessionModels(id);
   if (id !== session) return;
-  if (!providers.some(p => p.models.some(m => canSelect(p, m)))) {
-    await openPage('models');
-    return;
-  }
   editingSession = id;
   const model = $('sessionModel');
-  model.replaceChildren(new Option('默认模型' + (selection.default_name ? ' · ' + selection.default_name : ''),''));
+  const options = [];
+  const blockers = new Set();
   for (const p of providers) for (const m of p.models) {
-    if (canSelect(p, m)) model.add(new Option(p.name+' / '+m.model,m.model_id));
+    const reasons = modelBlockers(p, m);
+    if (reasons.length) reasons.forEach(reason => blockers.add(reason));
+    else options.push(new Option(p.name+' / '+m.model,m.model_id));
   }
-  model.value = [...model.options].some(option => option.value === selection.selected_model) ? selection.selected_model : '';
-  updateEffort(selection.reasoning_level);
+  const hasModels = options.length > 0;
+  const defaultModel = findModel(selection.default_model);
+  model.replaceChildren(...options);
+  if (defaultModel || !hasModels)
+    model.prepend(new Option(defaultModel ? '默认模型 · ' + defaultModel.model : '暂无可选模型', ''));
+  const selected = options.some(option => option.value === selection.selected_model);
+  model.value = selected ? selection.selected_model : model.options[0].value;
+  model.disabled = !hasModels;
+  $('sessionModelSave').disabled = !hasModels;
+  $('sessionModelSettings').hidden = hasModels;
+  $('sessionModelHint').textContent = hasModels
+    ? selection.selected_model && !selected
+      ? '当前模型已不可用，请重新选择。'
+      : '设置仅用于当前会话，从下一次 agent loop 开始生效。'
+    : blockers.size ? '待完善的配置：' + [...blockers].join('、') + '。' : '模型目录中还没有可选模型。';
+  updateEffort(selected ? selection.reasoning_level : '');
   sessionDialog.showModal();
+});
+$('sessionModelSettings').onclick = guarded(async () => {
+  sessionDialog.close();
+  await openPage('models');
 });
 $('sessionModel').onchange = () => updateEffort();
 $('sessionModelForm').onsubmit = guarded(async () => {
   const id = editingSession;
   const level = $('sessionEffort').value || null;
   const mid = $('sessionModel').value || (level ? selection.default_model : null);
-  const save = $('sessionModelForm').querySelector('[type=submit], .primary');
+  const save = $('sessionModelSave');
   if (save.disabled) return;
   save.disabled = true;
   try {
@@ -133,7 +158,7 @@ function showPage(page) {
   $('settingsTitle').textContent = devices ? '设备管理' : '模型设置';
   $('providerList').hidden = devices;
   $('devicePage').hidden = $('refreshDevices').hidden = !devices;
-  $('addProvider').hidden = isCloud() || devices;
+  $('addProvider').hidden = !canManageModelCatalog() || devices;
   $('modelSettings').setAttribute('aria-current', devices ? 'false' : 'page');
   $('deviceSettings').setAttribute('aria-current', devices ? 'page' : 'false');
   if (devices) return renderDevices();
@@ -175,6 +200,7 @@ function renderList() {
   const grid = table(['Provider','Base URL','API Key','操作']);
   grid.className = 'provider-table';
   const body = grid.createTBody();
+  const canManage = canManageModelCatalog();
   for (const p of providers) {
     const row = body.insertRow();
     const detail = body.insertRow();
@@ -202,21 +228,27 @@ function renderList() {
     row.onclick = event => {
       if (!event.target.closest('button') && !window.getSelection()?.toString()) toggle.click();
     };
-    if (isCloud()) {
-      addCells(row, [toggle, p.base_url, p.configured ? '已配置' : '未配置',
-        button(p.configured ? '更新 Key' : '配置 Key', () => openCloudCredential(p))]);
-    } else addCells(row,[toggle,p.base_url,p.masked_key || '—',
-      actions(() => openProvider(p), async () => {
+    let controls;
+    if (canManage) {
+      controls = actions(() => openProvider(p), async () => {
         if (!confirm('删除 '+p.name+' 及其全部模型？')) return;
         await api('providers/'+p.id+'/delete',{});
         expanded.delete(p.id);
         if (session) await loadSessionModels(session); else await refresh();
-      })]);
+      });
+    }
+    if (isCloud()) {
+      const keyButton = button(p.configured ? '更新 Key' : '配置 Key', () => openCloudCredential(p));
+      if (controls) controls.prepend(keyButton);
+      else controls = keyButton;
+    }
+    addCells(row, [toggle, p.base_url, isCloud() ? (p.configured ? '已配置' : '未配置') : p.masked_key || '—',
+      controls]);
     const children = node('div','');
     children.className = 'provider-models model-table-scroll';
     const add = button('＋ 添加模型', () => openModel(p,null,false));
     add.className = 'dashed';
-    if (isCloud()) children.append(modelTable(p.models));
+    if (!canManage) children.append(modelTable(p.models));
     else children.append(add, modelTable(p.models, m => actions(() => openModel(p,m,false), async () => {
       if (!confirm('删除模型 '+m.model+'？')) return;
       await api('models/'+m.model_id+'/delete',{});
@@ -231,9 +263,10 @@ const credentialForm = $('cloudCredentialForm');
 const credentialDialog = $('cloudCredentialDialog');
 let credentialProvider;
 function openCloudCredential(current) {
-  credentialProvider = current.id;
+  credentialProvider = current;
   credentialForm.reset();
   $('cloudCredentialTitle').textContent = current.name + ' API Key';
+  $('cloudCredentialUrl').textContent = current.base_url;
   $('cloudCredentialStatus').hidden = true;
   credentialDialog.showModal();
 }
@@ -243,8 +276,8 @@ credentialForm.onsubmit = async event => {
   if (submit.disabled) return;
   submit.disabled = true;
   try {
-    await api('model-providers/' + encodeURIComponent(credentialProvider) + '/credential',
-      { api_key: credentialForm.elements.api_key.value }, undefined, 'PUT');
+    await api('model-providers/' + encodeURIComponent(credentialProvider.id) + '/credential',
+      { api_key: credentialForm.elements.api_key.value, base_url: credentialProvider.base_url }, undefined, 'PUT');
     credentialForm.reset();
     credentialDialog.close();
     if (session) await loadSessionModels(session); else await refresh();
@@ -258,6 +291,7 @@ credentialForm.onsubmit = async event => {
 function openProvider(p) {
   provider=p; staged=[]; pf.reset();
   pf.elements.name.value=p?.name || ''; pf.elements.base_url.value=p?.base_url || '';
+  $('providerKeyField').hidden = pf.elements.api_key.disabled = isCloud();
   pf.elements.api_key.placeholder=p?'留空保留现有密钥':'';
   $('draftModels').hidden=Boolean(p); $('draftList').replaceChildren();
   $('providerDialog').showModal();
@@ -266,6 +300,8 @@ $('addProvider').onclick=()=>openProvider(null);
 $('stageModel').onclick=()=>openModel(null,null,true);
 pf.onsubmit=guarded(async()=>{
   const data=Object.fromEntries(new FormData(pf));
+  if (isCloud() && provider && data.base_url !== provider.base_url
+      && !confirm('更改 Base URL 会清除该 Provider 下已保存的个人 API Key，用户需要重新配置。继续保存？')) return;
   if (!data.api_key && provider) delete data.api_key;
   if (!provider) data.models=staged;
   const saved=await api(provider?'providers/'+provider.id:'providers',data);

@@ -1,13 +1,22 @@
 import json
+import logging
+from artorias_runtime.context.budget import fit_context
+from artorias_runtime.context.projection import snapshot_reductions
+from artorias_runtime.integrations.memory.summary import task_history_users
 from artorias_runtime.integrations.memory.history import ConversationHistory
 from artorias_runtime.integrations.memory.sources import ScopeResolver
 from .access import require_execution_task, require_task
-from .attempts import attempt_overview, previous_attempt
+from .attempts import previous_attempt
 from .requirements import requirements_for
 from .verification import claim_scope
 
+# Storage guard for optional previews. The model request has its own budget.
+SNAPSHOT_TARGET_BYTES = 64 * 1024
+logger = logging.getLogger(__name__)
+
+
 class ContextBuilder:
-    def __init__(self, repo, budget=24000):
+    def __init__(self, repo, budget=None):
         self.repo, self.budget = repo, budget
     def build(self, run, step, *, isolated=False):
         store=self.repo.store
@@ -39,87 +48,66 @@ class ContextBuilder:
             if isolated:
                 body['history'] = [entry for entry in body['history'] if entry['role'] == 'task_result']
             return body
-        scope=json.loads(step['scope'])
-        dependencies=[]
+        scope = json.loads(step['scope'])
+        dependencies = []
         for key in dict.fromkeys([*scope['depends_on'], *(w['step_key'] for w in scope['step_spec']['wait_for'])]):
-            row=store.query("SELECT substr(result,1,500) AS preview FROM task_steps WHERE run=? AND key=? AND status='delivered'", (run['id'],key))
+            row = store.query("SELECT substr(result,1,500) AS preview FROM task_steps WHERE run=? AND key=? AND status='delivered'", (run['id'],key))
             if row:
                 dependencies.append({'key':key,'preview':row[0]['preview'],'result_ref':{'run_id':run['id'],'step_key':key}})
-        effective=json.loads(step['effective_requirements']) or requirements_for(task)
-        task={k:task[k] for k in ('id','status','summary','progress','source_task')} | {'goal':effective['goal'], 'revision':step['applied_revision']}
-        task['progress']=json.loads(task['progress'])
-        task['progress']['milestones']=task['progress']['milestones'][-5:]
-        refs=set(scope['step_spec']['criterion_refs'])
+        effective = json.loads(step['effective_requirements']) or requirements_for(task)
+        task = {k: task[k] for k in ('id','status','summary','progress','source_task')} | {'goal': effective['goal'], 'revision': step['applied_revision']}
+        task['progress'] = json.loads(task['progress'])
+        task['progress']['milestones'] = task['progress']['milestones'][-5:]
+        refs = set(scope['step_spec']['criterion_refs'])
         if refs:
-            effective['criteria']={k:v for k,v in effective['criteria'].items() if k in refs}
-            task['progress']['assessment_heads']={k:v for k,v in task['progress']['assessment_heads'].items() if k in refs}
-        task['summary']=task['summary'][:1000]
-        body={'effective_requirements':effective,'selection_policy':'task-memory-v2','task':task,'execution_scope':scope['step_spec'],'dependency_results':dependencies,'source_results':[],'history':[], 'accepted_dependencies':store.query("SELECT criterion_id,criterion_version,evidence_version,assessment_id FROM task_step_waits WHERE run=? AND consumer=? AND state='satisfied'",(run['id'],step['key']))}
-        body["claim_scope"] = claim_scope(scope["step_spec"], effective["criteria"])
-        # A character budget, intentionally not advertised as a token budget.
-        essential=len(json.dumps(body,ensure_ascii=False))+len(scope['step_spec']['goal'] if isolated else run['input'])
+            effective['criteria'] = {k: v for k, v in effective['criteria'].items() if k in refs}
+            task['progress']['assessment_heads'] = {k: v for k, v in task['progress']['assessment_heads'].items() if k in refs}
+        task['summary'] = task['summary'][:1000]
+        body = {'effective_requirements': effective, 'selection_policy': 'task-memory-v2',
+                'task': task, 'execution_scope': scope['step_spec'], 'dependency_results': dependencies,
+                'source_results': [], 'history': [], 'accepted_dependencies': store.query(
+                    "SELECT criterion_id,criterion_version,evidence_version,assessment_id FROM task_step_waits "
+                    "WHERE run=? AND consumer=? AND state='satisfied'", (run['id'], step['key'])),
+                'claim_scope': claim_scope(scope['step_spec'], effective['criteria'])}
         message_refs = scope['step_spec'].get('source_message_refs')
         if message_refs:
             history = ConversationHistory(store, run)
-            sources = []
             body['source_messages'] = []
             for ref in message_refs:
                 page = history.read_interaction(ref, 0, 8000, accessible=True)
                 if page['status'] != 'ok':
                     raise PermissionError('交接消息已不可用')
-                record = {key: page[key] for key in ('message_ref', 'message_refs', 'run_id', 'role', 'total_chars')}
-                record.update(content='', next_offset=0 if page['total_chars'] else None)
-                body['source_messages'].append(record)
-                sources.append((record, page))
-            essential += len(json.dumps({'source_messages': body['source_messages']}, ensure_ascii=False))
-            for record, page in sources:
-                cost = len(json.dumps(page['content'], ensure_ascii=False))
-                if essential + cost <= self.budget:
-                    record.update(content=page['content'], next_offset=page['next_offset'])
-                    essential += cost
-        if essential>self.budget: raise ValueError('Required context exceeds budget; refine the request')
+                body['source_messages'].append({key: page[key] for key in (
+                    'message_ref', 'message_refs', 'run_id', 'role', 'total_chars', 'content', 'next_offset',
+                )})
         attempt = previous_attempt(store, run['session'], step['task'], run['id'])
         if not attempt and task['source_task']:
             attempt = previous_attempt(store, run['session'], task['source_task'], run['id'])
         if attempt:
-            for details in (attempt, attempt_overview(attempt)):
-                cost = len(json.dumps({'previous_attempt': details}, ensure_ascii=False)) + 2
-                if essential + cost <= self.budget:
-                    body['previous_attempt'] = details
-                    essential += cost
-                    break
+            body['previous_attempt'] = attempt
         if task['source_task']:
-            source_steps = self._source_steps(run, task['source_task'])
-            for source in source_steps:
-                result=source['result']
-                entry={
-                    'result_ref':{'run_id':source['run'],'step_key':source['key']},
-                    'total_chars':len(result),
-                }
-                preview=result[:4000]
-                with_preview={**entry,'content':preview,'has_more':len(preview)<len(result)}
-                size=len(json.dumps(with_preview,ensure_ascii=False))+100
-                if essential+size>self.budget:
-                    with_preview={**entry,'content':'','has_more':bool(result)}
-                    size=len(json.dumps(with_preview,ensure_ascii=False))+100
-                    if essential+size>self.budget:
-                        break
-                essential+=size
-                body['source_results'].append(with_preview)
-        recent=[] if isolated else store.query("SELECT m.* FROM messages m JOIN runs r ON r.id=m.run WHERE m.role='user' AND m.session=? AND r.status='completed' AND m.run!=? AND NOT EXISTS (SELECT 1 FROM memory_command_runs c WHERE c.run=m.run) ORDER BY m.rowid DESC LIMIT 6",(run['session'],run['id']))
+            for source in self._source_steps(run, task['source_task']):
+                result = source['result']
+                body['source_results'].append({
+                    'result_ref': {'run_id': source['run'], 'step_key': source['key']},
+                    'total_chars': len(result), 'content': result[:4000], 'has_more': len(result) > 4000,
+                })
+        recent = [] if isolated else task_history_users(store, run)
         related=store.query(f"""SELECT s.run,s.key,s.result FROM task_steps s JOIN runs r ON r.id=s.run
             WHERE s.task=? AND s.status='delivered' AND s.run!=?
               AND r.session IN ({ScopeResolver.VISIBLE_SESSIONS})
             ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 5""", (step['task'],run['id'],run['session']))
         related=[{'id':m['run']+':'+m['key'],'run':m['run'],'role':'task_result','content':m['result'][:4000], 'result_ref':{'run_id':m['run'],'step_key':m['key']}} for m in related]
-        used=set()
+        # A complete explicit excerpt already carries the same historical message.
+        used = {source['message_ref'] for source in body.get('source_messages', [])
+                if source['next_offset'] is None}
         for m in related+list(reversed(recent)):
             if m['id'] in used: continue
             record={'message_id':m['id'],'run_id':m['run'],'role':m['role'],'content':m['content']}
             if 'result_ref' in m: record['result_ref']=m['result_ref']
-            size=len(json.dumps(record,ensure_ascii=False))
-            if essential+size+100>self.budget: continue
-            essential+=size+100; used.add(m['id']);body['history'].append(record)
+            used.add(m['id'])
+            body['history'].append(record)
+        body = self._bounded_snapshot(body, scope['step_spec']['goal'] if isolated else run['input'])
         with store.tx() as c:
             c.execute('INSERT OR IGNORE INTO context_snapshots(run,key,body) VALUES(?,?,?)',
                       (run['id'], step['key'], json.dumps(body, ensure_ascii=False)))
@@ -128,6 +116,24 @@ class ContextBuilder:
         if isolated:
             body['history'] = [entry for entry in body['history'] if entry['role'] == 'task_result']
         return body
+
+    def _bounded_snapshot(self, body, request):
+        limit = self.budget if self.budget is not None else SNAPSHOT_TARGET_BYTES
+        request_bytes = len(request.encode('utf-8')) if self.budget is not None else 0
+
+        def fits(candidate):
+            return len(json.dumps(candidate, ensure_ascii=False).encode('utf-8')) + request_bytes <= limit
+
+        if fits(body):
+            return body
+        bounded, changes = fit_context(body, snapshot_reductions(body), fits)
+        if changes:
+            logger.info('context snapshot storage reductions=%s', changes)
+        if not fits(bounded):
+            if self.budget is not None:
+                raise ValueError('Required context exceeds budget; refine the request')
+            logger.warning('required context snapshot exceeds storage target bytes=%d', limit)
+        return bounded
 
     def _source_steps(self, run, source_task):
         store = self.repo.store

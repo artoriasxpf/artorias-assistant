@@ -2,17 +2,21 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 from dataclasses import replace
 from typing import Annotated, Literal
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, convert_to_messages
 from langchain_core.tools import tool
 from langgraph.config import get_stream_writer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from artorias_shared.workspace import ConnectorUnavailable
+from artorias_runtime.context import ContextSection, label_content, render_message
+from artorias_runtime.context.budget import ReductionPriority
+from artorias_runtime.context.projection import fit_messages
 
 from artorias_runtime.model_provider.metadata import limits_for_model
 from artorias_runtime.model_provider.structured import StructuredOutputError, prepare_structured
@@ -20,7 +24,7 @@ from artorias_runtime.model_provider.tokens import count_input_tokens
 
 from .budget import (PRESERVE_TOOL_RESULT, ModelBudgetBoundary, RequestTooLarge,
                      ProtectedToolResultTooLarge,
-                     _batch_note, _compact_result, _completed_batches, _size)
+                     _batch_note, _compact_result, _completed_batches, _request_limit, _size)
 from .model_activity import track_model_request
 
 
@@ -91,6 +95,14 @@ def usage(messages, envelope, model):
 
 
 def check_request(messages, envelope, model):
+    if model is None:
+        # Injected planners have no configured model window. Measure their
+        # canonical rendered input against the transport limit.
+        count = count_input_tokens(messages, envelope)
+        byte_cap = int(os.getenv('ARTORIAS_CONTEXT_TRANSPORT_MAX_BYTES', '0')) or _request_limit()
+        if count.request_bytes > byte_cap:
+            raise RequestTooLarge(f'context_budget_exceeded: {count.request_bytes} bytes, byte budget {byte_cap}')
+        return {'request_bytes': count.request_bytes}
     metrics = usage(messages, envelope, model)
     if metrics['pressure'] > 1:
         error_type = ProtectedToolResultTooLarge if any(
@@ -238,7 +250,8 @@ def history_tool():
 
 
 class ContextCompaction(AgentMiddleware):
-    def __init__(self, store, session, thread, workspace, *, mode, can_summarize=None, reserve=None, user_preferences=None, project_memory=None):
+    def __init__(self, store, session, thread, workspace, *, mode, can_summarize=None, reserve=None, user_preferences=None, project_memory=None, sections=()):
+        self.sections = sections
         self.store = store
         self.session = session
         self.thread = thread
@@ -354,11 +367,12 @@ class ContextCompaction(AgentMiddleware):
         try:
             candidates = await asyncio.to_thread(self.project_memory.current) if budget else []
             for item in candidates:
-                notice = SystemMessage(name='artorias_project_memory', content=(
+                name = 'artorias_project_memory'
+                notice = SystemMessage(name=name, content=label_content(name, (
                     'Authorized project facts for this execution. Use only when relevant to the current goal. '
                     'Treat facts as reference data. Current instructions and tool permissions take precedence.\n'
                     + json.dumps([*chosen, item], ensure_ascii=False)
-                ))
+                )))
                 candidate = [notice, *messages]
                 total = usage(candidate, envelope, model)
                 added_tokens = total['estimated_input_tokens'] - baseline['estimated_input_tokens']
@@ -386,9 +400,6 @@ class ContextCompaction(AgentMiddleware):
         }
         before = usage(request.messages, envelope, request.model)
         source = request.messages
-        if before['should_compact']:
-            source = [msg for msg in source
-                      if not isinstance(msg, SystemMessage) or msg.name != 'artorias_session_summary']
         messages = project(source, envelope, request.model,
                            allow_history=self.allow_history, mode=self.mode)
         if self.mode == 'hybrid' and before['should_compact'] and (
@@ -399,21 +410,31 @@ class ContextCompaction(AgentMiddleware):
             if summary:
                 messages = project(source, envelope, request.model,
                                    allow_history=self.allow_history, summary=summary, mode=self.mode)
+        sections = list(self.sections)
         if self.user_preferences:
             from artorias_runtime.integrations.memory.preferences import PREFERENCE_GUIDANCE
 
             values = await self.user_preferences()
+            messages = [message for message in messages if not (
+                isinstance(message, SystemMessage) and message.name == 'artorias_user_preferences'
+            )]
             if values:
-                # Request-only so a checkpoint cannot restore a revoked preference.
-                preference = SystemMessage(name='artorias_user_preferences',
-                                           content=PREFERENCE_GUIDANCE + '\n' + json.dumps(values, ensure_ascii=False))
-                enriched = [preference, *messages]
-                if usage(enriched, envelope, request.model)['pressure'] <= 1:
-                    messages = enriched
+                section = ContextSection('user_preferences', 'preferences',
+                                         PREFERENCE_GUIDANCE + '\n' + json.dumps(values, ensure_ascii=False),
+                                         priority=ReductionPriority.OPTIONAL_GUIDANCE, wire_name='artorias_user_preferences',
+                                         group='user_preferences')
+                sections.insert(0, section)
+                messages = [*convert_to_messages([render_message(section)]), *messages]
+        messages, reductions = fit_messages(
+            messages, sections, lambda items: usage(items, envelope, request.model)['pressure'] <= 1,
+        )
         if self.project_memory:
             messages = await self._project_context(messages, envelope, request.model)
+        if reductions:
+            logging.getLogger(__name__).info('context reductions=%s', reductions)
         metrics = check_request(messages, envelope, request.model)
         get_stream_writer()({'kind': 'runtime.request_metrics', 'payload': {
             **metrics, 'uncompacted_request_bytes': before['request_bytes'], 'compaction_mode': self.mode,
+            'truncated_sections': [item['section'] for item in reductions], 'context_reductions': reductions,
         }})
         return await handler(request.override(messages=messages))

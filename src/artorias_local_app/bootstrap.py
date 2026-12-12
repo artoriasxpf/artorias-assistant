@@ -5,7 +5,6 @@ import os
 import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
-from functools import partial
 from dotenv import load_dotenv
 from artorias_runtime.storage.sqlite import Store
 from artorias_runtime.scheduler.ownership import sqlite_scheduler_owner
@@ -36,9 +35,8 @@ def create_workspace(store, session, run=None, task=None, *, registry=None, step
 
 def create_engine(data, store, **kwargs):
     from artorias_runtime.agent.service import DeepAgentRuntime
-    from artorias_runtime.tools.registry import build_tools
     kwargs.setdefault('workspace_factory', WorkspaceFactory(store, build_registry(store)))
-    if 'tool_factory' not in kwargs:
+    if 'tool_factory' not in kwargs and 'execution_service' not in kwargs:
         from artorias_runtime.tools.execution_service import ExecutionService
         from artorias_runtime.workspace.connectors.runner import configured_runners
         service = ExecutionService(data, store, runners=configured_runners())
@@ -63,10 +61,8 @@ def create_engine(data, store, **kwargs):
                                  external_access=lambda root, access: catalog._safe_root(str(root)))
         service.runners.setdefault(('device_fs',catalog.device_id),runner)
         service.runners.setdefault(('cloud_storage','cloud-default'),runner)
-        kwargs['tool_factory']=partial(build_tools,execution_service=service)
-    engine=DeepAgentRuntime(Path(data), store, **kwargs)
-    engine.execution_service=locals().get('service')
-    return engine
+        kwargs['execution_service'] = service
+    return DeepAgentRuntime(Path(data), store, **kwargs)
 
 
 def create_app(data=None, runtime_factory=None):

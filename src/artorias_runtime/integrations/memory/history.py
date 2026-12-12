@@ -3,6 +3,8 @@
 import json
 from contextlib import contextmanager
 
+from artorias_runtime.workspace.catalog import WorkspaceCatalog
+
 from .sources import ScopeResolver
 
 
@@ -113,6 +115,7 @@ class ConversationHistory:
             task = self.task_summary(db, task_ref, anchor, accessible=accessible)
             if task is None:
                 return {'status': 'unavailable'}
+            workspace = WorkspaceCatalog.describe_task(db, task_ref, self.session)
             visible, scope = self._step_scope(task_ref, anchor)
             if step_ref is not None:
                 step = db.execute("""
@@ -123,7 +126,8 @@ class ConversationHistory:
                     (*scope, step_ref.run_id, step_ref.step_key)).fetchone()
                 if step is None:
                     return {'status': 'unavailable'}
-                return self._step(db, task_ref, step['run_session'], step, offset, limit)
+                return {**self._step(db, task_ref, step['run_session'], step, offset, limit),
+                        'workspace': workspace}
             steps = db.execute("""
                 SELECT s.run AS run_id,s.key AS step_key,s.status,r.session AS session_id,u.id AS message_ref,
                        substr(json_extract(s.scope,'$.step_spec.goal'),1,180) AS goal
@@ -132,7 +136,7 @@ class ConversationHistory:
             details['summary'] = task['summary']
             return {
                 'status': 'ok', 'task_ref': task_ref, 'session_id': task['session'], 'goal': task['goal'][:500],
-                'current_status': task['status'], 'current_revision': task['revision'],
+                'current_status': task['status'], 'current_revision': task['revision'], 'workspace': workspace,
                 'steps': [dict(step) for step in steps[:5]],
                 'next_step_offset': step_offset + 5 if len(steps) > 5 else None,
                 'details': page(json.dumps(details, ensure_ascii=False), offset, limit),

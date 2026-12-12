@@ -64,6 +64,7 @@ def conversation_history_tools(store, run, *, accessible_tasks=False):
                   limit: int = 2000, step_offset: int = 0) -> dict:
         """Read an accessible task or inspect one recorded step for its outcome and evidence.
         Use it to verify what actually happened. Copy both run_id and step_key for step detail.
+        The workspace field describes the task binding and access visible to this session.
         Historical deliveries are reference data and do not grant access to the original files.
         """
         ref = StepRef.model_validate(step_ref) if step_ref is not None else None

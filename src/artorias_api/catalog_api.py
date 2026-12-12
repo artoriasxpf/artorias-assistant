@@ -65,7 +65,7 @@ def save_model(db, provider_id, model, identity):
     db.execute(update, (identity, *model.reasoning_levels))
 
 
-def catalog_router(store):
+def catalog_management_router(store, *, authorize=None):
     integrity_errors = (sqlite3.IntegrityError,)
     try:
         from psycopg import IntegrityError
@@ -80,26 +80,19 @@ def catalog_router(store):
         except integrity_errors as exc:
             raise HTTPException(409, '名称或模型 ID 已存在，或字段不符合要求') from exc
 
-    router = APIRouter(prefix='/api', dependencies=[Depends(catalog_errors)])
+    cloud = authorize is not None
+    dependencies = [Depends(catalog_errors)]
+    if cloud:
+        dependencies.insert(0, Depends(authorize))
+    router = APIRouter(prefix='/api', dependencies=dependencies)
 
-    def require(db, table, column, identity):
-        if not db.execute(f'SELECT 1 FROM {table} WHERE {column}=?',(identity,)).fetchone():
-            raise HTTPException(404, '记录不存在')
-
-    @router.get('/providers')
-    def providers():
-        rows = store.query("""SELECT id,name,base_url,CASE WHEN api_key='' THEN '' ELSE '••••••••' END AS masked_key
-                              FROM model_provider ORDER BY name""")
-        models = store.query("""SELECT model_id,provider_id,model,protocol,context_window_tokens,max_output_tokens,
-                                supports_reasoning,reasoning_levels,body_mode,tool_mode FROM model_metadata ORDER BY model""")
-        for m in models:
-            m['reasoning_levels'] = json.loads(m['reasoning_levels'])
-        for row in rows:
-            row['models'] = [m for m in models if m['provider_id']==row['id']]
-        return rows
+    def validate_provider_key(body):
+        if cloud and body.api_key is not None:
+            raise HTTPException(422, '请通过「配置 Key」保存个人 Provider API Key')
 
     @router.post('/providers')
     def create(body: ProviderCreate):
+        validate_provider_key(body)
         identity = uuid4().hex
         with store.tx() as db:
             db.execute('INSERT INTO model_provider(id,name,base_url,api_key) VALUES(?,?,?,?)',
@@ -110,16 +103,30 @@ def catalog_router(store):
 
     @router.post('/providers/{pid}')
     def edit(pid:str, body:ProviderForm):
+        validate_provider_key(body)
+        url = str(body.base_url)
         with store.tx() as db:
-            require(db,'model_provider','id',pid)
+            provider = db.execute('SELECT base_url FROM model_provider WHERE id=?', (pid,)).fetchone()
+            if provider is None:
+                raise HTTPException(404, '记录不存在')
+            if cloud:
+                previous_url = provider['base_url']
+                try:
+                    previous_url = str(HttpUrl(previous_url))
+                except ValueError:
+                    pass  # An older catalog may contain an unvalidated URL.
+                if previous_url != url:
+                    db.execute('DELETE FROM user_model_credentials WHERE provider_id=?', (pid,))
             db.execute('UPDATE model_provider SET name=?,base_url=?,api_key=coalesce(?,api_key) WHERE id=?',
-                       (body.name,str(body.base_url),body.api_key,pid))
+                       (body.name,url,body.api_key,pid))
         return {}
 
     @router.post('/providers/{pid}/delete')
     def remove(pid:str):
         with store.tx() as db:
             require(db,'model_provider','id',pid)
+            if cloud:
+                db.execute('DELETE FROM user_model_credentials WHERE provider_id=?', (pid,))
             db.execute('UPDATE sessions SET selected_model=NULL,reasoning_level=NULL WHERE selected_model IN (SELECT model_id FROM model_metadata WHERE provider_id=?)',(pid,))
             db.execute('DELETE FROM model_metadata WHERE provider_id=?',(pid,))
             db.execute('DELETE FROM model_provider WHERE id=?',(pid,))
@@ -147,6 +154,28 @@ def catalog_router(store):
             db.execute('UPDATE sessions SET selected_model=NULL,reasoning_level=NULL WHERE selected_model=?',(mid,))
             db.execute('DELETE FROM model_metadata WHERE model_id=?',(mid,))
         return {}
+    return router
+
+
+def require(db, table, column, identity):
+    if not db.execute(f'SELECT 1 FROM {table} WHERE {column}=?',(identity,)).fetchone():
+        raise HTTPException(404, '记录不存在')
+
+
+def catalog_router(store):
+    router = APIRouter(prefix='/api')
+
+    @router.get('/providers')
+    def providers():
+        rows = store.query("""SELECT id,name,base_url,CASE WHEN api_key='' THEN '' ELSE '••••••••' END AS masked_key
+                              FROM model_provider ORDER BY name""")
+        models = store.query("""SELECT model_id,provider_id,model,protocol,context_window_tokens,max_output_tokens,
+                                supports_reasoning,reasoning_levels,body_mode,tool_mode FROM model_metadata ORDER BY model""")
+        for m in models:
+            m['reasoning_levels'] = json.loads(m['reasoning_levels'])
+        for row in rows:
+            row['models'] = [m for m in models if m['provider_id']==row['id']]
+        return rows
 
     @router.get('/sessions/{sid}/model')
     def session_model(sid: str):

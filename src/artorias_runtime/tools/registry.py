@@ -64,7 +64,7 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=SearchArguments)
     def project_search(**kwargs) -> dict:
-        """Find candidate files or text lines in an authorized scope before reading the source. For literal punctuation, use {"query":".md)","mode":"literal"} to avoid regex errors."""
+        """Find candidate files or text lines in an authorized directory scope before reading the source. root must be a directory, never a file path; for a known file use project_read or project_read_many, or narrow with include. For literal punctuation, use {"query":".md)","mode":"literal"} to avoid regex errors."""
         args = SearchArguments(**kwargs)
         if args.snapshot_page:
             return file_operation(args.root or '.', 'read', True, lambda: analysis.snapshot_page(args))

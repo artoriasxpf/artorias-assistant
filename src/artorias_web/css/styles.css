@@ -21,8 +21,6 @@
   --violet: #a78bfa;
   --cyan: #4fc3e8;
   --orange: #f0a05a;
-  --content: 820px;
-  --gutter: 24px;
   --message-inset: 14px;
   font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--text);
@@ -112,13 +110,12 @@ main { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minm
 .header-actions { display: flex; gap: 8px; flex: none; }
 .header-actions button { font-size: .84rem; background: transparent; }
 
-.content-column {
-  width: min(100%, var(--content));
-  margin-inline: auto;
+#conversation {
+  container-type: inline-size;
 }
 #timeline, .composer-area {
   min-width: 0;
-  padding-inline: var(--gutter);
+  padding-inline: clamp(8px, 2.5cqi, 32px);
   scrollbar-gutter: stable both-edges;
 }
 #timeline {
@@ -525,7 +522,7 @@ dialog h2 { margin: 0 0 16px; font-size: 1.1rem; }
 #panel > button { margin: 0 6px 6px 0; }
 
 @media (max-width: 680px) {
-  :root { --gutter: 8px; --message-inset: 10px; }
+  :root { --message-inset: 10px; }
   body { grid-template-columns: 112px minmax(0, 1fr); }
   .sidebar { padding: 12px 6px; }
   .brand { margin: 0 4px 16px; }

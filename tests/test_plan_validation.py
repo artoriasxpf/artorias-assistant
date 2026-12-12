@@ -113,7 +113,8 @@ def test_repository_reference_retry_rolls_back_and_keeps_provider_output(tmp_pat
     result = asyncio.run(planner.TaskPlanner(store).plan(
         run, [{'id': task_id, 'revision': 0}], install=repo.install,
     ))
-    assert len(sent) == 2 and 'effective_criterion_ids' in sent[1][0]['content']
+    assert len(sent) == 2 and sent[1][-2]['name'] == 'artorias_planner_validation'
+    assert 'effective_criterion_ids' in sent[1][-2]['content']
     assert result.items[1].step_spec.wait_for[0].criterion_ref == 'C1'
     assert store.query('SELECT criterion_id FROM task_step_waits WHERE run=?', (run['id'],)) == [{'criterion_id': 'C1'}]
     failure, = store.query('SELECT attempt,stage,raw_output,errors FROM task_plan_failures WHERE run=?', (run['id'],))

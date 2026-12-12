@@ -24,10 +24,13 @@ class UserModelCredentials:
         key = hmac.digest(secret.encode(), b'artorias-user-provider-key-v1', 'sha256')
         return Fernet(base64.urlsafe_b64encode(key))
 
-    def save(self, user_id, provider_id, key):
+    def save(self, user_id, provider_id, key, *, expected_url=None):
         with self.store.tx() as db:
-            if not db.execute('SELECT 1 FROM model_provider WHERE id=?', (provider_id,)).fetchone():
+            provider = db.execute('SELECT base_url FROM model_provider WHERE id=?', (provider_id,)).fetchone()
+            if provider is None:
                 raise KeyError(provider_id)
+            if expected_url is not None and expected_url != provider['base_url']:
+                raise ValueError('Provider 的 Base URL 已更新，请刷新页面后重新配置 API Key')
             sealed = self.cipher().encrypt(json.dumps([user_id, provider_id, key]).encode()).decode()
             db.execute("""INSERT INTO user_model_credentials(user_id,provider_id,ciphertext) VALUES(?,?,?)
                 ON CONFLICT(user_id,provider_id) DO UPDATE SET ciphertext=excluded.ciphertext""",

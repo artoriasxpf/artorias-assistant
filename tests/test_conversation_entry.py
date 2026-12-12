@@ -34,7 +34,19 @@ def test_conversation_answers_or_reads_history_without_planning(tmp_path, monkey
         raise AssertionError('Conversation must not call Planner for an answer')
 
     monkeypatch.setattr(planner, 'create_model', unexpected_planner)
-    first_model = ConversationModel(disable_streaming=True, messages=iter([AIMessage(content='4')]))
+    prompts = []
+    offered = set()
+
+    class ObservedModel(ConversationModel):
+        def bind_tools(self, tools, **kwargs):
+            offered.update(tool.name for tool in tools)
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            prompts.append([(message.type, message.name, message.content) for message in messages])
+            return super()._generate(messages, *args, **kwargs)
+
+    first_model = ObservedModel(disable_streaming=True, messages=iter([AIMessage(content='4')]))
 
     def no_workspace(_):
         raise AssertionError('The conversation graph must not open a workspace')
@@ -42,6 +54,15 @@ def test_conversation_answers_or_reads_history_without_planning(tmp_path, monkey
     engine = DeepAgentRuntime(tmp_path, store, model_factory=lambda: first_model, workspace_factory=no_workspace)
     runtime = TaskRuntime(tmp_path, store, engine)
     asyncio.run(drive_scheduler(Scheduler(store, runtime), first))
+    assert [(role, name) for role, name, _ in prompts[0]] == [
+        ('system', None), ('system', 'artorias_workspace'), ('human', None),
+    ]
+    assert prompts[0][-1][2] == 'What is 2 + 2?'
+    assert 'runtime_location' not in prompts[0][0][2]
+    assert '"runtime_location": "local"' in prompts[0][1][2]
+    assert runtime.repo.workspaces.current(session)['id'] in prompts[0][1][2]
+    assert {'read_interaction', 'read_task', 'plan_task'} <= offered
+    assert {'project_read', 'project_list', 'run_python'}.isdisjoint(offered)
     assert [row['content'] for row in store.query("SELECT content FROM messages WHERE role='assistant'")] == ['4']
     assert sum(event['kind'] == 'model.started' for event in store.events(session, 0)) == 1
     assert not store.query('SELECT run FROM task_plans')
@@ -75,14 +96,17 @@ def test_persisted_handoff_is_resumed_and_installed_once(tmp_path, monkeypatch):
             'id': 'invalid-plan', 'name': 'plan_task',
             'args': {'request': 'Prepare a report', 'source_refs': [{'kind': 'message', 'ref': 'missing'}]},
         }]),
+        tool_call('read_interaction', message_ref=source),
         tool_call('plan_task', request='Prepare a report', source_refs=[{'kind': 'message', 'ref': source}]),
     ]))
     engine = DeepAgentRuntime(tmp_path, store, model_factory=lambda: first_model)
     runtime = TaskRuntime(tmp_path, store, engine)
     entry = ConversationEntry(store, run)
+    environment, binding = engine.conversation_environment(runtime.repo.workspaces, session)
 
     async def submit_before_worker_restart():
-        return [event async for event in engine.converse(run, entry.tools())]
+        tools = entry.tools(environment=environment, binding=binding)
+        return [event async for event in engine.converse(dict(run, workspace_environment=environment), tools)]
 
     events = asyncio.run(submit_before_worker_restart())
     statuses = [payload['status'] for kind, payload in events
@@ -94,6 +118,8 @@ def test_persisted_handoff_is_resumed_and_installed_once(tmp_path, monkeypatch):
     # Replaying the tool cannot replace the saved request.
     next(tool for tool in entry.tools() if tool.name == 'plan_task').invoke({'request': 'A different request'})
     assert entry.load()[1]['request'] == 'Prepare a report'
+    workspace = runtime.repo.workspaces.register('Other workspace', 'reports', kind='cloud_storage')
+    runtime.repo.workspaces.select(session, workspace['id'])
 
     draft = {'kind': 'tasks', 'question': '', 'tasks': [{
         'relation': 'new',
@@ -108,7 +134,13 @@ def test_persisted_handoff_is_resumed_and_installed_once(tmp_path, monkeypatch):
 
     class PlannerModel(ConversationModel):
         async def ainvoke(self, messages, **kwargs):
-            calls.append(json.loads(messages[-1]['content']))
+            assert [(item['role'], item.get('name')) for item in messages] == [
+                ('system', None), ('system', 'artorias_workspace'), ('user', None),
+            ]
+            assert 'JSON 示例' in messages[0]['content']
+            payload = json.loads(messages[-1]['content'])
+            assert 'workspace_environment' not in payload
+            calls.append(dict(payload, workspace_environment=json.loads(messages[1]['content'].split('\n', 1)[1])))
             return structured_reply(draft)
 
     monkeypatch.setattr(planner, 'create_model', lambda **_: PlannerModel(messages=iter([])))
@@ -121,15 +153,24 @@ def test_persisted_handoff_is_resumed_and_installed_once(tmp_path, monkeypatch):
     asyncio.run(drive_scheduler(Scheduler(store, runtime), run))
     assert len(calls) == 1 and calls[0]['input'] == 'Prepare a report based on that'
     assert calls[0]['confirmed_handoff']['sources'][0]['record']['content'] == original[:800]
+    assert calls[0]['workspace_environment']['workspace']['id'] == binding['id']
     snapshot = json.loads(store.query('SELECT body FROM context_snapshots WHERE run=?', (run['id'],))[0]['body'])
     carried, = snapshot['source_messages']
     assert carried['message_ref'] == source and carried['content'] == original[:8000]
     assert carried['next_offset'] == 8000
     results = [json.loads(event['payload']) for event in store.events(session, 0) if event['kind'] == 'tool.result']
-    page, = [json.loads(result['content']) for result in results if result['name'] == 'read_interaction']
+    page, = [json.loads(result['content']) for result in results
+             if result['name'] == 'read_interaction' and result.get('task_id')]
     assert page['content'] == original[8000:] and page['next_offset'] is None
     assert store.query('SELECT run FROM task_plans') == [{'run': run['id']}]
     assert store.query('SELECT status FROM task_steps') == [{'status': 'delivered'}]
+    task, = store.query('SELECT id FROM tasks')
+    assert runtime.repo.workspaces.task_binding(task['id'], session)['id'] == binding['id']
+    assert runtime.repo.workspaces.current(session)['id'] == workspace['id']
+    store.submit(session, 'Where was the report prepared?', 'lookup')
+    history = ConversationEntry(store, store.claim()).history
+    record = history.read_task(task['id'], None, 0, 800, 0)
+    assert record['workspace']['id'] == binding['id']
     assert store.query("SELECT content FROM messages WHERE run=? AND role='assistant'", (run['id'],))[0]['content'] == 'Report prepared'
 
 

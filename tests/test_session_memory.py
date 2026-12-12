@@ -143,6 +143,8 @@ def test_out_of_order_runs_and_lease_takeover(deployment, monkeypatch):
 def test_transactional_publication_scope_and_planner(deployment, monkeypatch):
     store, client, server = deployment
     session = store.session()
+    failed = submit(store, session, 'failed before summary coverage')
+    store.finish(failed, 'failed')
     first, paused = [submit(store, session, key) for key in ('completed', 'paused')]
     complete(store, first)
     store.finish(paused, 'waiting')
@@ -183,6 +185,10 @@ def test_transactional_publication_scope_and_planner(deployment, monkeypatch):
     assert 'question second' in [row['content'] for row in sent[1]['recent']]
     assert 'question second' not in [row['content'] for row in sent[0]['recent']]
     assert 'question paused' not in [row['content'] for row in sent[1]['recent']]
+    raw = [(row['role'], row['content']) for row in sent[1]['recent']]
+    assert raw.count(('user', 'question failed before summary coverage')) == 1
+    assert ('user', 'question next') not in raw
+    assert raw[:2] == [('user', 'question failed before summary coverage'), ('user', 'question second')]
     second_ref, = [row for row in sent[1]['recent'] if row['content'] == 'question second']
     assert second_ref['message_ref'] and second_ref['run_id']
 
@@ -250,9 +256,11 @@ def test_chat_injects_summary_but_scoped_execution_does_not(deployment, tmp_path
     for index in range(16):
         complete(store, submit(store, session, f'later-{index}'))
     requests = []
+    tool_bindings = []
 
     class Model(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):
+            tool_bindings.append({tool.name for tool in tools})
             return self
 
         def _generate(self, messages, *args, **kwargs):
@@ -285,7 +293,16 @@ def test_chat_injects_summary_but_scoped_execution_does_not(deployment, tmp_path
         return [event async for event in engine.execute(runtime._scope(task, step))]
 
     assert any(kind == 'step.submitted' for kind, _ in asyncio.run(execute_step()))
-    assert not any('Earlier decision' in str(message.content) for message in requests[1])
+    execution = requests[1]
+    assert not any('Earlier decision' in str(message.content) for message in execution)
+    snapshot_index, = [i for i, message in enumerate(execution) if message.name == 'artorias_task_snapshot']
+    snapshot = execution[snapshot_index]
+    expected = json.loads(store.query('SELECT body FROM context_snapshots WHERE run=?', (task['id'],))[0]['body'])
+    assert snapshot.type == 'system'
+    assert json.loads(snapshot.content.split('\n', 1)[1]) == expected
+    assert execution[snapshot_index + 1].name == 'artorias_available_evidence'
+    assert [m.content for m in execution if m.type == 'human'] == ['question scoped']
+    assert {'project_read', 'finish_step'} <= set.union(*tool_bindings)
 
 
 def test_explicit_preferences_across_sessions(deployment, tmp_path):
@@ -706,11 +723,8 @@ def test_history_tools_resolve_summary_evidence_and_task_steps(deployment, tmp_p
             return {}
 
     class Memory:
-        async def context(self, run, *, include_current):
-            assert include_current
-            return {'entries': [{'message_ids': [assistant['id']], 'text': 'Report discussion'}]}, [
-                dict(run=current['id'], id=user_ref(current), role='user', content='What happened?'),
-            ]
+        async def context(self, run):
+            return {'entries': [{'message_ids': [assistant['id']], 'text': 'Report discussion'}]}, []
 
     model = Model(disable_streaming=True, messages=iter([
         AIMessage(content='', tool_calls=[{'name': 'read_interaction', 'args': ref, 'id': 'recall', 'type': 'tool_call'}]),

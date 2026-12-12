@@ -163,8 +163,8 @@ def test_planner_retries_null_patch_with_field_feedback(tmp_path, monkeypatch):
     plan=asyncio.run(module.TaskPlanner(db).plan(run,[]))
     assert plan.items[0].task_patch.operations==[]
     assert len(calls)==2
-    assert calls[0][1]==calls[1][1]
-    assert 'tasks[0].task_patch' in calls[1][0]['content']
+    assert calls[0][-1] == calls[1][-1]
+    assert 'tasks[0].task_patch' in calls[1][-2]['content']
     assert [event['kind'] for event in db.events(run['session'],0)][-4:]==[
         'model.started','model.finished','model.started','model.finished',
     ]
@@ -193,7 +193,7 @@ def test_planner_stops_after_two_invalid_outputs(tmp_path, monkeypatch):
     monkeypatch.setattr(module,'create_model',lambda **_: Model())
     asyncio.run(Scheduler(db,TaskRuntime(tmp_path,db,engine=object())).execute(run))
     assert len(calls)==2
-    assert '必须返回有效的 JSON 对象' in calls[1][0]['content']
+    assert '必须返回有效的 JSON 对象' in calls[1][-2]['content']
     assert not db.query('SELECT * FROM task_plans')
     assert not db.query('SELECT * FROM task_steps')
     event=db.events(run['session'],0)[-1]
@@ -232,7 +232,7 @@ def test_deepseek_planner_requests_json_and_retries_blank_content(tmp_path, monk
     monkeypatch.setattr(module, 'create_model', lambda **_: model)
     assert asyncio.run(module.TaskPlanner(db).plan(run, [])).kind == 'clarify'
     assert [kwargs['response_format'] for _, kwargs in calls] == [{'type': 'json_object'}] * 2
-    assert '模型返回的正文为空' in calls[1][0][0]['content']
+    assert '模型返回的正文为空' in calls[1][0][-2]['content']
 
 
 def test_planner_accepts_single_fenced_json_and_reports_truncation(tmp_path, monkeypatch):
@@ -255,7 +255,7 @@ def test_planner_accepts_single_fenced_json_and_reports_truncation(tmp_path, mon
 
     monkeypatch.setattr(module, 'create_model', lambda **_: Model())
     assert asyncio.run(module.TaskPlanner(db).plan(run, [])).kind == 'chat'
-    assert '模型输出达到长度上限' in calls[1][0]['content']
+    assert '模型输出达到长度上限' in calls[1][-2]['content']
     assert len(calls) == 2
 
 
@@ -382,3 +382,47 @@ def test_group_chain_stays_together_across_runtime_attempts(tmp_path, task_group
         result_tool(first, session, task, rid, 'analyze').invoke({
             'run_id': rid, 'step_key': 'save_report',
         })
+
+
+def test_context_snapshot_golden_and_resume_reads_same_body(tmp_path):
+    db, run = setup(tmp_path)
+    repo = TaskRepository(db)
+    repo.install(run, Plan(kind='tasks', items=[plan_item(key='a', goal='inspect')]), [])
+    step, = db.query('SELECT * FROM task_steps')
+    builder = ContextBuilder(repo)
+    expected = {
+        'effective_requirements': {'goal': 'inspect', 'constraints': {}, 'criteria': {}},
+        'selection_policy': 'task-memory-v2',
+        'task': {'id': step['task'], 'status': 'open', 'summary': 'inspect；open',
+                 'progress': {'assessment_heads': {}, 'blockers': [], 'deliverables': [], 'milestones': []},
+                 'source_task': None, 'goal': 'inspect', 'revision': 0},
+        'execution_scope': {'goal': 'inspect', 'constraints': [], 'criteria': [], 'local_reviews': [],
+                            'criterion_refs': [], 'wait_for': [], 'source_message_refs': None},
+        'dependency_results': [], 'source_results': [], 'history': [], 'accepted_dependencies': [],
+        'claim_scope': {'required_ids': [], 'allowed_ids': []},
+    }
+    assert builder.build(run, step) == expected
+    persisted, = db.query('SELECT body FROM context_snapshots')
+    assert json.loads(persisted['body']) == expected
+    assert ContextBuilder(repo).build(run, step) == expected
+    assert len(db.query('SELECT body FROM context_snapshots')) == 1
+
+
+def test_context_snapshot_storage_target_cuts_large_historical_previews(tmp_path):
+    from artorias_runtime.tasks.context import SNAPSHOT_TARGET_BYTES
+
+    db = Store(tmp_path / 'storage.sqlite')
+    session = db.session()
+    for index in range(6):
+        db.submit(session, f'{index} ' + '大' * 6000, f'old-{index}')
+        db.finish(db.claim(), 'completed', 'previous reply')
+    db.submit(session, 'current request', 'new')
+    run = db.claim()
+    repo = TaskRepository(db)
+    repo.install(run, Plan(kind='tasks', items=[plan_item(key='a', goal='inspect')]), [])
+    step, = db.query('SELECT * FROM task_steps')
+    body = ContextBuilder(repo).build(run, step)
+    row, = db.query('SELECT body FROM context_snapshots')
+    assert len(row['body'].encode('utf-8')) <= SNAPSHOT_TARGET_BYTES
+    assert body['execution_scope']['goal'] == 'inspect'
+    assert [item['content'].split(' ', 1)[0] for item in body['history']] == ['3', '4', '5']

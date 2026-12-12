@@ -81,13 +81,17 @@ CREATE TABLE IF NOT EXISTS resource_changes(change_id TEXT PRIMARY KEY, task_id 
             ORDER BY w.name,w.id""", (owner, personal_location(owner)))
 
     def access_for(self, workspace, owner):
+        return self._access_for(self.store.query, workspace, owner)
+
+    @staticmethod
+    def _access_for(query, workspace, owner):
         if owner is None:
             if workspace.get('device_id') is not None:
                 raise PermissionError('设备工作空间需要所属账户')
             return WorkspaceAccess(access='write', allow_external=True)
         if workspace['location_id'] == personal_location(owner):
             return WorkspaceAccess(access='write', allow_external=False)
-        rows = self.store.query("""SELECT a.access FROM device_workspace_access a
+        rows = query("""SELECT a.access FROM device_workspace_access a
             JOIN workspace_locations l ON l.device_id=a.device_id
             JOIN devices d ON d.id=l.device_id
             WHERE l.id=? AND a.workspace_id=? AND d.owner_user_id=?""",
@@ -95,6 +99,27 @@ CREATE TABLE IF NOT EXISTS resource_changes(change_id TEXT PRIMARY KEY, task_id 
         if not rows or rows[0]['access'] not in ('read', 'write'):
             raise PermissionError('工作空间未发布或不属于当前账户')
         return WorkspaceAccess(access=rows[0]['access'], allow_external=False)
+
+    @classmethod
+    def describe_binding(cls, db, workspace, session):
+        owner = db.execute('SELECT principal FROM session_owners WHERE session=?', (session,)).fetchone()
+        try:
+            policy = cls._access_for(lambda sql, args: db.execute(sql, args).fetchall(),
+                                     workspace, owner['principal'] if owner else None)
+        except PermissionError:
+            return {'status': 'unavailable'}
+        restricted = db.execute("""SELECT 1 FROM session_workspaces
+            WHERE session=? AND workspace_id=? AND access='read'""", (session, workspace['id'])).fetchone()
+        access = 'read' if restricted or 'read' in (policy.access, workspace['binding_access']) else 'write'
+        return {**{key: workspace[key] for key in ('id', 'name', 'kind', 'location_id', 'root')},
+                'status': 'bound', 'access': access, 'allow_external_paths': policy.allow_external}
+
+    @classmethod
+    def describe_task(cls, db, task, session):
+        workspace = db.execute("""SELECT w.*,l.kind,l.device_id,b.access AS binding_access
+            FROM task_workspaces b JOIN workspaces w ON w.id=b.workspace_id
+            JOIN workspace_locations l ON l.id=w.location_id WHERE b.task=?""", (task,)).fetchone()
+        return cls.describe_binding(db, dict(workspace), session) if workspace else {'status': 'unknown'}
 
     def _binding(self, row):
         return dict(self.get(row['workspace_id']), binding_access=row['access'])

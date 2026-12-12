@@ -45,8 +45,9 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
     token=secrets.token_urlsafe(32)
     catalog=WorkspaceCatalog(store)
     app=FastAPI(title='Artorias Assistant',lifespan=lifespan)
-    from artorias_api.catalog_api import catalog_router
+    from artorias_api.catalog_api import catalog_management_router, catalog_router
     app.include_router(catalog_router(store))
+    app.include_router(catalog_management_router(store))
     if web_root is not None:
         app.mount('/static', StaticFiles(directory=web_root), name='static')
         @app.get('/dev/web-revision')

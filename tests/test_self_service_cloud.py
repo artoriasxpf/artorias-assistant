@@ -44,7 +44,14 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
         'relation': 'new', 'initial_requirements': {'goal': 'Write a note', 'constraints': [], 'criteria': []},
         'steps': [planner._example_step('note', 'Write the note')],
     }]}
-    fake = FakeModel(disable_streaming=True, messages=iter([
+    model_prompts = []
+
+    class WorkspacePromptModel(FakeModel):
+        def _generate(self, messages, *args, **kwargs):
+            model_prompts.append(messages[0].content)
+            return super()._generate(messages, *args, **kwargs)
+
+    fake = WorkspacePromptModel(disable_streaming=True, messages=iter([
         AIMessage(content='', tool_calls=[{'name': 'plan_task', 'id': 'plan-note',
                                            'args': {'request': 'Write note.txt'}}]),
         AIMessage(content=json.dumps(plan)),
@@ -179,6 +186,9 @@ def test_registered_device_workspace_runs_a_cloud_task(tmp_path, monkeypatch, re
                 e['kind'] for e in store.events(sid, 0)
             }
             assert set(used_credential) == {'owner-test-provider-key'}
+            assert '"runtime_location":"cloud"' in model_prompts[0]
+            assert '"execution_location":"connected_device"' in model_prompts[0]
+            assert workspace_id in model_prompts[0]
             assert store.query('SELECT ciphertext FROM user_model_credentials')[0]['ciphertext'] != 'owner-test-provider-key'
 
 

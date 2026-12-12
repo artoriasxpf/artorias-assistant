@@ -4,6 +4,7 @@ import json
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import SystemMessage
 
+from artorias_runtime.context import label_content
 from artorias_runtime.tasks.verification import available_evidence
 
 
@@ -24,7 +25,10 @@ class FinishStepEvidence(AgentMiddleware):
             "may be used in deliveries[].artifact_id.\n"
             + json.dumps({"available_evidence": evidence}, ensure_ascii=False, separators=(",", ":"))
         )
-        system = request.system_message or SystemMessage(content="")
-        content = system.content
-        content = content + notice if isinstance(content, str) else [*content, {"type": "text", "text": notice}]
-        return await handler(request.override(system_message=system.model_copy(update={"content": content})))
+        name = 'artorias_available_evidence'
+        message = SystemMessage(name=name, content=label_content(name, notice.strip()))
+        messages = list(request.messages)
+        first_interaction = next((index for index, item in enumerate(messages) if item.type != 'system'),
+                                 len(messages))
+        messages.insert(first_interaction, message)
+        return await handler(request.override(messages=messages))

@@ -462,7 +462,7 @@ def test_finish_step_receives_fresh_persisted_evidence(tmp_path, monkeypatch):
 
     class EvidenceModel(Model):
         def _generate(self, messages, *args, **kwargs):
-            system = next(message.text for message in messages if message.type == 'system')
+            system, = [message.text for message in messages if message.name == 'artorias_available_evidence']
             assert system.count('"available_evidence"') == 1
             data, _ = json.JSONDecoder().raw_decode(system[system.index('{"available_evidence"'):])
             items = data['available_evidence']

@@ -17,8 +17,9 @@ def password_digest(password: str, salt: bytes) -> bytes:
 
 
 class CloudAccounts:
-    def __init__(self, store, service_secret: str):
+    def __init__(self, store, service_secret: str, *, catalog_admins: frozenset[str] = frozenset()):
         self.store = store
+        self.catalog_admins = catalog_admins
         self.signing_key = hmac.digest(service_secret.encode(), b'artorias-cloud-account-v1', 'sha256')
         with store.tx() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS users(
@@ -62,7 +63,7 @@ class CloudAccounts:
         claim = f'{user_id}.{expires}.{secrets.token_hex(8)}'
         signature = hmac.digest(self.signing_key, claim.encode(), 'sha256').hex()
         return {
-            'user': {'id': user_id, 'username': username, 'email': email},
+            'user': self._profile(user_id, username, email),
             'access_token': f'acct1.{claim}.{signature}',
             'token_type': 'Bearer',
             'expires_in': TOKEN_LIFETIME,
@@ -84,6 +85,17 @@ class CloudAccounts:
     def is_registered(self, user_id: str) -> bool:
         return bool(self.store.query('SELECT 1 FROM users WHERE id=?', (user_id,)))
 
+    def _profile(self, id, username, email):
+        return {'id': id, 'username': username, 'email': email,
+                'can_manage_model_catalog': id in self.catalog_admins}
+
+    def require_catalog_admin(self, authorization: str = Header(default='')):
+        user_id = self.identify(authorization)
+        if user_id is None:
+            raise HTTPException(401, '请登录云端账户')
+        if user_id not in self.catalog_admins:
+            raise HTTPException(403, '需要云端模型目录管理权限')
+
     def router(self):
         router = APIRouter(prefix='/api/auth')
 
@@ -103,6 +115,7 @@ class CloudAccounts:
             if user_id is None:
                 raise HTTPException(401, '请登录云端账户')
             response.headers['Cache-Control'] = 'no-store'
-            return self.store.query('SELECT id,username,email FROM users WHERE id=?', (user_id,))[0]
+            row = self.store.query('SELECT id,username,email FROM users WHERE id=?', (user_id,))[0]
+            return self._profile(**row)
 
         return router
