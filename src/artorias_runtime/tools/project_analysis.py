@@ -44,7 +44,7 @@ class InventoryArguments(Arguments):
 
 class SearchArguments(Arguments):
     snapshot_page: bool = Field(default=False, description='Default false. Enable replayable literal search. Only query, root, cursor, and include_hidden may also be set.')
-    root: PathArgument | None = Field(default=None, description='Authorized search DIRECTORY (never a file path). Defaults to the workspace root when inventory_id is omitted. To search inside one known file, use project_read / project_read_many, or narrow with include.')
+    root: PathArgument | None = Field(default=None, description='Authorized search DIRECTORY (never a file path). Defaults to the workspace root when inventory_id is omitted.')
     inventory_id: str | None = Field(default=None, max_length=80, description='Optional inventory_id from project_inventory in this execution. Reuses its scope and filters. Omit root.')
     query: str = Field(min_length=1, max_length=256, description='Required single-line expression interpreted according to mode.')
     mode: Literal['name', 'literal', 'regex'] = Field(default='literal', description='Default literal. name matches names, literal matches exact text, and regex applies a valid pattern per line.')
@@ -58,6 +58,26 @@ class SearchArguments(Arguments):
     def validate_search(self):
         if self.root is not None and self.inventory_id is not None:
             raise ValueError('root 和 inventory_id 只能指定一个')
+        if '\n' in self.query or '\r' in self.query:
+            raise ValueError('搜索表达式必须在单行内')
+        if self.mode == 'regex':
+            try:
+                regex.compile(self.query)
+            except regex.error as error:
+                raise ValueError(f'无效正则表达式: {error}') from error
+        return self
+
+
+class SearchFileArguments(Arguments):
+    path: PathArgument = Field(description='Required authorized text file path to search by content.')
+    query: str = Field(min_length=1, max_length=256, description='Required single-line expression interpreted according to mode.')
+    mode: Literal['literal', 'regex'] = Field(default='literal', description='Default literal. literal matches exact text and regex applies a valid pattern per line.')
+    context_lines: int = Field(default=2, ge=0, le=2, description='Default 2. Lines before and after each text hit. Use 0 for the hit alone.')
+    max_hits: int = Field(default=50, ge=1, le=100, description='Default 50. Maximum hits per page.')
+    cursor: str | None = Field(default=None, max_length=80, description="Omit on the first page. Copy this search's next_cursor and repeat the other arguments.")
+
+    @model_validator(mode='after')
+    def validate_search_file(self):
         if '\n' in self.query or '\r' in self.query:
             raise ValueError('搜索表达式必须在单行内')
         if self.mode == 'regex':
@@ -394,6 +414,40 @@ class ProjectAnalysis:
                 reason = 'time_limit'
                 break
         return self._result('search', scan, stats, reason, hits=hits, root=root, filters=filters)
+
+    def search_file(self, args):
+        stats = coverage()
+        path = args.path
+        start_line = 0
+        observation = None
+        if args.cursor:
+            state = CACHED_SCANS.get(args.cursor, self.scope, 'search')
+            if not state or state.get('path') != path:
+                return stopped('cursor_expired')
+            start_line = state['start_line']
+            observation = state['observation']
+        deadline = monotonic() + 2
+        try:
+            response = self.workspace.analysis_search(
+                path, query=args.query, mode=args.mode, context_lines=args.context_lines,
+                max_hits=args.max_hits, start_line=start_line, observation=observation,
+                timeout_seconds=max(0.0, deadline - monotonic()), max_bytes=TEXT_BYTES,
+            )
+        except UnsupportedCapability:
+            return stopped('unsupported')
+        except (OSError, ValueError, KeyError):
+            return stopped('unreadable')
+        stats['read_bytes'] = response.get('read_bytes', 0)
+        if response.get('status') != 'ok':
+            return stopped(response.get('status') or 'unreadable')
+        hits = [dict(hit, path=path) for hit in response.get('hits', [])]
+        next_line = response.get('next_line')
+        reason = 'hit_limit' if next_line is not None else 'complete'
+        next_cursor = CACHED_SCANS.put(self.scope, 'search', {
+            'path': path, 'start_line': next_line, 'observation': response.get('observation'),
+        }) if next_line is not None else None
+        return {'hits': hits, 'coverage': stats, 'truncated': reason != 'complete',
+                'stop_reason': reason, 'next_cursor': next_cursor}
 
     @staticmethod
     def _metadata_limit(result):

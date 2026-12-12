@@ -56,6 +56,21 @@ def test_inventory_search_resume_and_read_versions(project):
     assert tools['project_write'].invoke({'path': 'a.txt', 'content': '重写'})['version']
 
 
+def test_project_search_file(project):
+    root, _, _, _, tools = project
+    (root / 'a.txt').write_text('第一行\n目标 一\n目标 二\n', encoding='utf-8')
+    args = {'path': 'a.txt', 'query': '目标', 'mode': 'literal', 'max_hits': 1}
+    first = tools['project_search_file'].invoke(args)
+    second = tools['project_search_file'].invoke({**args, 'cursor': first['next_cursor']})
+    assert [hit['line'] for hit in first['hits']] == [2]
+    assert first['stop_reason'] == 'hit_limit'
+    assert [hit['line'] for hit in second['hits']] == [3]
+    with pytest.raises(ValidationError):
+        tools['project_search_file'].invoke({'path': 'a.txt', 'root': '.', 'query': '目标'})
+    with pytest.raises(ValidationError):
+        tools['project_search_file'].invoke({'path': 'a.txt', 'mode': 'name', 'query': 'a'})
+
+
 def test_cjk_byte_budget_and_strict_schema(project):
     root, _, _, _, tools = project
     (root / 'x.txt').write_text('中' * 8000)

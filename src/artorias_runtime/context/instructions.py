@@ -1,7 +1,7 @@
 def file_instructions(tool_names):
     file_guidance = (
-        '已知单个文件路径用 project_read 或 project_read_many 读取，不要把它传给 project_search 的 root；'
-        'project_search 的 root 只接受目录。'
+        '已知单个文件要按匹配查找内容时，用 project_search_file（literal/regex）；'
+        '按范围读取时用 project_read 或 project_read_many。project_search 的 root 只接受目录，不要传文件路径。'
         '已知路径直接读，多个独立范围用一次 project_read_many。'
         '已知文件名、关键词或符号线索时，直接用 project_search 定位，再按命中行核实。'
         '目录分布未知时用 project_inventory 清点，再按未解决的问题选样阅读。'

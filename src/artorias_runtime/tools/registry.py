@@ -11,7 +11,7 @@ from .schemas.execution import CommandArguments, RunPythonArguments
 from .executor import WorkspaceToolExecutor
 from .change_plans import ChangePlans, PlanArguments
 from .project_analysis import (
-    InventoryArguments, ProjectAnalysis, ReadArguments, SearchArguments, stopped,
+    InventoryArguments, ProjectAnalysis, ReadArguments, SearchArguments, SearchFileArguments, stopped,
 )
 from .files import json_bytes
 
@@ -64,7 +64,7 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=SearchArguments)
     def project_search(**kwargs) -> dict:
-        """Find candidate files or text lines in an authorized directory scope before reading the source. root must be a directory, never a file path; for a known file use project_read or project_read_many, or narrow with include. For literal punctuation, use {"query":".md)","mode":"literal"} to avoid regex errors."""
+        """Find candidate files or text lines in an authorized directory scope before reading the source. root must be a directory, never a file path; for one known file use project_search_file. For literal punctuation, use {"query":".md)","mode":"literal"} to avoid regex errors."""
         args = SearchArguments(**kwargs)
         if args.snapshot_page:
             return file_operation(args.root or '.', 'read', True, lambda: analysis.snapshot_page(args))
@@ -72,6 +72,14 @@ def build_tools(ws, emit, *, execution_service=None):
         root = args.root or (inventory['root'] if inventory else '.')
         return measure('project_search', lambda: stopped('cursor_expired') if args.inventory_id and not inventory
                        else file_operation(root, 'read', True, lambda: analysis.search(args, inventory)))
+
+    @tool(args_schema=SearchFileArguments)
+    def project_search_file(**kwargs) -> dict:
+        """Search one known file by literal text or regex, returning matching lines with context and pagination. Use when the file is known but the line is not; for reading a known range use project_read. Example: {"path":"src/index.ts","mode":"regex","query":"^export function","context_lines":0}."""
+        args = SearchFileArguments(**kwargs)
+        return measure('project_search_file', lambda: file_operation(
+            args.path, 'read', False, lambda: analysis.search_file(args),
+        ))
 
     @tool(args_schema=ReadArguments)
     def project_read_many(**kwargs) -> dict:
@@ -204,7 +212,7 @@ def build_tools(ws, emit, *, execution_service=None):
         """Run Bash in a supported workspace sandbox after approval. Use for project commands and pipes. Example: {"command":"pwd"}. A write command such as touch is blocked in workspace_ro."""
         return await run_bound(CommandArguments.model_validate(kwargs), 'run_command')
 
-    tools = [project_inventory, project_search, project_read_many,
+    tools = [project_inventory, project_search, project_search_file, project_read_many,
              project_tree, project_list, project_read, project_write, project_edit,
              project_delete, project_move, project_mkdir, project_change_plan,
              project_change_apply, project_authorize, run_python]

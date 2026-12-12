@@ -70,7 +70,7 @@ def _result_excerpt(message, limit):
             pass
         else:
             if isinstance(payload, dict) and message.name in (
-                'project_inventory', 'project_search', 'project_read_many',
+                'project_inventory', 'project_search', 'project_search_file', 'project_read_many',
             ):
                 excerpt = {key: payload[key] for key in (
                     'stop_reason', 'truncated', 'next_cursor', 'inventory_id',
