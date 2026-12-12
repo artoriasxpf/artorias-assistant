@@ -127,4 +127,4 @@ Runtime 根据任务目标、搜索歧义和剩余总预算决定是否委派。
 
 分阶段验证只读批量工具、持久执行段、符号索引和委派。停用后续阶段的功能时，已有执行段和已批准清单仍需支持查询、取消和对账，并保留 journal、Blob 和权限记录。每阶段提交附固定夹具、配置、实际指标及失败样本。先以同一仓库和相同任务复现基线，再决定是否调整 recursion_limit。
 
-研究依据与相关设计：[Codex 工具使用指引](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/prompts/base_instructions/default.md)、[Aider repository map](https://aider.chat/docs/repomap.html)、[Claude Code 子 Agent](https://code.claude.com/docs/en/sub-agents)、[项目权限设计](permissions.md)、[Workspace 设计](workspace_design.md)。
+研究依据与相关设计：[Codex 工具使用指引](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/prompts/base_instructions/default.md)、[Aider repository map](https://aider.chat/docs/repomap.html)、[Claude Code 子 Agent](https://code.claude.com/docs/en/sub-agents)、[项目权限设计](../execution/permissions.md)、[Workspace 设计](workspace_design.md)。

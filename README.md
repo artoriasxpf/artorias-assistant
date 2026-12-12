@@ -36,14 +36,14 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 打开 [Assistant](http://127.0.0.1:8765)。Memory 提供 [Admin 调试台](http://127.0.0.1:8766/admin)，输入相同的令牌可运行就绪检查。两个启动命令都使用锁文件，首次运行时 uv 会安装对应项目的依赖。默认监听回环地址，本地令牌和 Host/Origin 校验面向本机访问。
 
-如需单进程开发，在 `.env` 设置 `ARTORIAS_MEMORY_MODE=embedded`，再从根目录运行 `uv run --locked --extra memory --env-file .env artorias-assistant`。使用仓库的 Compose 启动时，从根目录运行 `docker compose --env-file .env up --build -d`。Compose 使用独立 Memory 容器和数据卷，默认通过 `http://memory:8766` 连通两个服务。只有 Compose 文件显式传入的变量才会进入容器，调优项或 Runner 设置需要添加到对应服务的 `environment`。 [Memory Service 说明](services/memory/README.md) · [部署设计](docs/design/search_service_deployment.md)
+如需单进程开发，在 `.env` 设置 `ARTORIAS_MEMORY_MODE=embedded`，再从根目录运行 `uv run --locked --extra memory --env-file .env artorias-assistant`。使用仓库的 Compose 启动时，从根目录运行 `docker compose --env-file .env up --build -d`。Compose 使用独立 Memory 容器和数据卷，默认通过 `http://memory:8766` 连通两个服务。只有 Compose 文件显式传入的变量才会进入容器，调优项或 Runner 设置需要添加到对应服务的 `environment`。 [Memory Service 说明](services/memory/README.md) · [部署设计](docs/design/memory-search/search_service_deployment.md)
 
 ## 当前能力
 
 - **会话和事件**。网页左侧选择会话，右侧查看最新回合的回复和完整过程，向上滚动可加载早期回合。Enter 发送，Shift+Enter 换行，输入法组词期间由输入法处理 Enter。切换工作区会影响新任务，已有任务保留原绑定。
-- **Task 和 Work Plan**。Task Plan 建立步骤依赖。普通依赖等待前置步骤完成，用户确认依赖等待指定交付版本验收通过。较大的步骤可拆为多个工作单元，按依赖调度，汇总后交付。关键词召回由 Search 索引提供。[Task 设计](docs/design/task_design.md) · [通用 Work Plan](docs/design/general_task_work_plan.md)
-- **工作区文件**。支持工作区相对路径、授权的本机绝对路径和 `workspace://ID/path`。可通过 `project_tree` 浏览、`project_list` 完整列出直属条目及文件大小，也可清点、搜索、分页读取、编辑、移动和保存变更。已绑定工作区内可直接读写。当前步骤从用户交互确定的外部本机位置可直接读取，写入与删除需要已有授权或审批。macOS 可用系统窗口选择本机目录。默认云端逻辑空间由当前服务的数据目录托管。[工作区设计](docs/design/workspace_design.md) · [文件工具](docs/design/project_tooling.md)
-- **脚本与命令**。Python 接受脚本路径或内联代码；`run_python` 与 `run_command` 均使用就地执行，默认 `workspace_ro`，需要修改时显式用 `workspace_rw`。`run_command` 在 macOS Seatbelt 下执行 `bash -c`，默认关闭（`ARTORIAS_COMMAND_SHELL=0`）；开启后每次调用需授权，审批卡展示命令、可执行文件、读写目录和超时。就地执行在授权允许的范围内操作原目录。[run_command 与授权设计](docs/design/run_command_authorization.md) · [本地执行与远程 Runner](docs/design/local_agent_execution.md)
+- **Task 和 Work Plan**。Task Plan 建立步骤依赖。普通依赖等待前置步骤完成，用户确认依赖等待指定交付版本验收通过。较大的步骤可拆为多个工作单元，按依赖调度，汇总后交付。关键词召回由 Search 索引提供。[Task 设计](docs/design/task/task_design.md) · [通用 Work Plan](docs/design/task/general_task_work_plan.md)
+- **工作区文件**。支持工作区相对路径、授权的本机绝对路径和 `workspace://ID/path`。可通过 `project_tree` 浏览、`project_list` 完整列出直属条目及文件大小，也可清点、搜索、分页读取、编辑、移动和保存变更。已绑定工作区内可直接读写。当前步骤从用户交互确定的外部本机位置可直接读取，写入与删除需要已有授权或审批。macOS 可用系统窗口选择本机目录。默认云端逻辑空间由当前服务的数据目录托管。[工作区设计](docs/design/workspace/workspace_design.md) · [文件工具](docs/design/workspace/project_tooling.md)
+- **脚本与命令**。Python 接受脚本路径或内联代码；`run_python` 与 `run_command` 均使用就地执行，默认 `workspace_ro`，需要修改时显式用 `workspace_rw`。`run_command` 在 macOS Seatbelt 下执行 `bash -c`，默认关闭（`ARTORIAS_COMMAND_SHELL=0`）；开启后每次调用需授权，审批卡展示命令、可执行文件、读写目录和超时。就地执行在授权允许的范围内操作原目录。[run_command 与授权设计](docs/design/execution/run_command_authorization.md) · [本地执行与远程 Runner](docs/design/execution/local_agent_execution.md)
 
 ## 项目结构
 
@@ -68,7 +68,7 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 首次发送消息前，打开侧栏齿轮的「模型设置」，填写 Provider 的 Base URL 和 API Key，并确认其模型配置。本地密钥保存在 SQLite，管理 API 只返回掩码。未指定模型的本地会话按 Provider 名称和模型名称使用第一个可用模型。可在输入框下方选择本会话的模型和推理档位，设置从下一次 agent loop 开始生效。模型的正文结构化能力用于规划和参数修复，工具 strict 能力用于三个提交工具。
 
-模型的上下文窗口和输出上限从 `app.sqlite` 的 `model_metadata` 读取。DeepSeek Flash、V4 Pro 和旧 Flash 别名已内置。选择其他模型前，按实际 API 模型 ID 登记 `context_window_tokens` 和 `max_output_tokens`。[模型元数据与上下文预算](docs/design/context_compaction.md) · [结构化输出](docs/design/structured_model_output.md)
+模型的上下文窗口和输出上限从 `app.sqlite` 的 `model_metadata` 读取。DeepSeek Flash、V4 Pro 和旧 Flash 别名已内置。选择其他模型前，按实际 API 模型 ID 登记 `context_window_tokens` 和 `max_output_tokens`。[模型元数据与上下文预算](docs/design/agent/context_compaction.md) · [结构化输出](docs/design/agent/structured_model_output.md)
 
 ### 数据、工作区和搜索
 
@@ -111,7 +111,7 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 | `ARTORIAS_RUNNER_CONFIG` | 独立 Runner 读取的 JSON 文件，定义实际工作区映射、数据目录和可委托的额外目录 |
 | 路由及 Runner 配置中的 `token_env` | 指向保存共享密钥的环境变量名。每组 Runtime/Runner 的实际密钥值须一致 |
 
-本地 Assistant 已注册进程内 Runner。使用 Docker 后端时，需要本地 Docker 和已准备的执行镜像，可执行 `docker pull python:3.12-slim` 获取默认镜像。macOS 就地执行使用 Seatbelt，并支持经授权的额外本机目录。就地执行会向脚本注入 `ARTORIAS_WORK_DIR`；Python 入口额外注入 `ARTORIAS_IMPORT_DIR`。[Runner 启动与配置格式](docs/design/local_agent_execution.md#已实现的启动与部署方式)
+本地 Assistant 已注册进程内 Runner。使用 Docker 后端时，需要本地 Docker 和已准备的执行镜像，可执行 `docker pull python:3.12-slim` 获取默认镜像。macOS 就地执行使用 Seatbelt，并支持经授权的额外本机目录。就地执行会向脚本注入 `ARTORIAS_WORK_DIR`；Python 入口额外注入 `ARTORIAS_IMPORT_DIR`。[Runner 启动与配置格式](docs/design/execution/local_agent_execution.md#已实现的启动与部署方式)
 
 ## 数据、排障和测试
 
@@ -128,7 +128,7 @@ uv run --locked --extra dev pytest -q
 
 在 `services/memory/` 运行同一命令可测试独立 Memory。可选真实 macOS Seatbelt 测试使用 `uv run --locked --extra dev pytest tests/test_workspace_runner.py::test_seatbelt_runner_executes_when_available -q`，需要当前环境允许应用 `sandbox-exec`。
 
-进一步阅读可参考 [本机架构](docs/architecture/local_deepagents_architecture.md)、[云端架构](docs/architecture/cloud_runtime_architecture.md) 和 [权限设计](docs/design/permissions.md)。历史变更见 [Changelog](CHANGELOG.md)，版本说明见 [docs/releases](docs/releases/)。
+进一步阅读可参考 [本机架构](docs/architecture/local_deepagents_architecture.md)、[云端架构](docs/architecture/cloud_runtime_architecture.md) 和 [权限设计](docs/design/execution/permissions.md)。历史变更见 [Changelog](CHANGELOG.md)，版本说明见 [docs/releases](docs/releases/)。
 
 ### 在一台机器上分别启动 API 和 Runtime
 

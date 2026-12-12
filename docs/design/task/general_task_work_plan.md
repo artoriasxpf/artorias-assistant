@@ -12,12 +12,12 @@
 
 | 入口 | 实际行为 | 改造落点 |
 |---|---|---|
-| [task_schema.sql](../../src/artorias_server/storage/task_schema.sql)、[tasks/executor.py](../../src/artorias_server/tasks/executor.py) | task_plan 按 run 保存，task_steps 主键为 (run,key)。执行器按 run 重载原 plan、遍历 step，按 applied_revision 检查要求，图线程以 run:key 起始，交付后再汇总回复。 | 将首次意图规划和已创建 step 的派工分开。保留原始 turn、revision 与回复聚合关系。 |
-| [runtime/service.py](../../src/artorias_server/runtime/service.py) | 新 work plan 入口位于 analysis_plan 分支，默认只对符合条件的只读 step 开启。单元类型决定工具和上下文。部分额度、超时、请求过大异常依据 analyses.revision 是否推进选择重排或暂停，无 plan 时该分支重新抛错。 | 通用 attempt 执行器统一处理进度、预算和结果；领域工具提供自身回执。 |
-| [work/schema.sql](../../src/artorias_server/work/schema.sql)、[work/repository.py](../../src/artorias_server/work/repository.py)、[work/budget.py](../../src/artorias_server/work/budget.py) | 已有 unit 依赖选择、活动 attempt 唯一索引和模型调用预留。plan 唯一键仍是 (run,step_key)。默认 attempt/plan/task 调用上限分别为 24/80/300，consume 还检查 attempt 启动时间。 | 保留分层限额思路，将累计额度挂在稳定 step/task 上，覆盖直接执行、修复和最终汇总。 |
-| [scheduler/service.py](../../src/artorias_server/scheduler/service.py) | 本地单 worker 领取 run；work.requeue 更新原 run 的 step/job，work.pause 停放原计划。现有轮转能释放 worker，但依赖原 run。 | 按 unit 投递持久 job，用执行 run 记录一次实际派工，turn 维度单独聚合。 |
-| [tools/analysis/workplan.py](../../src/artorias_server/tools/analysis/workplan.py)、[location.py](../../src/artorias_server/tools/analysis/location.py)、[repository.py](../../src/artorias_server/tools/analysis/repository.py) | analysis 同时参与 initial_units、定位、分组、汇合、结果失效以及批次笔记管理；analysis_executions 以 run_id 为主键。 | 移出通用编排与执行态归属。保留批次、工具回执与笔记查询。 |
-| [tasks/reply.py](../../src/artorias_server/tasks/reply.py)、[sse/timeline.py](../../src/artorias_server/sse/timeline.py) | 最终回复与 timeline 已有独立代码入口，底层事件仍携带 run。 | 以原 turn 展示一条业务时间线，每次执行 run 可展开追踪。 |
+| [task_schema.sql](../../../src/artorias_server/storage/task_schema.sql)、[tasks/executor.py](../../../src/artorias_server/tasks/executor.py) | task_plan 按 run 保存，task_steps 主键为 (run,key)。执行器按 run 重载原 plan、遍历 step，按 applied_revision 检查要求，图线程以 run:key 起始，交付后再汇总回复。 | 将首次意图规划和已创建 step 的派工分开。保留原始 turn、revision 与回复聚合关系。 |
+| [runtime/service.py](../../../src/artorias_server/runtime/service.py) | 新 work plan 入口位于 analysis_plan 分支，默认只对符合条件的只读 step 开启。单元类型决定工具和上下文。部分额度、超时、请求过大异常依据 analyses.revision 是否推进选择重排或暂停，无 plan 时该分支重新抛错。 | 通用 attempt 执行器统一处理进度、预算和结果；领域工具提供自身回执。 |
+| [work/schema.sql](../../../src/artorias_server/work/schema.sql)、[work/repository.py](../../../src/artorias_server/work/repository.py)、[work/budget.py](../../../src/artorias_server/work/budget.py) | 已有 unit 依赖选择、活动 attempt 唯一索引和模型调用预留。plan 唯一键仍是 (run,step_key)。默认 attempt/plan/task 调用上限分别为 24/80/300，consume 还检查 attempt 启动时间。 | 保留分层限额思路，将累计额度挂在稳定 step/task 上，覆盖直接执行、修复和最终汇总。 |
+| [scheduler/service.py](../../../src/artorias_server/scheduler/service.py) | 本地单 worker 领取 run；work.requeue 更新原 run 的 step/job，work.pause 停放原计划。现有轮转能释放 worker，但依赖原 run。 | 按 unit 投递持久 job，用执行 run 记录一次实际派工，turn 维度单独聚合。 |
+| [tools/analysis/workplan.py](../../../src/artorias_server/tools/analysis/workplan.py)、[location.py](../../../src/artorias_server/tools/analysis/location.py)、[repository.py](../../../src/artorias_server/tools/analysis/repository.py) | analysis 同时参与 initial_units、定位、分组、汇合、结果失效以及批次笔记管理；analysis_executions 以 run_id 为主键。 | 移出通用编排与执行态归属。保留批次、工具回执与笔记查询。 |
+| [tasks/reply.py](../../../src/artorias_server/tasks/reply.py)、[sse/timeline.py](../../../src/artorias_server/sse/timeline.py) | 最终回复与 timeline 已有独立代码入口，底层事件仍携带 run。 | 以原 turn 展示一条业务时间线，每次执行 run 可展开追踪。 |
 
 本次为静态代码核对；表中默认值用于说明现状，目标预算由部署策略配置。
 

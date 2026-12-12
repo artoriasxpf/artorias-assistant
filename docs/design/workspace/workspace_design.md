@@ -1,6 +1,6 @@
 # Workspace 产品与工程设计
 
-当前端口和适配器命名见 [Workspace 和 Runner 端口](workspace_runner_ports.md)。
+当前端口和适配器命名见 [Workspace 和 Runner 端口](../execution/workspace_runner_ports.md)。
 
 版本：v0.5.0 · 2026-11-17
 

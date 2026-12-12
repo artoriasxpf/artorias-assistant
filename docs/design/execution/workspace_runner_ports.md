@@ -34,4 +34,4 @@ WorkspaceFilesPort 与可选文件能力定义在 `artorias_shared.workspace`。
 - Runtime 保存待审批计划，并在批准后使用 prepare 返回的 plan_hash 启动。拒绝时取消已准备执行。目录权限错误保留 path、access 和 error_code，设备拒绝保留权限错误，超时与取消使用执行结果状态。设备通信超时表示回执未确认，需要按 execution_id 核实。沙箱操作系统、设备能力与可访问目录依旧依赖部署配置。
 - Gateway 应用依赖 MailboxStore 的事务接口。Cloud 的组合入口 `artorias_cloud_app.gateway:create_app` 注入 PostgreSQL Store，SQLite 沿用原路径。Compose 已切换至该入口。手工启动 PostgreSQL Gateway 的部署需同步更新 factory。命令、回执、HTTP 路由和数据库表沿用原有结构。
 
-契约测试位于 [test_workspace_runner_ports.py](../../tests/test_workspace_runner_ports.py)。它用同一套期望分别运行直连端点和 Gateway + Device，后者通过进程内 HTTP/ASGI 走实际命令与回执。执行测试注入可控的进程启动钩子，验证生命周期、审批绑定、超时和取消。真实进程、沙箱和 PostgreSQL 由独立部署用例验证。
+契约测试位于 [test_workspace_runner_ports.py](../../../tests/test_workspace_runner_ports.py)。它用同一套期望分别运行直连端点和 Gateway + Device，后者通过进程内 HTTP/ASGI 走实际命令与回执。执行测试注入可控的进程启动钩子，验证生命周期、审批绑定、超时和取消。真实进程、沙箱和 PostgreSQL 由独立部署用例验证。

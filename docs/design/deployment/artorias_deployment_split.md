@@ -157,10 +157,10 @@ PostgreSQL 发布命令 artorias-migrate-postgres 执行 001_core.sql 和 002_ta
 | 本地安装 | App 托管一个独立 Search 进程，也可连接已有 Search。其余本机组件进程内调用 | 启动探测、退出回收及设备重启后的版本恢复有独立测试 |
 | 分进程发行 | deploy/cloud 提供 Linux 同机双 Runtime 清单、内部请求负载均衡、配置初始化和独立设备运行说明 | 自动化测试覆盖同机双进程接管、用户隔离、SSE 续读和设备回执；多宿主机 PostgreSQL 运行时及云厂商 VM 生命周期仍待实现 |
 
-设备接入采用管理员预配置位置与工作空间。一条文件工具调用等待回执最多 20 秒，超时后可按请求标识核对结果。跨节点调度、长期设备离线时自动挂起并唤醒 Job、网关数据保留策略和设备自助配对是后续发布项。当前可运行范围和配置样例见[部署手册](../../deploy/cloud/README.md)。
+设备接入采用管理员预配置位置与工作空间。一条文件工具调用等待回执最多 20 秒，超时后可按请求标识核对结果。跨节点调度、长期设备离线时自动挂起并唤醒 Job、网关数据保留策略和设备自助配对是后续发布项。当前可运行范围和配置样例见[部署手册](../../../deploy/cloud/README.md)。
 
 ## 12. 设备离线续跑与 PostgreSQL 执行后端
 
 设备通道为工具调用生成稳定的请求标识，在主库保存指令与最终回执。图停在工具节点时保存 Checkpoint，调度事务将 Run 或 Work Unit 标记为 device_waiting。后续领取发现已提交回执或达到等待截止时间时，原工作重新入队。下一 Worker 从同一图 Checkpoint 恢复，重入工具会消费已保存的回执。脚本或命令已开始时，设备按执行 ID 汇报最终状态。取消会阻止尚未投递的命令，已交付但未确认的副作用需核对。
 
-跨宿主机配置使用同一个 PostgreSQL 数据库和 artorias_runtime schema。会话、任务、租约、审批、事件、搜索 Outbox、设备收件箱及 Checkpoint 共享事务存储。业务写入沿用原仓储并通过 PostgreSQL 事务锁保持串行语义，图 Checkpoint 在写事务中校验 Runtime 租约。各宿主机可独立执行模型与工具，设备 SQLite 和 Blob 仍归设备。SQLite 同机和本地 All-in-One 入口继续可用。启用方法见[拆分部署手册](../../deploy/cloud/README.md)。
+跨宿主机配置使用同一个 PostgreSQL 数据库和 artorias_runtime schema。会话、任务、租约、审批、事件、搜索 Outbox、设备收件箱及 Checkpoint 共享事务存储。业务写入沿用原仓储并通过 PostgreSQL 事务锁保持串行语义，图 Checkpoint 在写事务中校验 Runtime 租约。各宿主机可独立执行模型与工具，设备 SQLite 和 Blob 仍归设备。SQLite 同机和本地 All-in-One 入口继续可用。启用方法见[拆分部署手册](../../../deploy/cloud/README.md)。

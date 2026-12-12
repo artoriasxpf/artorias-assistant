@@ -66,7 +66,7 @@ sequenceDiagram
 
 ### 管理员模型目录和用户密钥
 
-当前本地设置可增删 Provider 和模型，`model_provider` 同时存 Provider 配置和 Key，`model_metadata` 存模型协议、能力及窗口。Runtime 创建模型时使用这两份数据，结构化调用和上下文预算也读取模型能力。因此，模型元数据属于受管理的运行契约。 [本地模型管理接口](../../src/artorias_api/catalog_api.py) · [模型元数据](../../src/artorias_runtime/model_provider/metadata.py) · [模型创建](../../src/artorias_runtime/model_provider/factory.py)
+当前本地设置可增删 Provider 和模型，`model_provider` 同时存 Provider 配置和 Key，`model_metadata` 存模型协议、能力及窗口。Runtime 创建模型时使用这两份数据，结构化调用和上下文预算也读取模型能力。因此，模型元数据属于受管理的运行契约。 [本地模型管理接口](../../../src/artorias_api/catalog_api.py) · [模型元数据](../../../src/artorias_runtime/model_provider/metadata.py) · [模型创建](../../../src/artorias_runtime/model_provider/factory.py)
 
 | 数据 | 写入方 | 首版做法 |
 | --- | --- | --- |
@@ -102,7 +102,7 @@ Cloud API 从认证会话取得 `user_id`，Runtime 在后台执行或恢复时�
 | Workspace 和 Device | 独立核验设备及目录归属。用户拥有会话时，仍需具备目标工作空间的授权。Gateway 及 Device 继续核验位置和本机权限 |
 | Search 与后台执行 | Task 检索沿用以 Session 为分区的索引，用户搜索入口只能查询其有权访问的 Session。调度器领取内部 Run 后从其 Session 恢复用户主体及模型凭证 |
 
-目前 `UserCommands` 已包含 `require_session`、`require_run` 和按所有者列出会话的实现，可作为改造起点。仍需审计所有新暴露的资源接口，以及公共 API 到 Runtime 的用户身份传递。对旧的静态账号，只有通过明确的账号映射或迁移流程才能认领历史会话。缺少归属的会话默认无法通过云端用户接口读取。 [用户资源检查](../../src/artorias_runtime/application/user_sessions.py) · [Runtime API 认证](../../src/artorias_runtime/application/http.py) · [Task 召回分区](../../src/artorias_runtime/integrations/search/tasks/recall.py)
+目前 `UserCommands` 已包含 `require_session`、`require_run` 和按所有者列出会话的实现，可作为改造起点。仍需审计所有新暴露的资源接口，以及公共 API 到 Runtime 的用户身份传递。对旧的静态账号，只有通过明确的账号映射或迁移流程才能认领历史会话。缺少归属的会话默认无法通过云端用户接口读取。 [用户资源检查](../../../src/artorias_runtime/application/user_sessions.py) · [Runtime API 认证](../../../src/artorias_runtime/application/http.py) · [Task 召回分区](../../../src/artorias_runtime/integrations/search/tasks/recall.py)
 
 ### Workspace 登记与 Runtime 路由
 
@@ -118,7 +118,7 @@ Cloud API 从认证会话取得 `user_id`，Runtime 在后台执行或恢复时�
 | Gateway / Device | Gateway 使用动态设备凭证做握手和撤销检查。Device 保存凭证和目录授权。复用现有命令、回执和 WebSocket 传输 |
 | 搜索、Task 和数据 | 本地部署默认使用本机检索。两种 Runtime 各自持有会话、Task、检查点和事件，复用本机或云端自己的存储装配 |
 
-当前 Cloud 多用户 API 与本地聊天 Web UI 分开装配，云端还需把 Web UI 接入账户认证。设备路径仍由本机配置加载，Workspace 注册要把这一来源演进为本机可管理的授权存储。 [Cloud API](../../src/artorias_cloud_app/api.py) · [本地装配](../../src/artorias_local_app/bootstrap.py) · [设备 Runner 绑定](../../src/artorias_device/configured_runner.py) · [Gateway WebSocket](gateway_websocket.md)
+当前 Cloud 多用户 API 与本地聊天 Web UI 分开装配，云端还需把 Web UI 接入账户认证。设备路径仍由本机配置加载，Workspace 注册要把这一来源演进为本机可管理的授权存储。 [Cloud API](../../../src/artorias_cloud_app/api.py) · [本地装配](../../../src/artorias_local_app/bootstrap.py) · [设备 Runner 绑定](../../../src/artorias_device/configured_runner.py) · [Gateway WebSocket](gateway_websocket.md)
 
 ## 验收与评审项
 
@@ -128,4 +128,4 @@ Cloud API 从认证会话取得 `user_id`，Runtime 在后台执行或恢复时�
 
 ### Mac 并行部署端口
 
-云端环境统一使用原端口加 10000。API/SSE 为 `18765`，Search 为 `18766`，Runtime A/B 为 `18767/18768`，Gateway/WSS 为 `18769`，Runtime Router 为 `18770`。本地 All-in-One 和本地 Search 分别使用 `8765` 和 `8766`。在 Mac 与单台 VM 联调时，浏览器和 Device 可分别把 Mac 的 `18765`、`18769` 转发到 VM 的同名端口。 [Cloud 部署说明](../../deploy/cloud/README.md)
+云端环境统一使用原端口加 10000。API/SSE 为 `18765`，Search 为 `18766`，Runtime A/B 为 `18767/18768`，Gateway/WSS 为 `18769`，Runtime Router 为 `18770`。本地 All-in-One 和本地 Search 分别使用 `8765` 和 `8766`。在 Mac 与单台 VM 联调时，浏览器和 Device 可分别把 Mac 的 `18765`、`18769` 转发到 VM 的同名端口。 [Cloud 部署说明](../../../deploy/cloud/README.md)

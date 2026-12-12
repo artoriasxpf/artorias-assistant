@@ -95,7 +95,7 @@ docker compose --env-file .env -f compose.yaml -f postgres.yaml up --build -d
 
 ### Gateway WebSocket
 
-设备和 Runtime 的 Gateway 路由默认使用 WebSocket。代理需保留 Authorization 头并转发 `/devices/{location}/ws` 与 `/routes/{location}/ws` 的协议升级。先升级 Gateway，再升级设备与 Runtime。需要回滚传输时，在设备配置和相应 Runner 路由条目中分别设置 `"transport": "http"`。详见 [Gateway WebSocket 传输](../../docs/design/gateway_websocket.md)。
+设备和 Runtime 的 Gateway 路由默认使用 WebSocket。代理需保留 Authorization 头并转发 `/devices/{location}/ws` 与 `/routes/{location}/ws` 的协议升级。先升级 Gateway，再升级设备与 Runtime。需要回滚传输时，在设备配置和相应 Runner 路由条目中分别设置 `"transport": "http"`。详见 [Gateway WebSocket 传输](../../docs/design/deployment/gateway_websocket.md)。
 
 ## 使用自助账号执行本机 Workspace 任务
 

@@ -1,12 +1,12 @@
 # Task 关键词检索与召回方案
 
 > 部署版本更新：默认已切换到独立 HTTP 搜索服务。当前跨进程协议、outbox 同步、
-> 重建和部署方式以 [Search 独立部署方案](search_service_deployment.md) 为准。
+> 重建和部署方式以 [Search 独立部署方案](../memory-search/search_service_deployment.md) 为准。
 > 下文中的“同 SQLite 事务”“启动直接构建”描述保留用于 embedded 兼容实现；
 > 远端模式仅保证 Task 与 outbox 同事务，索引最终一致，启动不要求服务在线。
 
 
-本方案依赖 [通用分词与关键词匹配服务](text_search_service.md)，替换现有 Task 候选选择中的中文双字切分与词项交集计数。召回只决定把哪些 Task 交给规划器。它不会替规划器决定 `continue`、`refine`、`followup`，也不改变已关联 Task 的 Step 历史召回。
+本方案依赖 [通用分词与关键词匹配服务](../memory-search/text_search_service.md)，替换现有 Task 候选选择中的中文双字切分与词项交集计数。召回只决定把哪些 Task 交给规划器。它不会替规划器决定 `continue`、`refine`、`followup`，也不改变已关联 Task 的 Step 历史召回。
 
 ## Task 索引投影
 
@@ -30,7 +30,7 @@
 后台 worker 按集合内单调序号同步，服务端在同一事务中更新索引与消费位置，支持幂等重试。
 不能只用 `revision` 排序，因为交付更新摘要而不修改需求版本。
 本地 embedded 兼容模式仍使用同库事务。完整恢复及快照重建协议见
-[独立部署方案](search_service_deployment.md)。
+[独立部署方案](../memory-search/search_service_deployment.md)。
 
 ## 查询与融合流程
 

@@ -4,7 +4,7 @@
 
 - `run_command` 改为 `bash -c` + macOS Seatbelt + 目录/命令/读写三层授权；默认关闭，通过 `ARTORIAS_COMMAND_SHELL=1` 启用。
 - 删除 `isolated` / `workspace_copy` 兼容层，`run_python` 与 `run_command` 只保留就地 `workspace_ro` / `workspace_rw`。
-- 新增 [run_command 与授权设计](docs/design/run_command_authorization.md)。
+- 新增 [run_command 与授权设计](docs/design/execution/run_command_authorization.md)。
 
 ## 0.8.0
 
@@ -17,7 +17,7 @@
 - 拆分为 `artorias_shared`、`artorias_device`、`artorias_server`、`artorias_web`、`artorias_local_app` 五个包。
 - 组合根统一注入模型、workspace、工具、checkpoint、执行后端与 runner。
 - 服务端不再导入设备实现；远端连接器需要显式注入。
-- 详见 [v0.7 模块拆分说明](docs/design/module_split_v0.7.md)。
+- 详见 [v0.7 模块拆分说明](docs/design/deployment/module_split_v0.7.md)。
 
 ## 0.6.0
 

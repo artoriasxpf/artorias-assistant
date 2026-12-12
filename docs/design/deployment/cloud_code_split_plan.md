@@ -1,6 +1,6 @@
 # 云端目标架构代码拆分计划
 
-当前端口和适配器命名见 [Workspace 和 Runner 端口](workspace_runner_ports.md)。
+当前端口和适配器命名见 [Workspace 和 Runner 端口](../execution/workspace_runner_ports.md)。
 
 日期：2026-11-18。分析基线：v0.5.0；实施进展：v0.5.1 第一阶段拆分。第 2 节保留拆分前问题，第 10 节列出实际完成项；其余目标服务不代表已经实现。
 
@@ -14,9 +14,9 @@
 
 参考与优先级：
 
-- [cloud_runtime_architecture.md](../architecture/cloud_runtime_architecture.md)：云端最终拓扑，部分“第一版”描述已过时。
-- [task_design.md](task_design.md)：当前 Task 与 Step 行为及需求演进；当前已经有任务拆分。
-- [workspace_design.md](workspace_design.md)：v0.5 空间绑定与备份语义。
+- [cloud_runtime_architecture.md](../../architecture/cloud_runtime_architecture.md)：云端最终拓扑，部分“第一版”描述已过时。
+- [task_design.md](../task/task_design.md)：当前 Task 与 Step 行为及需求演进；当前已经有任务拆分。
+- [workspace_design.md](../workspace/workspace_design.md)：v0.5 空间绑定与备份语义。
 - runtime_worker_design.md：本轮讨论形成的独立 Worker 方案；关键决策在本文重述，项目内未假设该文件已经存在。
 
 冲突处理：早期云端设计的 WorkItem 对应本计划 Job；Attempt 统一落在 JobAttempt，并携带 Run/Step 引用，避免无必要同时维护 JobAttempt 和 RunAttempt 两套权威状态。原设计“同 Session 串行”作为迁移初期策略；未来独立 Task 并发须显式放开，不能在增加 Worker 时悄悄改变语义。

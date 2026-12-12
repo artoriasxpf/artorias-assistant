@@ -154,7 +154,7 @@ flowchart LR
 | 下轮看见什么、为何召回或漏召回 | src/artorias_server/tasks 下的 attempts.py、context.py、results.py；integrations/search/tasks、integrations/search/worker.py；services/memory/src/artorias_memory_service/engine | context_snapshots、tasks.progress/summary、候选来源、投影版本、同步记录 |
 | 用户看到哪一层结果 | src/artorias_server/tasks/reply.py、scheduler/service.py、api/app.py 的 timeline、events、reviews 路由 | task.delivered、review.requested/resolved、work.unit.failed、run.failed、assistant 最终消息 |
 
-任务业务表定义集中在 [task_schema.sql](../../src/artorias_server/storage/task_schema.sql)。单元表定义见 [work/schema.sql](../../src/artorias_server/work/schema.sql)。流程回归入口包括 [计划与跨回合恢复测试](../../tests/test_plan_validation.py)、[需求版本测试](../../tests/test_task_revisions.py)、[记忆与用户审核测试](../../tests/test_task_memory.py)、[通用单元执行测试](../../tests/test_general_execution.py) 和 [搜索测试](../../tests/test_task_search.py)。
+任务业务表定义集中在 [task_schema.sql](../../../src/artorias_server/storage/task_schema.sql)。单元表定义见 [work/schema.sql](../../../src/artorias_server/work/schema.sql)。流程回归入口包括 [计划与跨回合恢复测试](../../../tests/test_plan_validation.py)、[需求版本测试](../../../tests/test_task_revisions.py)、[记忆与用户审核测试](../../../tests/test_task_memory.py)、[通用单元执行测试](../../../tests/test_general_execution.py) 和 [搜索测试](../../../tests/test_task_search.py)。
 
 ## 历史文档的适用范围与下一步演进
 
