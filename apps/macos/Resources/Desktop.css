@@ -79,3 +79,9 @@ pre, .reply-code { background: var(--surface-2); color: var(--text); }
 dialog { box-shadow: 0 15px 60px #0002; }
 dialog::backdrop { background: #121c2340; }
 ::-webkit-scrollbar-thumb { background-color: var(--line); }
+
+.desktop-login { margin-top: 16px; }
+#deviceList { overflow-x: auto; }
+#localDeviceControls { flex-wrap: wrap; }
+#localAuthDialog, #accountLogoutDialog { width: min(400px, calc(100% - 40px)); }
+#localAuthDialog input { margin-bottom: 12px; }

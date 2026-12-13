@@ -28,6 +28,13 @@ struct Artorias: App {
                 Button("重新连接") { Task { await lifecycle.desktop.connect() } }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
             }
+            CommandMenu("助理") {
+                Button("云端账户…") { lifecycle.desktop.command("account") }
+                ForEach(Destination.sidebar) { item in
+                    Button(item.title) { lifecycle.desktop.command(item.rawValue) }
+                }
+                Button("返回会话") { lifecycle.desktop.command("home") }
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("模型设置…") { lifecycle.desktop.command("models") }.keyboardShortcut(",")
             }
@@ -47,6 +54,16 @@ struct Workspace: View {
                 Button { desktop.command("new") } label: {
                     Label("新会话", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading)
                 }.controlSize(.large)
+                ForEach(Destination.sidebar) { item in
+                    Button { desktop.command(item.rawValue) } label: {
+                        Label(item.title, systemImage: item.symbol)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(7)
+                            .background(desktop.destination == item ? Color.teal.opacity(0.18) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
                 TextField("搜索会话标题", text: $desktop.query)
                     .textFieldStyle(.roundedBorder).focused($searching)
                 Button("搜索会话") { searching = true }.keyboardShortcut("f").frame(height: 0).clipped()
@@ -63,15 +80,33 @@ struct Workspace: View {
                                 }.padding(.vertical, 5).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain).help(row.title)
-                            .listRowBackground(row.active && !desktop.settings ? Color.teal.opacity(0.18) : Color.clear)
+                            .listRowBackground(row.active && desktop.destination == .home ? Color.teal.opacity(0.18) : Color.clear)
                         }
                     }
                 }.listStyle(.sidebar).padding(.horizontal, -12)
                 Divider()
-                Button { desktop.command(desktop.settings ? "home" : "models") } label: {
-                    Label(desktop.settings ? "返回会话" : "模型设置",
-                          systemImage: desktop.settings ? "arrow.left" : "gearshape")
-                }.buttonStyle(.plain).padding(.bottom, 14)
+                HStack {
+                    if desktop.accountName.isEmpty {
+                        Button { desktop.command("account") } label: {
+                            Label("登录云端账户", systemImage: "person.crop.circle")
+                        }.buttonStyle(.plain).disabled(!desktop.accountReady)
+                    } else {
+                        Menu {
+                            Button("退出登录…") { desktop.command("account") }
+                        } label: {
+                            Label(desktop.accountName, systemImage: "person.crop.circle.fill")
+                                .lineLimit(1)
+                        }.menuStyle(.borderlessButton).help(desktop.accountName)
+                    }
+                    Spacer()
+                    Menu {
+                        Button("模型设置…") { desktop.command("models") }
+                        Button("设备管理") { desktop.command("devices") }
+                    } label: {
+                        Label("设置", systemImage: "gearshape").labelStyle(.iconOnly)
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("设置")
+                }.padding(.bottom, 14)
             }
             .padding(.horizontal, 14).navigationSplitViewColumnWidth(min: 195, ideal: 246, max: 340)
             .disabled(!desktop.connected)
@@ -90,9 +125,9 @@ struct Workspace: View {
                     ProgressView("正在连接本地助理…")
                 }
             }
-            .navigationTitle(desktop.settings ? "模型设置" : "Artorias")
+            .navigationTitle(desktop.destination.title)
             .toolbar {
-                if desktop.settings {
+                if desktop.destination != .home {
                     Button("返回会话") { desktop.command("home") }
                 } else {
                     Button("项目文件", systemImage: "folder") { desktop.command("files") }

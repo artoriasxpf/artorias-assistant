@@ -9,6 +9,8 @@ from playwright.sync_api import sync_playwright
 APP = Path(__file__).resolve().parents[1]
 WEB = APP.parents[1] / "src/artorias_web"
 sent = []
+device = {}
+account = {"user": None}
 
 
 def respond(route):
@@ -23,6 +25,27 @@ def respond(route):
     if not path.startswith("/api/"):
         return route.fulfill(status=404)
     assert req.headers["x-artorias-token"] == "test"
+    if path == "/api/cloud-account/login":
+        assert req.post_data_json["identifier"] == "mac"
+        account["user"] = {"username": "mac"}
+        return route.fulfill(json=account)
+    if path == "/api/cloud-account/logout":
+        account["user"] = None
+        return route.fulfill(json=account)
+    if path == "/api/cloud-account":
+        return route.fulfill(json=account)
+    if path.startswith("/api/cloud-account/devices"):
+        if not account["user"]:
+            return route.fulfill(status=401, json={"detail": "请先登录云端账户"})
+        if path.endswith("/bind"):
+            device["location_id"] = "mac1"
+        if path.endswith("/start"):
+            device.update(running=True, online=True)
+        if path.endswith("/stop"):
+            device.update(running=False, online=False)
+        devices = [{"name": "Mac", "device_id": "mac1", "online": device.get("online"),
+                    "workspaces": [{"name": "Documents", "access": "read"}]}] if device else []
+        return route.fulfill(json={"local": device, "devices": devices})
     if path.endswith("/sessions"):
         return route.fulfill(json={"id": "c"} if req.method == "POST" else [
             {"id": key, "title": "同名 · 项目"} for key in ("a", "b")])
@@ -68,9 +91,46 @@ with sync_playwright() as playwright:
     page.evaluate("artoriasAction('select', 'b')")
     page.wait_for_function("state.sessions[1].active && document.querySelector('#workspace').title.endsWith('/b')")
     page.evaluate("artoriasAction('models')")
-    page.wait_for_function("state.settings")
+    page.wait_for_function("state.page === 'models'")
+    page.evaluate("artoriasAction('devices')")
+    page.wait_for_function("state.page === 'devices' && state.accountReady")
+    page.locator(".desktop-login").click()
+    page.locator("#cloudAuthMode").click()
+    assert page.locator("#cloudEmailField").is_visible()
+    page.locator("#cloudAuthMode").click()
+    page.locator("[name=identifier]").fill("mac")
+    page.locator("#cloudAuthForm [name=password]").fill("test-only")
+    page.locator("#cloudAuthSubmit").click()
+    page.wait_for_function("state.accountName === 'mac'")
+    page.locator("#bindLocalDevice").click()
+    page.locator("#localDeviceConnection").click()
+    page.get_by_text("此设备已绑定 · 在线", exact=True).wait_for()
+    page.locator("#deviceList .provider-name").click()
+    page.get_by_text("Documents", exact=True).wait_for()
+    page.locator("#localDeviceConnection").click()
+    page.get_by_text("此设备已绑定 · 离线", exact=True).wait_for()
+    account["user"] = None
+    page.locator("#refreshDevices").click()
+    page.locator(".desktop-login").wait_for()
+    assert not page.locator("#deviceList .provider-name").count()
+    page.evaluate("artoriasAction('account')")
+    page.locator("[name=identifier]").fill("mac")
+    page.locator("#cloudAuthForm [name=password]").fill("test-only")
+    page.locator("#cloudAuthSubmit").click()
+    page.wait_for_function("state.accountName === 'mac'")
+    page.evaluate("artoriasAction('account')")
+    page.locator("#confirmAccountLogout").click()
+    page.wait_for_function("state.accountName === '' && state.page === 'devices'")
+    assert not page.locator("#localDeviceControls").is_visible()
+    page.evaluate("artoriasAction('home')")
+    page.locator("#input").fill("保留草稿")
+    page.evaluate("artoriasAction('devices')")
+    page.evaluate("artoriasAction('home')")
+    assert page.locator("#input").input_value() == "保留草稿"
+    page.evaluate("artoriasAction('account')")
+    page.locator("#cloudAuthCancel").click()
     page.evaluate("artoriasAction('new')")
-    page.wait_for_function("state.sessions[0].id === 'c' && !state.settings")
+    page.wait_for_function("state.sessions[0].id === 'c' && state.page === 'home'")
     page.get_by_text("整理文件", exact=True).click()
     page.locator("#send").click()
     page.get_by_text("整理完成", exact=True).first.wait_for()
