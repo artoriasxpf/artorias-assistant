@@ -1,0 +1,27 @@
+# Artorias for Mac
+
+在 macOS 14+ 安装 Xcode 16 或对应命令行工具、uv，首次构建需要联网下载 Python 依赖。请在完整仓库根目录执行以下命令。
+
+```sh
+bash apps/macos/build.sh
+open apps/macos/build/Artorias.app
+```
+
+脚本使用 uv.lock 同步项目 .venv 并保留额外安装的包。生成的 .app 已做本地临时签名，可复制到「应用程序」。它记录构建时的仓库绝对路径，移动仓库后请重新构建。分发给其他电脑需要在目标机器构建。源码压缩包解压后使用新的 data 目录。要查看原有会话，请将 apps/macos 放到原仓库相同版本下构建，或预先启动原有本地服务。
+
+## 使用
+
+- 默认连接 127.0.0.1:8765。端口空闲时从仓库目录启动 artorias-assistant --memory managed --no-browser --port 8765，沿用原有 .env 数据和工作区配置。使用外部 Memory 时请先启动对应的 Assistant。
+- 首次使用按 ⌘, 配置模型。⌘N 新会话，⌘F 搜索标题，⌘L 聚焦输入，⇧⌘R 重新连接。重新连接会重新加载页面，请先保留尚未发送的草稿。
+- 输入框下切换工作区与模型。工具栏依次打开项目文件、会话权限和变更记录。新会话的建议只填入空输入框，按回车发送。
+- ⌘Q 退出时通知本应用启动的服务关闭。若本地服务由终端启动，请在终端管理它。启动日志位于 ~/Library/Logs/Artorias.log。
+- 桌面资源依赖 master 90036b3 的 Web 控件 ID 和会话按钮标题格式。升级时执行下列测试，并在 Mac 验证弹窗、文件下载、浅深色、关闭重开、服务退出和外部服务复用。
+
+## 交互测试
+
+```sh
+uv run --no-project --with playwright playwright install chromium
+uv run --no-project --with playwright python apps/macos/Tests/desktop.py
+```
+
+测试加载真实 Web 模块，用模拟 HTTP/SSE 和消息桥验证交互。可指定 CHROMIUM 环境变量使用已有浏览器。原生构建使用 build.sh。
