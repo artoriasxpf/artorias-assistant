@@ -6,25 +6,49 @@ document.head.append(style);
 
 const sessionButtons = () => [...byId('sessions').querySelectorAll('button.session')];
 const sessionID = button => button.title.split(' · ').at(-1);
+const avatar = byId('accountAvatar');
+const login = document.createElement('button');
+login.textContent = '登录云端账户';
+login.className = 'primary desktop-login';
+login.onclick = () => avatar.click();
+byId('deviceList').after(login);
+
+function currentPage() {
+  if (byId('catalogPage').hidden) return 'home';
+  return byId('devicePage').hidden ? 'models' : 'devices';
+}
+
 function publish() {
+  const signedIn = !byId('accountInitial').hidden;
+  login.hidden = avatar.hidden || signedIn;
+  const accountName = signedIn ? avatar.title.replace(/ · 账户$/, '') : '';
   window.webkit.messageHandlers.desktop.postMessage({
     sessions: sessionButtons().map(button => ({
       id: sessionID(button), title: button.textContent,
       active: button.getAttribute('aria-current') === 'true',
     })),
-    settings: !byId('catalogPage').hidden,
+    page: currentPage(),
+    accountName,
+    accountReady: !avatar.hidden,
     busy: !byId('cancel').hidden,
   });
 }
 const observer = new MutationObserver(publish);
 observer.observe(byId('sessions'), { childList: true, subtree: true, attributes: true });
-for (const id of ['catalogPage', 'cancel']) {
+for (const id of ['catalogPage', 'devicePage', 'cancel', 'accountInitial']) {
   observer.observe(byId(id), { attributes: true, attributeFilter: ['hidden'] });
 }
 
+observer.observe(avatar, { attributes: true, attributeFilter: ['hidden', 'title'] });
+
 window.artoriasAction = (action, id) => {
   if (document.querySelector('dialog[open]')) return;
-  if (action === 'models') return byId('settingsTab').click();
+  if (action === 'account') {
+    if (!avatar.hidden) avatar.click();
+    return;
+  }
+  if (action === 'devices') return byId('deviceSettings').click();
+  if (action === 'models') return byId('modelSettings').click();
   byId('homeTab').click();
   if (action === 'select') sessionButtons().find(button => sessionID(button) === id)?.click();
   if (['new', 'files', 'permissions', 'changes'].includes(action)) byId(action).click();

@@ -1,6 +1,29 @@
 import SwiftUI
 import WebKit
 
+enum Destination: String, Identifiable {
+    case home, devices, models
+
+    var id: String { rawValue }
+    static let sidebar: [Destination] = [.devices]
+
+    var title: String {
+        switch self {
+        case .home: return "Artorias"
+        case .devices: return "设备管理"
+        case .models: return "模型设置"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .home: return "bubble.left.and.bubble.right"
+        case .devices: return "desktopcomputer"
+        case .models: return "cpu"
+        }
+    }
+}
+
 struct Conversation: Identifiable, Decodable {
     let id: String
     let title: String
@@ -13,7 +36,9 @@ final class Desktop: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @Published var sessions = [Conversation]()
     @Published var error: String?
     @Published var connected = false
-    @Published var settings = false
+    @Published var destination: Destination = .home
+    @Published var accountName = ""
+    @Published var accountReady = false
     @Published var busy = false
     @Published var query = ""
     let service = LocalService()
@@ -65,7 +90,9 @@ final class Desktop: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
               let rows = body["sessions"], let data = try? JSONSerialization.data(withJSONObject: rows),
               let list = try? JSONDecoder().decode([Conversation].self, from: data) else { return }
         sessions = list
-        settings = body["settings"] as? Bool ?? false
+        destination = Destination(rawValue: body["page"] as? String ?? "") ?? .home
+        accountName = body["accountName"] as? String ?? ""
+        accountReady = body["accountReady"] as? Bool ?? false
         busy = body["busy"] as? Bool ?? false
         startupTimeout?.cancel()
         connected = true
