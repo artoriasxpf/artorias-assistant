@@ -24,6 +24,11 @@ class SummaryRead(Scope):
     query: str | None = Field(default=None, max_length=4000)
 
 
+class SummaryPage(Scope):
+    offset: int = Field(default=0, ge=0, le=2**31-1)
+    limit: int = Field(default=20, ge=1, le=50)
+
+
 class SourceRef(Contract):
     run: Identifier
     step: Identifier | None = None
@@ -204,6 +209,7 @@ class MemorySearch(Scope):
 
 
 class TopicEdit(Scope):
+    ack_only: bool = False
     version: int = Field(ge=1)
     action: Literal['edit_topic', 'merge_topic', 'delete_topic', 'edit_item', 'delete_item']
     topic_id: Identifier

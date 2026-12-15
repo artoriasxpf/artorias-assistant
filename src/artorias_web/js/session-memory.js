@@ -3,7 +3,8 @@ export function setupMemory(session, api) {
   const dialog = get('memoryDialog');
   const status = dialog.querySelector('p');
   const list = get('memoryTopics');
-  let path, generation = 0;
+  const pageSize = 20;
+  let path, offset = 0, generation = 0, mergeSource = null;
   const node = (parent, tag, text = '') => {
     const el = document.createElement(tag);
     el.textContent = text;
@@ -27,7 +28,7 @@ export function setupMemory(session, api) {
     }));
     details.append(output);
   }
-  function draw(summary) {
+  function draw({summary, next_offset: nextOffset}) {
     list.replaceChildren();
     status.textContent = summary ? '版本 ' + summary.version + ' · 已覆盖 ' + summary.covered_ordinal + ' 轮' :
       '暂无摘要。近期对话和未达到提取阈值的消息仍保留在历史中。';
@@ -36,12 +37,21 @@ export function setupMemory(session, api) {
       sources(list, item.message_ids);
     }
     const topics = summary?.topics || [];
-    for (const t of [...topics].reverse()) {
+    if (mergeSource) {
+      const selection = node(list, 'p', '待并入话题 · ' + mergeSource.title);
+      button(selection, '取消选择', () => { mergeSource = null; draw({summary, next_offset: nextOffset}); });
+    }
+    for (const t of topics) {
       const card = node(list, 'article');
       const edit = async (action, fields = {}) => {
         const current = ++generation;
-        const result = await api(path + '/edit', {action, version:summary.version, topic_id:t.topic_id, ...fields});
-        if (current === generation) draw(result.summary);
+        await api(path + '/edit', {
+          action, version:summary.version, topic_id:t.topic_id, ack_only:true, ...fields,
+        });
+        if (current === generation) {
+          if (action === 'merge_topic' || (action === 'delete_topic' && mergeSource?.id === t.topic_id)) mergeSource = null;
+          await refresh();
+        }
       };
       node(card, 'h3', t.title);
       node(card, 'small', [t.started_at, t.updated_at].map(v => v ? new Date(v).toLocaleString() : '时间未知').join(' — '));
@@ -53,13 +63,13 @@ export function setupMemory(session, api) {
         if (overview) return edit('edit_topic', {title, overview});
       });
       button(card, '删除话题', () => confirm('删除此话题及所有条目？原始对话会保留。') && edit('delete_topic'));
-      if (topics.length > 1) {
-        const select = node(card, 'select');
-        select.setAttribute('aria-label', '选择要并入的话题');
-        node(select, 'option', '选择要并入的话题').value = '';
-        for (const other of topics) if (other !== t) node(select, 'option', other.title).value = other.topic_id;
-        button(card, '并入当前话题', () => select.value && confirm('保留当前标题和概述，合并条目和证据？') &&
-          edit('merge_topic', {source_id:select.value}));
+      button(card, '选为待并入话题', () => {
+        mergeSource = {id:t.topic_id, title:t.title};
+        draw({summary, next_offset: nextOffset});
+      });
+      if (mergeSource && mergeSource.id !== t.topic_id) {
+        button(card, '并入当前话题', () => confirm('保留当前标题和概述，合并条目和证据？') &&
+          edit('merge_topic', {source_id:mergeSource.id}));
       }
       for (const item of t.items) {
         node(card, 'p', item.text);
@@ -72,13 +82,23 @@ export function setupMemory(session, api) {
         sources(card, item.message_ids);
       }
     }
+    if (offset || nextOffset != null) {
+      const controls = node(list, 'nav');
+      controls.setAttribute('aria-label', '话题分页');
+      if (offset) button(controls, '上一页', () => refresh(Math.max(0, offset - pageSize)));
+      node(controls, 'span', '第 ' + (Math.floor(offset / pageSize) + 1) + ' 页');
+      if (nextOffset != null) button(controls, '下一页', () => refresh(nextOffset));
+    }
   }
-  async function refresh() {
+  async function refresh(position = offset) {
     const current = ++generation;
     list.replaceChildren();
     status.textContent = '读取中…';
-    const result = await api(path);
-    if (current === generation) draw(result.summary);
+    const result = await api(path + '?offset=' + position + '&limit=' + pageSize);
+    if (current !== generation) return;
+    offset = position;
+    if (offset && !result.summary?.topics?.length) return refresh(Math.max(0, offset - pageSize));
+    draw(result);
   }
   get('memoryOpen').onclick = get('memorySettings').onclick = safe(async () => {
     dialog.showModal();
@@ -86,7 +106,8 @@ export function setupMemory(session, api) {
     get('memoryRebuild').disabled = get('memoryRefresh').disabled = !session();
     if (!session()) { status.textContent = '请先选择会话。'; return; }
     path = 'sessions/' + encodeURIComponent(session()) + '/memory';
-    await refresh();
+    mergeSource = null;
+    await refresh(0);
   });
   get('memoryRefresh').onclick = safe(refresh);
   get('memoryClose').onclick = () => dialog.close();
@@ -94,6 +115,8 @@ export function setupMemory(session, api) {
     if (!confirm('重建会清空现有摘要和手动编辑，并从已提交的对话重新提取。确认继续？')) return;
     await api(path + '/rebuild', {});
     generation++;
+    offset = 0;
+    mergeSource = null;
     list.replaceChildren();
     status.textContent = '重建已排队，请稍后刷新。';
   });

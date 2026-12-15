@@ -40,8 +40,9 @@ def user_app(commands, identities, lifespan=None):
     from artorias_runtime.application.session_memory import Edit
 
     @api.get('/api/sessions/{sid}/memory')
-    def memory(sid: str):
-        return commands.session_memory(sid)
+    def memory(sid: str, offset: int | None = Query(None, ge=0, le=2**31-1),
+               limit: int = Query(20, ge=1, le=50)):
+        return commands.session_memory(sid, offset=offset, limit=limit)
 
     @api.get('/api/sessions/{sid}/memory/messages/{mid}')
     def memory_message(sid: str, mid: str):

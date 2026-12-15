@@ -784,3 +784,51 @@ def test_manage_session_memory(deployment, monkeypatch):
         with memory.app.state.memory_service.database.transaction() as db:
             assert db.execute('SELECT count(*) AS n FROM memory_session_topics WHERE session=?',
                               (sid,)).fetchone()['n'] == 0
+
+
+def test_indexed_recall_and_paginated_management(deployment, monkeypatch):
+    from fastapi import FastAPI
+    from artorias_memory_service.memory import topic_store
+    from artorias_runtime.application import session_memory
+
+    store, client, memory = deployment
+    sid = store.session()
+    scope = ScopeResolver(store).resolve(sid)
+    key = tuple(scope[k] for k in ('source', 'owner', 'session'))
+    service = memory.app.state.memory_service
+    topics = [
+        dict(topic_id=f't{i}', title='Deployment', overview='History', items=[],
+             message_ids=['evidence'], updated_ordinal=i+1, created_ordinal=i+1,
+             started_at='2000-01-01T00:00:00+00:00', updated_at='2000-01-01T00:00:00+00:00')
+        for i in range(70)
+    ]
+    topics[0]['items'] = [
+        dict(item_id='i', kind='decision', status='active', text='orionunique',
+             updated_ordinal=1, message_ids=['evidence'])
+    ]
+    original = dict(schema_version=2, version=1, covered_ordinal=70, topics=topics, session_constraints=[])
+    with service.database.transaction(write=True) as db:
+        topic_store.save(db, key, original)
+    projected = client.read_summary(scope, query='orionunique')
+    assert projected['topics'][0]['topic_id'] == 't0'
+    assert projected['topics'][0]['items'][0]['text'] == 'orionunique'
+    app = FastAPI()
+    monkeypatch.setattr(session_memory, 'MemoryClient', lambda: client)
+    monkeypatch.setattr(client, 'close', lambda: None)
+    app.include_router(session_memory.memory_router(store), prefix='/api')
+    base = f'/api/sessions/{sid}/memory'
+    with TestClient(app) as browser:
+        first = browser.get(base, params={'offset': 0, 'limit': 20}).raise_for_status().json()
+        last = browser.get(base, params={'offset': 60, 'limit': 20}).raise_for_status().json()
+        assert first['next_offset'] == 20 and last['next_offset'] is None
+        assert [t['topic_id'] for t in first['summary']['topics']] == [f't{i}' for i in range(69, 49, -1)]
+        assert last['summary']['topics'][-1]['topic_id'] == 't0'
+        edit = dict(action='merge_topic', version=1, topic_id='t69', source_id='t0', ack_only=True)
+        assert browser.post(base + '/edit', json=edit).raise_for_status().json() == {'summary': None}
+        assert browser.post(base + '/edit', json=edit).status_code == 409
+        found = client.read_summary(scope, query='orionunique')
+        assert found['topics'][0]['topic_id'] == 't69'
+        assert len(client.read_summary(scope)['topics']) == 69
+        with service.database.transaction() as db:
+            assert db.execute('SELECT 1 FROM memory_topic_terms WHERE ' + topic_store.SCOPE +
+                              " AND topic_id='t0'", key).fetchone() is None

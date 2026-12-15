@@ -2,13 +2,14 @@
 
 import hashlib
 import json
+from datetime import datetime, timezone
 from time import time
 from uuid import uuid4
 from unicodedata import normalize
 
 from .preferences import Preferences
 from . import topic_store
-from .session_summary import project, absorb
+from .session_summary import project, absorb, window
 from .schemas import TopicSummary
 
 
@@ -40,7 +41,7 @@ class MemoryService:
                                     ELSE memory_summary_jobs.target END,
                         settled=0,attempts=0,next_at=0,lease=NULL,lease_target=NULL,lease_until=0""",
                                (*event.key(), event.ordinal))
-                    db.execute('DELETE FROM memory_session_topics WHERE ' + topic_store.SCOPE, event.key())
+                    topic_store.delete(db, event.key())
                     db.execute('DELETE FROM memory_session_summaries WHERE source=? AND owner=? AND session=?', event.key())
                     return {'ack': event.event_id, 'duplicate': False}
                 db.execute('''INSERT INTO memory_summary_jobs(source,owner,session,target)
@@ -75,11 +76,24 @@ class MemoryService:
             return self._read(db, key, cutoff=cutoff)
 
     def read(self, scope):
+        query = getattr(scope, 'query', None)
+        now = datetime.now(timezone.utc)
         with self.database.transaction() as db:
-            summary = self._read(db, scope.key())
-        if summary and summary.get('schema_version') == 2 and getattr(scope, 'query', None) is not None:
-            return project(summary, scope.query, 4600)
+            if self.database.dsn and query is not None:
+                db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+            summary = self._read(db, scope.key(), head_only=query is not None)
+            if summary and summary.get('schema_version') == 2 and query is not None:
+                summary['topics'] = topic_store.ranked_topics(db, scope.key(), query, (now - window()).isoformat())
+        if summary and summary.get('schema_version') == 2 and query is not None:
+            return project(summary, query, 4600, reference_time=now)
         return summary
+
+    def page(self, scope):
+        with self.database.transaction() as db:
+            if self.database.dsn:
+                db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+            summary, next_offset = topic_store.page(db, scope.key(), scope.offset, scope.limit)
+        return {'summary': summary, 'next_offset': next_offset}
 
     def search(self, request):
         terms = _search_text(request.query).split()
@@ -117,7 +131,13 @@ class MemoryService:
         with self.database.transaction(write=True) as db:
             db.execute('SELECT target FROM memory_summary_jobs WHERE ' + topic_store.SCOPE +
                        self.database.lock, key).fetchone()
-            prior = self._read(db, key)
+            prior = self._read(db, key, head_only=request.ack_only)
+            if prior and request.ack_only and prior.get('schema_version') == 2:
+                ids = [request.topic_id]
+                if request.action == 'merge_topic' and request.source_id:
+                    ids.append(request.source_id)
+                placeholders = ','.join('?' for _ in ids)
+                prior['topics'] = topic_store.rows(db, key, f' AND topic_id IN ({placeholders})', ids)
             if not prior or prior.get('schema_version') != 2 or prior['version'] != request.version:
                 raise Conflict('stale_summary')
             data = TopicSummary.model_validate(prior).model_dump()
@@ -149,7 +169,7 @@ class MemoryService:
             topic_store.save(db, key, data, prior)
             db.execute('UPDATE memory_summary_jobs SET lease=NULL,lease_until=0,attempts=0,next_at=0 WHERE '
                        + topic_store.SCOPE, key)
-            return data
+            return None if request.ack_only else data
 
     def settle(self, request, *, baseline=None):
         key = request.key()

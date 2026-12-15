@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from artorias_shared.identity import principal
@@ -12,6 +12,7 @@ from artorias_runtime.integrations.memory.sources import ScopeResolver, enabled,
 
 class Edit(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
+    ack_only: bool = False
     version: int = Field(ge=1)
     action: str
     topic_id: str
@@ -47,9 +48,12 @@ def memory_router(store, *, users=False):
             raise HTTPException(503, '记忆服务不可用') from exc
 
     @router.get('')
-    def read(sid: str):
+    def read(sid: str, offset: int | None = Query(None, ge=0, le=2**31-1),
+             limit: int = Query(20, ge=1, le=50)):
         key = scope(sid)
         with connection() as client:
+            if offset is not None:
+                return client.request('/v2/memory/sessions/page', dict(key, offset=offset, limit=limit))
             return {'summary': client.read_summary(key)}
 
     @router.post('/edit')
