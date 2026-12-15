@@ -1,3 +1,4 @@
+import { setupMemory } from './session-memory.js';
 import { setupInlineSelects } from './inline-select.js';
 import { loadSessionModels, restorePage } from './model-settings.js';
 import { api, bootstrap, headers, isCloud } from './api.js';
@@ -1101,3 +1102,4 @@ let sessionStorageKey = 'artoriasSession';
   if (id) await selectSession(id);
   else await $('new').onclick();
 })().catch(report);
+setupMemory(() => sessionId, api);

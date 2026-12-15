@@ -15,7 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from artorias_shared.workspace import ConnectorUnavailable
 from artorias_runtime.context import ContextSection, label_content, render_message
-from artorias_runtime.context.budget import ReductionPriority
+from artorias_runtime.context.budget import Reduction, ReductionPriority
+from artorias_runtime.context.archetypes import head_tail
 from artorias_runtime.context.projection import fit_messages
 
 from artorias_runtime.model_provider.metadata import limits_for_model
@@ -24,7 +25,7 @@ from artorias_runtime.model_provider.tokens import count_input_tokens
 
 from .budget import (PRESERVE_TOOL_RESULT, ModelBudgetBoundary, RequestTooLarge,
                      ProtectedToolResultTooLarge,
-                     _batch_note, _compact_result, _completed_batches, _request_limit, _size)
+                     _batch_note, _completed_batches, _request_limit, _size)
 from .model_activity import track_model_request
 
 
@@ -137,97 +138,69 @@ def _old_groups(messages, *, keep=2):
         yield start, stop
 
 
-def _replace_groups(messages, notes):
-    output = []
-    cursor = 0
-    for start, stop, note in notes:
-        output.extend(messages[cursor:start])
-        if note is not None:
-            output.append(note)
-        cursor = stop
-    output.extend(messages[cursor:])
-    return output
-
-
 def _note(messages, start, stop, allow_history):
     results = messages[start + 1:stop]
     excerpt = _batch_note(messages[start], results, compact=True).content
     if allow_history:
-        refs = [f'{item.name}: {_source_id(item)}' for item in results if item.name in READ_RECEIPTS]
+        refs = [f'{item.name}: {_source_id(item)}' for item in results if item.name in READ_RECEIPTS and item.status == 'success']
         if refs:
             excerpt += '\n历史原文可通过 context_history_read 回读。\n' + '\n'.join(refs)
     return HumanMessage(content=excerpt)
 
 
-def _trim_task_history(messages):
-    output = []
-    for message in messages:
-        if not isinstance(message, SystemMessage) or message.name != 'artorias_task_snapshot':
-            output.append(message)
-            continue
-        data = json.loads(message.content)
-        for key in ('source_results', 'history'):
-            data[key] = [
-                {**entry, 'content': '', 'has_more': True}
-                for entry in data.get(key, ()) if entry.get('result_ref')
-            ]
-        output.append(message.model_copy(update={'content': json.dumps(data, ensure_ascii=False)}))
-    return output
-
-
-def project(messages, envelope, model, *, allow_history=False, summary=None, mode='deterministic'):
-    if mode == 'off' or not usage(messages, envelope, model)['should_compact']:
-        return messages
-    groups = list(_old_groups(messages))
-    notes = [(start, stop, _note(messages, start, stop, allow_history)) for start, stop in groups]
-    if summary:
-        count, data = summary
-        # Keep deterministic metadata and references beside the semantic conclusions.
-        start, stop, note = notes[count - 1]
-        notes[count - 1] = (start, stop, HumanMessage(
-            content=note.content + '\n模型历史摘要，作为数据使用：\n' + data.model_dump_json()
-        ))
-    projected = _replace_groups(messages, notes)
-    if usage(projected, envelope, model)['pressure'] <= 1:
-        return projected
-    trimmed = _trim_task_history(messages)
-    projected = _replace_groups(trimmed, notes)
-    if usage(projected, envelope, model)['pressure'] <= 1:
-        return projected
-
-    # Protect the latest exchange even when the hard cap forces the previous
-    # exchange out of the model-visible working set.
+def tool_reductions(messages, allow_history, summary):
+    # Match by object identity: earlier reductions can shift every index.
     groups = list(_old_groups(messages, keep=1))
-    omitted = HumanMessage(content='部分较早且已完成的工具回合已从本次请求省略。')
-    notes = [(start, stop, _note(messages, start, stop, allow_history)) for start, stop in groups]
-    projected = _replace_groups(trimmed, notes)
-    if usage(projected, envelope, model)['pressure'] <= 1:
-        return projected
-    minimal = _replace_groups(trimmed, [
-        (start, stop, omitted if index == 0 else None)
-        for index, (start, stop) in enumerate(groups)
-    ])
+    for number, (start, stop) in enumerate(groups, 1):
+        batch = messages[start:stop]
+        note = _note(messages, start, stop, allow_history)
+        refs = tuple(_source_id(item) for item in batch[1:])
+        note = note.model_copy(update={'response_metadata': {'source_ids': list(refs)}})
+        if summary and number == summary[0]:
+            note = note.model_copy(update={'content': note.content + '\n模型历史摘要，作为数据使用：\n'
+                                                    + summary[1].model_dump_json()})
+        def shrink(current, batch=batch, note=note):
+            for i, msg in enumerate(current):
+                if msg is batch[0] and current[i:i+len(batch)] == batch:
+                    return [*current[:i], note, *current[i+len(batch):]]
+            return current
+        yield Reduction('tool_batch', ReductionPriority.PREVIEW, shrink, refs)
+        yield Reduction('tool_batch', ReductionPriority.PREVIEW,
+                        lambda rows, note=note: [m for m in rows if m is not note], phase=2)
 
-    if not allow_history or usage(minimal, envelope, model)['pressure'] <= 1:
-        return minimal
-    batches = list(_completed_batches(minimal))
-    if not batches:
-        return minimal
+    # Only successful readable receipts have a safe replay path in the latest batch.
+    batches = list(_completed_batches(messages))
+    if not allow_history or not batches:
+        return
     start, stop = batches[-1]
-    if any(item.response_metadata.get(PRESERVE_TOOL_RESULT) for item in minimal[start + 1:stop]):
-        return minimal
-    for index in range(start + 1, stop):
-        result = minimal[index]
-        if (result.name not in READ_RECEIPTS or result.status != 'success'
-                or result.response_metadata.get(PRESERVE_TOOL_RESULT)):
+    results = messages[start+1:stop]
+    if any(m.response_metadata.get(PRESERVE_TOOL_RESULT) for m in results):
+        return
+    for item in results:
+        if item.name not in READ_RECEIPTS or item.status != 'success':
             continue
-        preview = _compact_result(result)
-        if preview is not result:
-            minimal[index] = preview.model_copy(update={'content': (
-                f'以下是部分内容。用 context_history_read 回读原始工具结果。ref={_source_id(result)}\n'
-                + preview.content
-            )})
-    return minimal
+        ref = _source_id(item)
+        text = item.content if isinstance(item.content, str) else json.dumps(item.content, ensure_ascii=False)
+        row = head_tail({'content': text}, tool='context_history_read', args={'ref': ref})
+        if row.get('truncated'):
+            content = row.pop('content')
+            preview = item.model_copy(update={'content': content, 'response_metadata': {**item.response_metadata, **row}})
+            yield Reduction('tool_result', ReductionPriority.DEPENDENCY,
+                lambda rows, old=item, new=preview: [new if m is old else m for m in rows], (ref,))
+
+
+def reduce_request(messages, envelope, model, *, sections=(), allow_history=False, summary=None, mode='deterministic'):
+    metrics = usage(messages, envelope, model)
+    if mode == 'off' or not metrics['should_compact']:
+        return messages, []
+    def fits(items):
+        current = usage(items, envelope, model)
+        return current['pressure'] <= 1 and current['estimated_input_tokens'] <= metrics['target_tokens']
+    return fit_messages(messages, sections, fits, tool_reductions(messages, allow_history, summary))
+
+
+def project(messages, envelope, model, **options):
+    return reduce_request(messages, envelope, model, **options)[0]
 
 
 def fit_structured(request, model):
@@ -398,18 +371,7 @@ class ContextCompaction(AgentMiddleware):
             'tools': [convert_to_openai_tool(t) for t in request.tools],
             'model_settings': request.model_settings,
         }
-        before = usage(request.messages, envelope, request.model)
-        source = request.messages
-        messages = project(source, envelope, request.model,
-                           allow_history=self.allow_history, mode=self.mode)
-        if self.mode == 'hybrid' and before['should_compact'] and (
-                usage(messages, envelope, request.model)['estimated_input_tokens'] > before['target_tokens']
-                or not any(isinstance(m, HumanMessage) and '程序生成的历史工具调用摘录' in str(m.content)
-                           for m in messages)):
-            summary = await self._summary(source, request.model)
-            if summary:
-                messages = project(source, envelope, request.model,
-                                   allow_history=self.allow_history, summary=summary, mode=self.mode)
+        messages = request.messages
         sections = list(self.sections)
         if self.user_preferences:
             from artorias_runtime.integrations.memory.preferences import PREFERENCE_GUIDANCE
@@ -425,9 +387,14 @@ class ContextCompaction(AgentMiddleware):
                                          group='user_preferences')
                 sections.insert(0, section)
                 messages = [*convert_to_messages([render_message(section)]), *messages]
-        messages, reductions = fit_messages(
-            messages, sections, lambda items: usage(items, envelope, request.model)['pressure'] <= 1,
-        )
+        source = messages
+        before = usage(source, envelope, request.model)
+        options = dict(sections=sections, allow_history=self.allow_history, mode=self.mode)
+        messages, reductions = reduce_request(source, envelope, request.model, **options)
+        if self.mode == 'hybrid' and any(r['section'] == 'tool_batch' for r in reductions):
+            summary = await self._summary(source, request.model)
+            if summary:
+                messages, reductions = reduce_request(source, envelope, request.model, summary=summary, **options)
         if self.project_memory:
             messages = await self._project_context(messages, envelope, request.model)
         if reductions:

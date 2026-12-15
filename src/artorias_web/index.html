@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="/static/css/styles.css?v=fluid-conversation">
     <script type="module" src="/static/js/reload.js"></script>
     <script type="module" src="/static/js/app.js?v=workspace-navigation"></script>
+    <link rel="stylesheet" href="/static/css/session-memory.css">
   </head>
   <body>
     <aside class="sidebar" aria-label="会话">
@@ -37,6 +38,7 @@
           <nav id="sessions" aria-label="会话列表"></nav>
         </div>
         <div id="settingsMenu" hidden>
+          <button id="memorySettings">当前会话记忆</button>
           <button id="modelSettings" aria-current="page">模型设置</button>
           <button id="deviceSettings">设备管理</button>
         </div>
@@ -46,6 +48,7 @@
       <header class="conversation-header">
         <h1 id="sessionTitle">新会话</h1>
         <div class="header-actions">
+          <button id="memoryOpen" type="button">会话记忆</button>
           <button id="files" type="button">项目文件</button>
           <button id="permissions" type="button">会话权限</button>
           <button id="changes" type="button">变更记录</button>
@@ -202,5 +205,6 @@
       </div>
       <section id="panel"></section>
     </dialog>
+    <dialog id="memoryDialog" aria-labelledby="memoryTitle"><header><strong id="memoryTitle">会话记忆</strong><button id="memoryRefresh">刷新</button><button id="memoryRebuild">重建摘要</button><button id="memoryClose">关闭</button></header><p role="status"></p><div id="memoryTopics"></div></dialog>
   </body>
 </html>

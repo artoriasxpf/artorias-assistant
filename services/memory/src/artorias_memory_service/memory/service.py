@@ -7,7 +7,9 @@ from uuid import uuid4
 from unicodedata import normalize
 
 from .preferences import Preferences
-from .session_summary import project
+from . import topic_store
+from .session_summary import project, absorb
+from .schemas import TopicSummary
 
 
 class Conflict(ValueError):
@@ -38,6 +40,7 @@ class MemoryService:
                                     ELSE memory_summary_jobs.target END,
                         settled=0,attempts=0,next_at=0,lease=NULL,lease_target=NULL,lease_until=0""",
                                (*event.key(), event.ordinal))
+                    db.execute('DELETE FROM memory_session_topics WHERE ' + topic_store.SCOPE, event.key())
                     db.execute('DELETE FROM memory_session_summaries WHERE source=? AND owner=? AND session=?', event.key())
                     return {'ack': event.event_id, 'duplicate': False}
                 db.execute('''INSERT INTO memory_summary_jobs(source,owner,session,target)
@@ -48,7 +51,7 @@ class MemoryService:
                     WHERE excluded.target>memory_summary_jobs.target''', (*event.key(), event.ordinal))
         return {'ack': event.event_id, 'duplicate': not inserted}
 
-    def claim(self, source):
+    def claim(self, source, *, head_only=False):
         with self.database.transaction(write=True) as db:
             now = self._now(db)
             lock = self.database.lock + ' SKIP LOCKED' if self.database.lock else ''
@@ -64,7 +67,12 @@ class MemoryService:
                 WHERE source=? AND owner=? AND session=?''', (lease, now+120, *key))
             return dict(source=source, owner=row['owner'], session=row['session'], target=row['target'],
                         attempt=row['attempts'] + 1,
-                        lease=lease, summary=self._read(db, key))
+                        lease=lease, summary=self._read(db, key, head_only=head_only))
+
+    def active_summary(self, job, cutoff):
+        key = tuple(job[k] for k in ('source', 'owner', 'session'))
+        with self.database.transaction() as db:
+            return self._read(db, key, cutoff=cutoff)
 
     def read(self, scope):
         with self.database.transaction() as db:
@@ -102,13 +110,48 @@ class MemoryService:
                 hits.append(item)
         return hits[:request.limit]
 
-    @staticmethod
-    def _read(db, key):
-        row = db.execute('''SELECT body FROM memory_session_summaries
-            WHERE source=? AND owner=? AND session=?''', key).fetchone()
-        return json.loads(row['body']) if row else None
+    _read = staticmethod(topic_store.read)
 
-    def settle(self, request):
+    def edit(self, request):
+        key = request.key()
+        with self.database.transaction(write=True) as db:
+            db.execute('SELECT target FROM memory_summary_jobs WHERE ' + topic_store.SCOPE +
+                       self.database.lock, key).fetchone()
+            prior = self._read(db, key)
+            if not prior or prior.get('schema_version') != 2 or prior['version'] != request.version:
+                raise Conflict('stale_summary')
+            data = TopicSummary.model_validate(prior).model_dump()
+            topics = {topic['topic_id']: topic for topic in data['topics']}
+            topic = topics.get(request.topic_id)
+            if not topic:
+                raise Conflict('unknown_topic')
+            if request.action == 'delete_topic':
+                del topics[request.topic_id]
+            elif request.action == 'merge_topic':
+                if request.source_id not in topics or request.source_id == request.topic_id:
+                    raise Conflict('invalid_source')
+                absorb(topic, topics.pop(request.source_id))
+            elif request.action == 'edit_topic':
+                if not (request.title or request.overview):
+                    raise Conflict('missing_topic_edit')
+                topic.update(title=request.title or topic['title'], overview=request.overview or topic['overview'])
+            else:
+                item = next((i for i in topic['items'] if i['item_id'] == request.item_id), None)
+                if not item:
+                    raise Conflict('unknown_item')
+                if request.action == 'delete_item':
+                    topic['items'].remove(item)
+                elif request.text:
+                    item['text'] = request.text
+                else:
+                    raise Conflict('missing_text')
+            data.update(version=request.version + 1, topics=list(topics.values()))
+            topic_store.save(db, key, data, prior)
+            db.execute('UPDATE memory_summary_jobs SET lease=NULL,lease_until=0,attempts=0,next_at=0 WHERE '
+                       + topic_store.SCOPE, key)
+            return data
+
+    def settle(self, request, *, baseline=None):
         key = request.key()
         with self.database.transaction(write=True) as db:
             row = db.execute('''SELECT * FROM memory_summary_jobs
@@ -121,15 +164,12 @@ class MemoryService:
                     WHERE source=? AND owner=? AND session=?''', (now+min(300, 2**row['attempts']), *key))
                 return
             if summary := request.summary:
-                previous = self._read(db, key)
+                previous = self._read(db, key, head_only=baseline is not None)
                 if summary.version != (previous['version']+1 if previous else 1) or (
                     previous and summary.covered_ordinal <= previous['covered_ordinal']
                 ):
                     raise Conflict('stale_summary')
-                db.execute('''INSERT INTO memory_session_summaries(source,owner,session,covered_ordinal,version,body)
-                    VALUES(?,?,?,?,?,?) ON CONFLICT(source,owner,session) DO UPDATE SET
-                        covered_ordinal=excluded.covered_ordinal,version=excluded.version,body=excluded.body''',
-                           (*key, summary.covered_ordinal, summary.version, summary.model_dump_json()))
+                topic_store.save(db, key, summary.model_dump(), baseline if baseline is not None else previous)
             settled = row['settled'] if request.more else request.target
             db.execute('''UPDATE memory_summary_jobs SET settled=?,attempts=0,next_at=0,lease=NULL,lease_until=0
                 WHERE source=? AND owner=? AND session=?''', (settled, *key))

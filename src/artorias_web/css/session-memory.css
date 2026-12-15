@@ -1,0 +1,8 @@
+#memoryDialog { width:min(760px,92vw); max-height:85vh; overflow:auto; padding:0 22px 22px; color:inherit; border:1px solid #8885; border-radius:16px; }
+#memoryDialog header { position:sticky; top:0; background:Canvas; color:CanvasText; padding:18px 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+#memoryDialog strong { margin-right:auto; }
+#memoryDialog article { border-top:1px solid #8885; padding:14px 0; overflow-wrap:anywhere; }
+#memoryDialog button, #memoryDialog select { border:1px solid #8885; border-radius:8px; padding:5px 9px; margin:2px; max-width:100%; }
+#memoryDialog small { opacity:.75; }
+#memoryDialog pre { white-space:pre-wrap; max-height:36vh; overflow:auto; background:#8881; padding:12px; }
+#memoryDialog h3 { margin:0 0 5px; }

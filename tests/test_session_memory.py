@@ -39,6 +39,8 @@ def deployment(request, tmp_path, monkeypatch):
         from artorias_runtime.storage.postgres.store import PostgresStore
 
         schema = 'memory_test_' + uuid4().hex
+        # The embedded FTS5 index is SQLite-only. PostgreSQL uses the outbox.
+        monkeypatch.setenv('ARTORIAS_MEMORY_MODE', 'remote')
         store = PostgresStore(dsn, tmp_path/'app.sqlite', schema=schema)
 
         def cleanup():
@@ -744,3 +746,41 @@ def test_history_tools_resolve_summary_evidence_and_task_steps(deployment, tmp_p
                for message in requests[0])
     assert any(isinstance(message, ToolMessage) and 'The report is ready.' in message.content
                for message in requests[-1])
+
+
+def test_manage_session_memory(deployment, monkeypatch):
+    from fastapi import FastAPI
+    from artorias_runtime.application import session_memory
+
+    store, client, memory = deployment
+    sid, other = store.session(), store.session()
+    for key in ('one', 'two'):
+        complete(store, submit(store, sid, key))
+    relay = MemoryRelay(store, client)
+    while relay.relay_once():
+        pass
+    assert asyncio.run(run_worker(deployment, monkeypatch))
+    app = FastAPI()
+    monkeypatch.setattr(session_memory, 'MemoryClient', lambda: client)
+    monkeypatch.setattr(client, 'close', lambda: None)
+    app.include_router(session_memory.memory_router(store), prefix='/api')
+    base = f'/api/sessions/{sid}/memory'
+    with TestClient(app) as browser:
+        summary = browser.get(base).json()['summary']
+        topic, = summary['topics']
+        item, = topic['items']
+        assert topic['started_at'] and topic['updated_at']
+        mid = topic['message_ids'][0]
+        assert browser.get(base + '/messages/' + mid).json()['content'] == 'question one'
+        assert browser.get(f'/api/sessions/{other}/memory/messages/{mid}').status_code == 404
+        edit = dict(action='edit_item', version=summary['version'], topic_id=topic['topic_id'],
+                    item_id=item['item_id'], text='Corrected')
+        assert browser.post(base + '/edit', json=edit).json()['summary']['topics'][0]['items'][0]['text'] == 'Corrected'
+        assert browser.post(base + '/edit', json=edit).status_code == 409
+        assert browser.post(base + '/edit', json=dict(edit, owner='foreign')).status_code == 422
+        assert browser.post(base + '/rebuild').status_code == 202
+        assert relay.relay_once()
+        assert browser.get(base).json()['summary'] is None
+        with memory.app.state.memory_service.database.transaction() as db:
+            assert db.execute('SELECT count(*) AS n FROM memory_session_topics WHERE session=?',
+                              (sid,)).fetchone()['n'] == 0

@@ -19,13 +19,16 @@ class Reduction:
     priority: ReductionPriority
     apply: Callable
     refs: tuple[str, ...] = ()
+    phase: int = 1
 
 
 def budget_options(value, reductions):
     """Yield progressively smaller requests along with their actual reductions."""
     changes = []
     yield value, changes
-    for item in sorted(reductions, key=lambda item: -item.priority):
+    for item in sorted(reductions, key=lambda item: (-item.priority, item.phase)):
+        if item.priority == ReductionPriority.REQUIRED:
+            continue
         reduced = item.apply(value)
         if reduced == value:
             continue

@@ -37,6 +37,23 @@ def user_app(commands, identities, lifespan=None):
         app.add_exception_handler(error, handler(status))
 
     api = APIRouter(dependencies=[Depends(authenticate)])
+    from artorias_runtime.application.session_memory import Edit
+
+    @api.get('/api/sessions/{sid}/memory')
+    def memory(sid: str):
+        return commands.session_memory(sid)
+
+    @api.get('/api/sessions/{sid}/memory/messages/{mid}')
+    def memory_message(sid: str, mid: str):
+        return commands.session_memory(sid, mid=mid)
+
+    @api.post('/api/sessions/{sid}/memory/edit')
+    def edit_memory(sid: str, change: Edit):
+        return commands.session_memory(sid, edit=change.model_dump(exclude_none=True))
+
+    @api.post('/api/sessions/{sid}/memory/rebuild', status_code=202)
+    def rebuild_memory(sid: str):
+        return commands.session_memory(sid, rebuild=True)
 
     @api.get('/api/sessions')
     def sessions():

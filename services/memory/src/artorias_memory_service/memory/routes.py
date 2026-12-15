@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException
 
 from .preferences import Conflict as PreferenceConflict, Preferences
 from .projects import project_router
-from .schemas import Claim, Event, MemorySearch, PreferenceCommand, Settle, SummaryRead, UserScope
+from .schemas import Claim, Event, MemorySearch, PreferenceCommand, Settle, SummaryRead, UserScope, TopicEdit
 from .service import Conflict
 
 
@@ -32,6 +32,13 @@ def router(service):
     @api.post('/sessions/read')
     def read(scope: SummaryRead):
         return {'summary': service.read(scope)}
+
+    @api.post('/sessions/edit')
+    def edit(request: TopicEdit):
+        try:
+            return {'summary': service.edit(request)}
+        except Conflict as error:
+            raise HTTPException(409, str(error)) from error
 
     @api.post('/search')
     def search(request: MemorySearch):
