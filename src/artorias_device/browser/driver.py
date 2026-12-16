@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit, urljoin
 
-from artorias_shared.browser import BrowserError
+from artorias_shared.browser import BrowserActionStopped, BrowserError
 
 from .access_policy import Mode, check_public, classify, decide
 from .network_guard import TunnelGuard, check_proxy_target
@@ -27,7 +27,18 @@ NETWORK_ERROR = re.compile(
     r'SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT)\b'
 )
 DOMAIN_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+ANSI_STYLE = re.compile(r'\x1b\[[0-9;]*m')
 SELECTOR = 'a[href],button,input:not([type=hidden]),textarea,select,[role=button],[role=link],[role=checkbox],[role=combobox],[role=textbox],[contenteditable=true]'
+DIALOG_SELECTOR = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]'
+VISIBLE_DIALOG = """e => {
+ const r=e.getBoundingClientRect(), s=getComputedStyle(e);
+ if (!r.width || !r.height || s.visibility!=='visible' || s.opacity==='0'
+     || e.closest('[aria-hidden="true"],[inert]')) return false;
+ const x=(Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
+ const y=(Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
+ const root=e.getRootNode();
+ return e.contains(root.elementFromPoint?.(x,y) || document.elementFromPoint(x,y));
+}"""
 # Never return field values. Retain identity metadata privately for stale checks.
 ELEMENT = """e => {
  const r=e.getBoundingClientRect(), s=getComputedStyle(e);
@@ -38,7 +49,9 @@ ELEMENT = """e => {
  const label=(e.getAttribute('aria-label')||Array.from(e.labels||[]).map(x=>x.innerText).join(' ')||e.innerText||e.getAttribute('placeholder')||e.getAttribute('title')||'').trim().slice(0,240);
  const role=e.getAttribute('role')||({a:'link',button:'button',textarea:'textbox',select:'combobox'}[tag]||(tag==='input'?(type==='checkbox'?'checkbox':type==='radio'?'radio':type==='submit'?'button':'textbox'):tag));
  return {tag,role,name:label,type,sensitive,disabled:!!e.disabled||e.getAttribute('aria-disabled')==='true',
- id:e.id,href:e.href||'',form:e.form?.action||'',name_attr:e.getAttribute('name')||'',
+ id:e.id,href:e.href||'',form:e.hasAttribute('formaction')?e.formAction:e.form?.action||'',
+ target:e.getAttribute('target')||e.getAttribute('formtarget')||e.form?.target||'',
+ form_method:e.getAttribute('formmethod')||e.form?.method||'',name_attr:e.getAttribute('name')||'',
  position:[Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)], checked:!!e.checked, options:tag==='select'?Array.from(e.options).slice(0,30).map(o=>({label:o.label.slice(0,120),value:o.value.slice(0,120)})):[]};
 }"""
 
@@ -101,6 +114,32 @@ def failure_reason(exc):
         return 'Chromium executable is missing. Install Playwright Chromium or check ARTORIAS_BROWSER_EXECUTABLE.'
     code = NETWORK_ERROR.search(message)
     return code.group() if code else error_type
+
+
+def click_timeout(exc):
+    """Classify only fixed Playwright trace markers, without exposing the trace."""
+    _, _, trace = str(exc).partition('\nCall log:')
+    trace = ANSI_STYLE.sub('', trace)
+    if 'waiting for scheduled navigations to finish' in trace:
+        return BrowserActionStopped('click_navigation_timeout', 'Check the current page before retrying.',
+                                    execution_status='unknown')
+    if 'performing click action' in trace:
+        return BrowserActionStopped('click_dispatch_timeout', 'Check the effect before retrying.',
+                                    execution_status='unknown')
+    if 'attempting click action' in trace and 'LOG TRUNCATED' not in trace:
+        blockers = {
+            'intercepts pointer events': ('target_obscured', 'Inspect the current dialog or other overlay.'),
+            'element is inert': ('target_inert', 'Inspect the current dialog before choosing a target.'),
+            'element is not stable': ('target_unstable', 'Wait for the target to settle, then observe again.'),
+            'element is outside of the viewport': ('target_outside_viewport', 'Scroll and observe again.'),
+            'element is not visible': ('target_not_visible', 'Observe again and choose a visible target.'),
+            'element is not enabled': ('element_disabled', 'Wait for the target to become enabled.'),
+        }
+        for line in reversed(trace.splitlines()):
+            for marker, (reason, notice) in blockers.items():
+                if line.rstrip().endswith(marker):
+                    return BrowserActionStopped(reason, notice)
+    return BrowserActionStopped('click_timeout', 'Check the effect before retrying.', execution_status='unknown')
 
 
 def launch_failure_reason(exc):
@@ -362,7 +401,6 @@ class BrowserDriver:
                 def navigated(frame):
                     if frame == page.main_frame:
                         tab.revision += 1
-                        tab.observation = None
                 page.on('framenavigated',navigated)
                 page.on('dialog',lambda dialog: dialog.dismiss())
             try:
@@ -444,27 +482,43 @@ class BrowserDriver:
 
     async def _snapshot(self, tab):
         self.check(tab.page.url, tab.grants)
-        handles = await tab.page.query_selector_all(SELECTOR)
+        dialogs = await tab.page.query_selector_all(DIALOG_SELECTOR)
+        dialog = None
+        for candidate in reversed(dialogs):
+            if await candidate.evaluate(VISIBLE_DIALOG):
+                dialog = candidate
+                break
+        if dialog is None:
+            dialog_handles = []
+            handles = await tab.page.query_selector_all(SELECTOR)
+        else:
+            dialog_handles = await dialog.query_selector_all(SELECTOR)
+            background = await tab.page.query_selector_all(f':is({SELECTOR}):not(:is({DIALOG_SELECTOR}) *)')
+            handles = dialog_handles + background
         info, selected = [], []
-        for h in handles[:400]:
+        for index, h in enumerate(handles[:400]):
             item = await h.evaluate(ELEMENT)
             if item is not None:
+                item['in_dialog'] = index < len(dialog_handles)
                 info.append(item)
                 selected.append(h)
                 if len(info) >= MAX_ELEMENTS:
                     break
         text = await tab.page.locator('body').evaluate('(e, limit) => e.innerText.slice(0, limit)', MAX_TEXT, timeout=3000)
         title = await tab.page.title()
-        stamp = signature([tab.revision,tab.page.url,title,text[:MAX_TEXT],info])
-        return stamp, info, selected, title, text[:MAX_TEXT], len(handles)>len(selected)
+        stamp = signature([tab.revision,tab.page.url,title,text,dialog is not None,info])
+        return stamp, info, selected, title, text, len(handles)>len(selected), dialog is not None
 
     async def _observe(self, tab):
+        revision, url = tab.revision, tab.page.url
         try:
-            stamp, info, handles, title, text, truncated = await self._snapshot(tab)
+            stamp, info, handles, title, text, truncated, dialog_open = await self._snapshot(tab)
         except BrowserError:
             raise
         except Exception as exc:
             raise BrowserError('browser_observation_failed; '+failure_reason(exc)) from exc
+        if (tab.revision, tab.page.url) != (revision, url):
+            raise BrowserError('browser_observation_failed; page navigated during observation. Observe again.')
         obs = ident()
         elements = {}
         public = []
@@ -473,10 +527,11 @@ class BrowserDriver:
             elements[ref]=(item,handle)
             public.append(dict(ref=ref,role=item['role'],name=item['name'],type=item['type'],
                                disabled=item['disabled'],sensitive=item['sensitive'],
+                               **({'in_dialog':True} if item['in_dialog'] else {}),
                                **({'options':item['options']} if item['options'] else {})))
-        tab.observation={'id':obs,'stamp':stamp,'elements':elements,'revision':tab.revision}
-        return {'tab_id':tab.ref,'observation_id':obs,'url':safe_url(tab.page.url),
-                'title':title[:240],'text':text,'elements':public,'truncated':truncated,
+        tab.observation={'id':obs,'stamp':stamp,'elements':elements,'revision':revision,'url':url}
+        return {'tab_id':tab.ref,'observation_id':obs,'url':safe_url(url),
+                'title':title[:240],'text':text,'elements':public,'truncated':truncated,'dialog_open':dialog_open,
                 'untrusted_content':True}
 
     async def observe(self,scope,tab_id):
@@ -487,30 +542,27 @@ class BrowserDriver:
     async def _validate(self,session,tab_id,observation_id,element_ref=None):
         tab=self._tab(session,tab_id)
         obs=tab.observation
-        if not obs or obs['id']!=observation_id or obs['revision']!=tab.revision:
-            raise BrowserError('stale_observation; browser_observe again')
-        try:
-            stamp,*_=await self._snapshot(tab)
-        except BrowserError:
-            raise
-        except Exception as exc:
-            raise BrowserError('browser_observation_check_failed; '+failure_reason(exc)) from exc
-        if stamp!=obs['stamp']:
-            tab.observation=None
-            raise BrowserError('stale_observation; page changed')
+        if not obs or obs['id']!=observation_id:
+            raise BrowserActionStopped('stale_observation', 'Choose from a fresh observation.')
+        if (tab.revision, tab.page.url) != (obs['revision'], obs['url']):
+            raise BrowserActionStopped('page_navigated', 'Inspect the new page before continuing.')
         if element_ref is None:
             return tab,None,None
         item,handle=obs['elements'].get(element_ref,(None,None))
         if item is None:
-            raise BrowserError('element_ref_unknown; use a reference from the current observation')
+            raise BrowserActionStopped('element_ref_unknown', 'Choose a reference from the current observation.')
         try:
             current = await handle.evaluate(ELEMENT)
         except Exception as exc:
-            raise BrowserError('element_check_failed; observe again. '+failure_reason(exc)) from exc
-        if current!=item:
-            raise BrowserError('stale_element; observe again')
-        if item['disabled']:
-            raise BrowserError('element_disabled; wait until the control becomes available and observe again')
+            raise BrowserActionStopped('element_check_failed', 'Observe again. '+failure_reason(exc)) from exc
+        if (tab.revision, tab.page.url) != (obs['revision'], obs['url']):
+            raise BrowserActionStopped('page_navigated', 'Inspect the new page before continuing.')
+        # Geometry may change while the document and the actual approved node remain the same.
+        if current is None or any(current.get(key)!=value for key,value in item.items()
+                                  if key not in ('position','in_dialog','disabled')):
+            raise BrowserActionStopped('stale_target', 'Choose the target again from a fresh observation.')
+        if current['disabled']:
+            raise BrowserActionStopped('element_disabled', 'Wait until the control becomes available.')
         if item['sensitive']:
             raise BrowserError('sensitive_element; use browser_handoff')
         return tab,item,handle
@@ -555,6 +607,12 @@ class BrowserDriver:
             except BrowserError:
                 raise
             except Exception as exc:
+                if operation=='click' and type(exc).__name__=='TimeoutError':
+                    stopped = click_timeout(exc)
+                    if tab.navigation_issue and stopped.execution_status=='unknown':
+                        stopped = BrowserActionStopped(stopped.reason, f'{tab.navigation_issue}. {stopped.notice}',
+                                                       execution_status='unknown')
+                    raise stopped from exc
                 detail = tab.navigation_issue or failure_reason(exc)
                 raise BrowserError(f'browser_{operation}_failed; {detail}. Verify any effect before retrying.') from exc
             finally:
@@ -584,7 +642,12 @@ class BrowserDriver:
         async with session.lock:
             tab,_,_=await self._validate(session,tab_id,observation_id)
             try:
+                stamp,*_=await self._snapshot(tab)
+                if stamp!=tab.observation['stamp']:
+                    raise BrowserError('stale_observation; page changed before screenshot. Observe again.')
                 return await tab.page.screenshot(timeout=3000,mask=[tab.page.locator('input,textarea,[contenteditable=true]')])
+            except BrowserError:
+                raise
             except Exception as exc:
                 raise BrowserError('browser_screenshot_failed; '+failure_reason(exc)) from exc
 

@@ -89,6 +89,8 @@ def test_real_browser(tmp_path,website):
             assert png.startswith(b'\x89PNG')
             with pytest.raises(BrowserError):
                 await driver.observe(('s','r','other'),tab)
+            page=driver.sessions[scope].tabs[tab].page
+            await page.evaluate("document.body.append('New suggestion'); document.body.style.margin = '24px'")
             out=await driver.act(scope,'click',tab,obs['observation_id'],'e1')
             assert 'changed' in out['observation']['text']
             assert out['effect_status']=='observed_change'
@@ -99,7 +101,6 @@ def test_real_browser(tmp_path,website):
             with pytest.raises(BrowserError,match='sensitive'):
                 await driver.act(scope,'fill',tab,obs['observation_id'],pwd['ref'],value='x')
             # Identical-looking replacement cannot reuse the previous element handle.
-            page=driver.sessions[scope].tabs[tab].page
             await page.evaluate("document.querySelector('button').replaceWith(document.querySelector('button').cloneNode(true))")
             with pytest.raises(BrowserError,match='stale'):
                 await driver.act(scope,'click',tab,obs['observation_id'],'e1')
@@ -125,6 +126,18 @@ def test_real_browser(tmp_path,website):
             assert driver.download_status(('s','r','other'),'job')[0]=='unknown'
             driver.forget_download(scope,'job')
             assert driver.download_status(scope,'job')[0]=='unknown'
+            await page.evaluate("""() => {
+                const dialog = document.createElement('dialog');
+                dialog.innerHTML = '<form method="dialog"><button>Close dialog</button></form>';
+                document.body.append(dialog);
+                dialog.showModal();
+            }""")
+            modal=await driver.observe(scope,tab)
+            assert modal['dialog_open']
+            close=modal['elements'][0]
+            assert close['in_dialog'] and close['name']=='Close dialog'
+            closed=await driver.act(scope,'click',tab,modal['observation_id'],close['ref'])
+            assert not closed['observation']['dialog_open']
             with pytest.raises(BrowserError,match='origin_not_allowed'):
                 await driver.open(scope,other)
             redirect=await driver.open(scope,url+'/redirect')

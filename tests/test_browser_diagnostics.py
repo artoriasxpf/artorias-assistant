@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from artorias_device.browser.driver import BrowserDriver, BrowserError
+from artorias_device.browser.driver import BrowserDriver, BrowserError, DIALOG_SELECTOR
 from artorias_device.browser.system_proxy import system_browser_proxy
+from artorias_shared.browser import BrowserActionStopped
 
 
 URL = 'https://example.test/'
@@ -33,6 +34,106 @@ class BrowserDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         context = Mock(pages=pages, route=AsyncMock(), route_web_socket=AsyncMock(),
                        close=AsyncMock(), on=Mock(side_effect=handlers.__setitem__))
         return context, handlers
+
+    async def observed_page(self, elements, dialogs=()):
+        page = Mock(url=URL, is_closed=Mock(return_value=False),
+                    title=AsyncMock(return_value='Page'), wait_for_timeout=AsyncMock())
+        page.mouse.wheel = AsyncMock()
+        body = Mock(evaluate=AsyncMock(return_value='Initial text'))
+        page.locator.return_value = body
+        page.query_selector_all = AsyncMock(side_effect=lambda selector: dialogs if selector==DIALOG_SELECTOR else elements)
+        context, _ = self.context([page])
+        self.launch.return_value = context
+        session = await self.driver._session(SCOPE, create=True)
+        tab = next(iter(session.tabs.values()))
+        observation = await self.driver.observe(SCOPE, tab.ref)
+        return page, body, tab, observation
+
+    def button(self, name):
+        state = dict(role='button', name=name, type='', tag='button', disabled=False, sensitive=False,
+                     position=[0, 0, 100, 30], href='', form='', options=[])
+        return Mock(evaluate=AsyncMock(side_effect=lambda _: dict(state)), click=AsyncMock()), state
+
+    async def test_click_and_scroll_allow_unrelated_page_changes(self):
+        button, state = self.button('Pause')
+        elements = [button]
+        page, body, tab, observation = await self.observed_page(elements)
+        await self.driver.describe_target(SCOPE, tab.ref, observation['observation_id'], 'e1')
+        elements.append(self.button('New suggestion')[0])
+        body.evaluate.return_value = '0:02 / 33:24'
+        state['position'] = [0, 160, 100, 30]
+        clicked = await self.driver.act(SCOPE, 'click', tab.ref, observation['observation_id'], 'e1')
+        button.click.assert_awaited_once_with(timeout=3000)
+
+        body.evaluate.return_value = 'Tooltip appeared'
+        scrolled = await self.driver.act(SCOPE, 'scroll', tab.ref, clicked['observation']['observation_id'], amount=-600)
+        page.mouse.wheel.assert_awaited_once_with(0, -600)
+        self.assertEqual(scrolled['observation']['text'], 'Tooltip appeared')
+
+    async def test_changed_target_is_refused_after_approval_and_returns_a_new_observation(self):
+        from artorias_runtime.permissions import tool_call
+        from artorias_runtime.storage.sqlite import Store
+        from artorias_runtime.tools.browser import BrowserService
+
+        button, state = self.button('Open link')
+        state['href'] = URL+'old?private=one'
+        _, _, tab, observation = await self.observed_page([button])
+        service = BrowserService(Store(self.driver.root/'runtime.sqlite'), self.driver)
+        run = dict(session=SCOPE[0], id=SCOPE[1], unit_id=SCOPE[2], task_id='task', task_step_id='step')
+        tool = next(tool for tool in service.tools(run, None, Mock()) if tool.name=='browser_click')
+
+        def approve(_):
+            state['href'] = URL+'old?private=two'
+            return 'approve'
+
+        token = tool_call.set('call')
+        try:
+            with patch.object(service, 'assert_live'), patch('artorias_runtime.tools.browser.interrupt', side_effect=approve):
+                result = await tool.ainvoke(dict(tab_id=tab.ref, observation_id=observation['observation_id'], element_ref='e1'))
+        finally:
+            tool_call.reset(token)
+        button.click.assert_not_awaited()
+        self.assertEqual(result['execution_status'], 'not_executed')
+        self.assertEqual(result['reason'], 'stale_target')
+        self.assertNotEqual(result['observation']['observation_id'], observation['observation_id'])
+        self.assertNotIn('private=', str(result))
+
+    async def test_scroll_requires_the_same_page(self):
+        page, _, tab, observation = await self.observed_page([])
+        page.url = URL+'?different=1'
+        with self.assertRaisesRegex(BrowserActionStopped, 'page_navigated'):
+            await self.driver.act(SCOPE, 'scroll', tab.ref, observation['observation_id'], amount=-600)
+        page.mouse.wheel.assert_not_awaited()
+
+    async def test_active_dialog_controls_are_observed_before_the_background(self):
+        close, _ = self.button('Close')
+        dialog = Mock(evaluate=AsyncMock(return_value=True), query_selector_all=AsyncMock(return_value=[close]))
+        background = [self.button(f'Button {i}')[0] for i in range(85)]
+        _, _, _, observation = await self.observed_page(background, [dialog])
+        self.assertTrue(observation['dialog_open'])
+        self.assertTrue(observation['truncated'])
+        self.assertEqual(observation['elements'][0]['name'], 'Close')
+        self.assertTrue(observation['elements'][0]['in_dialog'])
+
+    async def test_click_timeout_preserves_the_safe_phase_and_dispatch_status(self):
+        button, _ = self.button('Share')
+        _, _, tab, observation = await self.observed_page([button])
+        for trace, reason, status in [
+            ('attempting click action\n - <div token="secret"> intercepts pointer events',
+             'target_obscured', 'not_executed'),
+            ('attempting click action\n - element is not stable', 'target_unstable', 'not_executed'),
+            ('attempting click action\n - performing click action\n - waiting for scheduled navigations to finish',
+             'click_navigation_timeout', 'unknown'),
+            ('', 'click_timeout', 'unknown'),
+        ]:
+            with self.subTest(reason=reason):
+                button.click.side_effect = TimeoutError('ElementHandle.click: Timeout 3000ms exceeded.\nCall log:\n - '+trace)
+                with self.assertRaises(BrowserActionStopped) as error:
+                    await self.driver.act(SCOPE, 'click', tab.ref, observation['observation_id'], 'e1')
+                self.assertEqual(error.exception.reason, reason)
+                self.assertEqual(error.exception.execution_status, status)
+                self.assertNotIn('secret', str(error.exception))
+                observation = await self.driver.observe(SCOPE, tab.ref)
 
     async def test_session_state_and_concurrent_creation(self):
         self.assertEqual((await self.driver.tabs(SCOPE))['state'], 'not_created')

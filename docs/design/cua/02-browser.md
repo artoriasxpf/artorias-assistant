@@ -79,7 +79,7 @@ ARTORIAS_BROWSER_ORIGINS=https://www.bilibili.com
 |---|---|
 | Device BrowserDriver | Playwright Chromium，按 session/run/unit 隔离临时 Profile，最多 4 个 Context、每个最多 8 个 Tab；不接管默认 Chrome |
 | 浏览器工具 | open、tabs、close、observe、screenshot、click、fill、select、scroll、wait、download、upload、handoff（13 个），Pydantic 请求模型 |
-| 环境观察 | 标题、可见正文上限 6000 字符、最多 80 个元素、临时 observation_id 和 ElementHandle；导航、内容、属性、位置变化及节点替换使旧引用失效 |
+| 环境观察 | 标题、可见正文上限 6000 字符、最多 80 个元素、临时 observation_id 和 ElementHandle。活动对话框控件优先。导航、目标节点替换或目标语义变化使相关引用失效。滚动只校验标签页和页面身份。 |
 | 调度 | 浏览器工具仅在本地工作单元注册；规划 browser 工具组，单次单工具；复用运行预算、租约、动作日志、等待与审批 |
 | 授权 | 启用开关、精确 Origin 和 HTTPS 子域通配白名单；普通点击、填写、选择和文件传输每次审批；审批绑定观察及可见目标，上传额外绑定文件版本及 SHA-256 |
 | 下载 | 先持久化意图，注册监听后点击，后台轮询，按 operation_id 发布新文件（不覆盖），保留文件回执与 SHA-256；不重放不确定点击 |
