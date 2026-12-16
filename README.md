@@ -21,6 +21,8 @@ uv run --locked --extra memory --extra browser --env-file .env artorias-assistan
 
 仅在本地任务执行中提供 browser 工具组。每个工作单元使用临时独立 Profile，网页文本与元素观察供普通文本模型使用；截图只供用户查看。需要登录时设置 `ARTORIAS_BROWSER_HEADLESS=0`，通过接管审批在专用窗口手动操作。不要在 MVP 中使用敏感账户或执行高风险操作。详见[浏览器设计与验收](docs/design/cua/02-browser.md)。
 
+使用 macOS App（`apps/macos/build.sh`）时，构建脚本会同步 `browser` extra 并安装 Playwright Chromium；在 `.env` 中设置 `ARTORIAS_BROWSER_ENABLED=1` 与 `ARTORIAS_BROWSER_ORIGINS` 后重启 App 即可启用。
+
 ## 使用外部 Memory 启动
 
 本地开发需要 Python 3.11+ 和 uv。默认以两个进程运行 Assistant 和 Memory Service。

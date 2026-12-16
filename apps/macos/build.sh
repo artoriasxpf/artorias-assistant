@@ -8,7 +8,8 @@ if [[ "$(uname -s)" != Darwin ]]; then
   exit 1
 fi
 cd "$root"
-UV_PROJECT_ENVIRONMENT="$root/.venv" uv sync --locked --extra memory --inexact
+UV_PROJECT_ENVIRONMENT="$root/.venv" uv sync --locked --extra memory --extra browser --inexact
+"$root/.venv/bin/python" -m playwright install chromium
 cd "$desktop"
 mkdir -p build
 stage="$(mktemp -d "$desktop/build/stage.XXXXXXXX")"
@@ -28,3 +29,4 @@ if [[ -d build/Artorias.app ]]; then
 fi
 mv "$stage/Artorias.app" build/
 echo "已生成 $desktop/build/Artorias.app"
+echo "浏览器依赖已安装；在 .env 设置 ARTORIAS_BROWSER_ENABLED=1 与 ARTORIAS_BROWSER_ORIGINS 后重启 App 即可启用 browser 工具。"

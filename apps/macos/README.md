@@ -17,6 +17,24 @@ open apps/macos/build/Artorias.app
 - ⌘Q 退出时通知本应用启动的服务关闭。若本地服务由终端启动，请在终端管理它。启动日志位于 ~/Library/Logs/Artorias.log。
 - 桌面资源依赖 master 90036b3 的 Web 控件 ID 和会话按钮标题格式。升级时执行下列测试，并在 Mac 验证弹窗、文件下载、浅深色、关闭重开、服务退出和外部服务复用。
 
+## 浏览器工具
+
+`build.sh` 会同步 `browser` extra 并安装 Playwright Chromium，因此 App 启动的本地服务具备 browser 工具运行条件。
+
+启用方式（写入仓库根 `.env` 后重启 App）：
+
+```dotenv
+ARTORIAS_BROWSER_ENABLED=1
+ARTORIAS_BROWSER_ORIGINS=https://example.com
+# 需要可见窗口人工登录/接管时：
+# ARTORIAS_BROWSER_HEADLESS=0
+```
+
+- 浏览器工具只在本机工作单元中注册；
+- 默认 headless；`browser_handoff` 接管时需要 `ARTORIAS_BROWSER_HEADLESS=0`；
+- 每个工作单元使用临时独立 Profile，不使用系统默认浏览器配置；
+- 目前仍属 CUA MVP，真实 Chromium 在 macOS 上的完整验收见 [浏览器设计与验收](../../docs/design/cua/02-browser.md)。
+
 ## 交互测试
 
 ```sh
