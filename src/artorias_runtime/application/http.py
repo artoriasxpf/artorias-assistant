@@ -62,6 +62,9 @@ def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identit
         app.add_exception_handler(error, error_response(status))
 
     if identities is not None:
+        from .session_memory import memory_router
+        if hasattr(commands, 'store'):
+            app.include_router(memory_router(commands.store, users=True))
         app.get('/sessions')(commands.sessions)
 
         @app.get('/workspaces')

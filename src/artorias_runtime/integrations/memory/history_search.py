@@ -1,6 +1,8 @@
 """Read-only search for the conversation graph, with live Runtime authorization."""
 
+from datetime import datetime, timedelta, timezone
 import re
+from unicodedata import normalize
 
 from artorias_runtime.integrations.search.client import SearchProtocolError
 from artorias_runtime.integrations.search.conversation import (
@@ -14,6 +16,20 @@ from .history import ConversationHistory
 from .sources import ScopeResolver
 
 _HIT_LIMIT = 100
+_TASK_ACTIVE_WINDOW = timedelta(days=7)
+_TASK_ACTIVE_BOOST = 1.10
+
+
+def _task_date(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def _normalized_phrase(value):
+    return ' '.join(normalize('NFKC', value).casefold().split())
 
 
 def excerpt(text, query):
@@ -46,30 +62,48 @@ class HistorySearch:
 
     def tasks(self, task_ref, query, scope, limit):
         accessible = scope == 'accessible_sessions'
+        cutoff = datetime.now(timezone.utc) - _TASK_ACTIVE_WINDOW
+        phrase = _normalized_phrase(query or '')
         try:
-            with self.history.snapshot() as (db, _):
-                identity = ScopeResolver.session(db, self.history.session)
-            collection = OWNER_TASKS if accessible else COLLECTION
-            partition = owner_partition(identity) if accessible else self.history.session
-            ids = [task_ref] if task_ref else [
-                hit.id for hit in self._lookup(collection, Scope(collection, partition), PROJECTION_VERSION, query)
-            ]
+            if task_ref:
+                candidates = [(task_ref, 0.0)]
+            else:
+                with self.history.snapshot() as (db, _):
+                    identity = ScopeResolver.session(db, self.history.session)
+                collection = OWNER_TASKS if accessible else COLLECTION
+                partition = owner_partition(identity) if accessible else self.history.session
+                candidates = [
+                    (hit.id, hit.score)
+                    for hit in self._lookup(collection, Scope(collection, partition), PROJECTION_VERSION, query)
+                ]
+
             matches = []
             with self.history.snapshot() as (db, anchor):
-                for identifier in ids:
+                for identifier, score in candidates:
                     row = self.history.task_summary(db, identifier, anchor, accessible=accessible)
-                    if row is not None:
-                        matches.append({
-                            'task_ref': row['id'], 'session_id': row['session'], 'goal': row['goal'][:220],
-                            'status': row['status'], 'revision': row['revision'], 'updated_at': row['updated_at'],
-                            'snippet': excerpt(row['summary'] or row['goal'], query or ''),
-                            'match': 'exact' if task_ref else 'keyword',
-                        })
-                        if len(matches) == limit:
-                            break
-        except (KeyError, IndexUnavailable, SearchProtocolError):
+                    if row is None:
+                        continue
+                    updated = max(_task_date(row['updated_at']), _task_date(row['last_step_updated_at']))
+                    hit = {
+                        'task_ref': row['id'], 'session_id': row['session'], 'goal': row['goal'][:220],
+                        'status': row['status'], 'revision': row['revision'], 'updated_at': row['updated_at'],
+                        'last_activity_at': updated.isoformat(),
+                        'snippet': excerpt(row['summary'] or row['goal'], query or ''),
+                        'match': 'exact' if task_ref else 'keyword',
+                    }
+                    relevance = -score  # SQLite BM25 returns smaller scores for stronger matches.
+                    if updated >= cutoff:
+                        relevance *= _TASK_ACTIVE_BOOST
+                    title_match = bool(phrase and phrase in _normalized_phrase(row['goal']))
+                    matches.append(((title_match, relevance, updated), hit))
+        except (IndexUnavailable, SearchProtocolError):
+            return {'status': 'unavailable', 'reason': 'task_index_unavailable', 'hits': []}
+        except KeyError:
+            return {'status': 'unavailable', 'reason': 'task_history_unavailable', 'hits': []}
+        if task_ref and not matches:
             return {'status': 'unavailable', 'hits': []}
-        return {'status': ('unavailable' if task_ref and not matches else 'ok'), 'hits': matches}
+        matches.sort(key=lambda candidate: candidate[0], reverse=True)
+        return {'status': 'ok', 'hits': [hit for _, hit in matches[:limit]]}
 
     def messages(self, query, role, date_from, date_to, cursor, limit):
         try:

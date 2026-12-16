@@ -24,6 +24,11 @@ class SummaryRead(Scope):
     query: str | None = Field(default=None, max_length=4000)
 
 
+class SummaryPage(Scope):
+    offset: int = Field(default=0, ge=0, le=2**31-1)
+    limit: int = Field(default=20, ge=1, le=50)
+
+
 class SourceRef(Contract):
     run: Identifier
     step: Identifier | None = None
@@ -91,6 +96,8 @@ ItemUpdate = ProposalChange | DecisionChange | ConstraintChange | QuestionChange
 
 
 class TopicUpdate(Contract):
+    merge_topic_ids: list[Identifier] = Field(default_factory=list, max_length=16,
+        description='Optional other visible topic IDs absorbed into an existing target. Empty unless merging.')
     topic_id: Identifier | None = Field(description='Existing topic ID, or null for a distinct new topic.')
     title: Annotated[str, Field(min_length=1, max_length=180)] | None = Field(
         description='Required for a new topic. For an existing topic, null keeps its title.')
@@ -113,7 +120,10 @@ class SummaryTopic(Contract):
     topic_id: Identifier
     title: Annotated[str, Field(min_length=1, max_length=180)]
     overview: Text
-    message_ids: Evidence
+    message_ids: list[Identifier] = Field(min_length=1)
+    started_at: str | None = None
+    updated_at: str | None = None
+    created_ordinal: int | None = Field(default=None, ge=1)
     updated_ordinal: int = Field(ge=1)
     items: list[SummaryItem]
 
@@ -196,3 +206,15 @@ class MemorySearch(Scope):
         if not self.query.strip() or not self.kinds:
             raise ValueError('Search needs a non-blank query and at least one kind')
         return self
+
+
+class TopicEdit(Scope):
+    ack_only: bool = False
+    version: int = Field(ge=1)
+    action: Literal['edit_topic', 'merge_topic', 'delete_topic', 'edit_item', 'delete_item']
+    topic_id: Identifier
+    source_id: Identifier | None = None
+    item_id: Identifier | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=180)
+    overview: Text | None = None
+    text: Text | None = None

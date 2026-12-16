@@ -12,7 +12,7 @@ from .attempts import previous_attempt
 from .errors import PlanInstallError, TaskRevisionConflict
 from .models import GroupedPlan, Plan
 from .plan_draft import PlanDraft
-from artorias_runtime.agent.compaction import check_request
+from artorias_runtime.agent.compaction import check_request, compaction_mode, usage
 from artorias_runtime.agent.model_activity import track_model_request
 from artorias_runtime.tools.schemas.common import validation_feedback
 from artorias_runtime.work.prompts import WORK_PLAN_GUIDANCE
@@ -117,18 +117,31 @@ def _bind_candidate_revisions(plan: Plan, candidates) -> Plan:
     return plan
 
 
-def _fit_plan(payload, preferences, prepare):
+def _fit_plan(payload, preferences, prepare, *, model=None):
+    fallback = None
+    target = None
     for option, reductions in planning_options(payload, preferences):
         try:
             request = prepare(option)
         except RequestTooLarge as error:
+            if model is not None and compaction_mode() == 'off':
+                raise
             exceeded = error
         else:
+            if model is not None and compaction_mode() != 'off':
+                metrics = usage(request.messages, request.envelope, model)
+                if target is None and (reductions or metrics['should_compact']):
+                    target = metrics['target_tokens']
+                if target is not None and metrics['estimated_input_tokens'] > target:
+                    fallback = request
+                    continue
             if reductions:
                 logging.getLogger(__name__).info('planner context reductions=%s', reductions)
             return request
     if reductions:
         logging.getLogger(__name__).info('planner context reductions=%s', reductions)
+    if fallback is not None:
+        return fallback
     raise exceeded
 
 
@@ -209,7 +222,7 @@ class TaskPlanner:
                 planned = await self.planner(option)
                 return accept(planned.compile() if isinstance(planned, GroupedPlan) else planned)
             try:
-                request = _fit_plan(payload, values, build_request)
+                request = _fit_plan(payload, values, build_request, model=model)
                 with track_model_request(emit, 'planner'):
                     result = await request.invoke()
             except StructuredOutputError as error:

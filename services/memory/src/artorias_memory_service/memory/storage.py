@@ -34,6 +34,8 @@ class MemoryDatabase:
                 PRIMARY KEY (source,owner,session)
             )''')
 
+            from . import topic_store
+            topic_store.migrate(db)
             Preferences.migrate(db)
             migrate_projects(db)
 

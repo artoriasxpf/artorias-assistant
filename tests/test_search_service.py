@@ -304,7 +304,7 @@ def test_conversation_projections_hydrate_and_scope_remote_hits(remote):
                  SearchSyncWorker(repo.search, collection=INTERACTIONS)):
         drain(sync)
 
-    assert [hit['task_ref'] for hit in search_tasks.invoke({'query': '销售报告'})['hits']] == [current_step['task']]
+    assert [hit['task_ref'] for hit in search_tasks.invoke({'query': '销售报告', 'scope': 'current_session'})['hits']] == [current_step['task']]
     across = search_tasks.invoke({'query': '销售报告', 'scope': 'accessible_sessions'})
     assert {hit['task_ref'] for hit in across['hits']} == {current_step['task'], other_step['task']}
     assert read_task.invoke({'task_ref': other_step['task']})['session_id'] == same_owner
@@ -322,3 +322,64 @@ def test_conversation_projections_hydrate_and_scope_remote_hits(remote):
     with store.tx() as db:
         db.execute('DELETE FROM messages WHERE run=?', (discussion['id'],))
     assert search_interactions.invoke({'query': '设备离线'})['hits'] == []
+
+
+def test_new_session_defaults_to_recent_same_owner_tasks(remote):
+    from artorias_runtime.application.user_sessions import UserCommands
+    from artorias_runtime.integrations.search.conversation import OWNER_TASKS
+    from artorias_shared.identity import principal
+    from artorias_runtime.tasks.conversation import ConversationEntry
+
+    store, repo, _, client, *_ = remote
+    store.bind_identity_mode(True)
+
+    def owned_session(owner):
+        token = principal.set(owner)
+        try:
+            return UserCommands(store, None).create_session()['id']
+        finally:
+            principal.reset(token)
+
+    history, fresh, foreign = [owned_session(owner) for owner in ('owner', 'owner', 'other')]
+
+    def previous_task(session, goal):
+        run, step = add_task(store, repo, session, goal)
+        store.finish(run, 'completed', 'Done')
+        return step['task']
+
+    old = previous_task(history, 'Sales report')
+    recent = previous_task(history, 'Sales report')
+    named = previous_task(history, 'Legacy freight reconciliation')
+    weak = previous_task(history, 'Freight tracking')
+    previous_task(foreign, 'Sales report')
+    old_date = '2001-01-01T00:00:00Z'
+    with store.tx() as db:
+        db.execute('UPDATE tasks SET updated_at=? WHERE id IN (?,?)', (old_date, old, named))
+        db.execute('UPDATE task_steps SET updated_at=? WHERE task IN (?,?)', (old_date, old, named))
+    store.submit(fresh, 'Find our previous reports', 'fresh-search')
+    run = store.claim()
+    search = next(tool for tool in ConversationEntry(store, run).tools(repo.search)
+                  if tool.name == 'search_tasks')
+
+    assert search.invoke({'query': 'sales report'}) == {
+        'status': 'unavailable', 'reason': 'task_index_unavailable', 'hits': [],
+    }
+    assert search.invoke({'task_ref': old})['hits'][0]['session_id'] == history
+
+    drain(SearchSyncWorker(repo.search, collection=OWNER_TASKS))
+    assert search.invoke({'query': 'sales report', 'limit': 1})['hits'][0]['task_ref'] == recent
+    assert [hit['task_ref'] for hit in search.invoke({'query': 'sales report'})['hits']] == [recent, old]
+    assert not search.invoke({'query': 'unmatched'})['hits']
+    assert search.invoke({'query': 'legacy freight reconciliation', 'limit': 1})['hits'][0]['task_ref'] == named
+    assert search.invoke({'task_ref': weak, 'scope': 'current_session'})['status'] == 'unavailable'
+
+    # A step's activity can change without a write to the task row or search index.
+    from datetime import datetime, timedelta, timezone
+
+    later = datetime.now(timezone.utc) + timedelta(seconds=1)
+    with store.tx() as db:
+        db.execute('UPDATE task_steps SET updated_at=? WHERE task=?', (later.isoformat(), old))
+    revived = search.invoke({'query': 'sales report', 'limit': 1})['hits'][0]
+    assert revived['task_ref'] == old
+    assert revived['last_activity_at'] == later.isoformat()
+    assert revived['updated_at'] == old_date

@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import replace
 
 from . import label_content, unlabel_content
+from .archetypes import empty_with_ref, head_tail, skeleton_task, summary_steps, task_shell
 from .budget import Reduction, ReductionPriority, fit_context
 
 logger = logging.getLogger(__name__)
@@ -15,49 +16,44 @@ def _without_preview(record, field, marker):
 
 
 def snapshot_reductions(body):
-    for field, text_field, marker, priority in (
-        ('source_results', 'content', {'has_more': True}, ReductionPriority.PREVIEW),
-        ('source_messages', 'content', {'next_offset': 0}, ReductionPriority.DEPENDENCY),
-        ('dependency_results', 'preview', {'has_more': True}, ReductionPriority.DEPENDENCY),
+    for field, text, priority in (
+        ('source_results', 'content', ReductionPriority.PREVIEW),
+        ('source_messages', 'content', ReductionPriority.DEPENDENCY),
+        ('dependency_results', 'preview', ReductionPriority.DEPENDENCY),
+        ('history', 'content', ReductionPriority.PREVIEW),
     ):
-        if not body.get(field):
-            continue
-        refs = tuple(record.get('message_ref') or
-                     f"{record['result_ref']['run_id']}:{record['result_ref']['step_key']}"
-                     for record in body[field])
-        yield Reduction(field, priority, lambda value, field=field, text=text_field, marker=marker: {
-            **value, field: [_without_preview(record, text, marker) for record in value[field]],
-        }, refs)
+        records = body.get(field, [])
+        order = reversed(range(len(records))) if field in ('history', 'source_results') else range(len(records))
+        for index in order:
+            record = records[index]
+            ref = record.get('result_ref')
+            message = record.get('message_ref')
+            if not ref and not message:
+                continue
+            key = message or f"{ref['run_id']}:{ref.get('step_key', '')}"
+            for phase, operation in enumerate((head_tail, empty_with_ref), 1):
+                def apply(value, field=field, index=index, text=text, operation=operation):
+                    rows = list(value[field])
+                    rows[index] = operation(rows[index], text)
+                    return {**value, field: rows}
+                yield Reduction(field, priority, apply, (key,), phase)
     history = defaultdict(set)
     for record in body.get('history', []):
-        if record.get('result_ref'):
-            ref = record['result_ref']
-            message_id = record['message_id']
-
-            def omit_preview(value, message_id=message_id):
-                return {**value, 'history': [
-                    _without_preview(item, 'content', {'has_more': True})
-                    if item['message_id'] == message_id else item for item in value['history']
-                ]}
-
-            yield Reduction('history', ReductionPriority.PREVIEW, omit_preview, (f"{ref['run_id']}:{ref['step_key']}",))
-        else:
+        if not record.get('result_ref'):
             history[record['run_id']].add(record['message_id'])
+    if history:
+        yield Reduction('history', ReductionPriority.RECENT, lambda value: dict(value, history=[
+            item if item.get('result_ref') else head_tail(item) for item in value['history']]))
     for ids in history.values():
         yield Reduction('history', ReductionPriority.RECENT, lambda value, ids=ids: {
             **value, 'history': [item for item in value['history'] if item['message_id'] not in ids],
-        })
-    if (body.get('previous_attempt') or {}).get('steps') is not None:
-        from artorias_runtime.tasks.attempts import attempt_overview
-
-        attempt = body['previous_attempt']
-        yield Reduction('previous_attempt', ReductionPriority.PREVIEW, lambda value: {
-            **value, 'previous_attempt': attempt_overview(value['previous_attempt']),
-        }, (attempt['run'],))
-    if body.get('task', {}).get('summary'):
-        yield Reduction('task_summary', ReductionPriority.PREVIEW, lambda value: {
-            **value, 'task': {**value['task'], 'summary': ''},
-        }, (body['task']['id'],))
+        }, phase=2)
+    if body.get('previous_attempt'):
+        yield Reduction('previous_attempt', ReductionPriority.PREVIEW, skeleton_task)
+    if body.get('task'):
+        for phase, operation in enumerate((skeleton_task, task_shell), 1):
+            yield Reduction('task_summary', ReductionPriority.PREVIEW,
+                lambda value, op=operation: dict(value, task=op(value['task'])), (body['task']['id'],), phase)
 
 
 def _optional_groups(sections):
@@ -66,6 +62,36 @@ def _optional_groups(sections):
         if section.priority != ReductionPriority.REQUIRED and section.group is not None:
             groups[(section.priority, section.group)].append(section)
     for (priority, group), batch in groups.items():
+        for section in batch:
+            if section.kind == 'interaction':
+                def truncate(messages, section=section):
+                    def shorten(msg):
+                        if msg.id != section.source_position or not isinstance(msg.content, str):
+                            return msg
+                        prefix, separator, text = msg.content.partition('\n')
+                        if not separator or not prefix.startswith('[Historical message_ref:'):
+                            return msg
+                        row = head_tail({'content': text, 'message_ref': section.name})
+                        if not row.get('truncated'):
+                            return msg
+                        return msg.model_copy(update={'content': prefix + separator + row['content'],
+                            'response_metadata': {**msg.response_metadata, **{k:row[k] for k in (
+                                'truncated', 'total_chars', 'next_offset')}}})
+                    return [shorten(msg) for msg in messages]
+                yield Reduction('recent', priority, truncate)
+            if section.wire_name == 'artorias_session_summary' and '{' in section.content:
+                prefix = section.content.split('{', 1)[0]
+                for step in summary_steps(json.loads(section.content[len(prefix):])):
+                    def reduce_summary(messages, step=step, section=section, prefix=prefix):
+                        remaining = list(messages)
+                        for index, msg in enumerate(messages):
+                            if msg.id == section.source_position and msg.name == section.wire_name:
+                                raw = unlabel_content(msg.name, msg.content)
+                                value = step.apply(json.loads(raw.removeprefix(prefix)))
+                                text = label_content(msg.name, prefix + json.dumps(value, ensure_ascii=False))
+                                remaining[index] = msg.model_copy(update={'content': text})
+                        return remaining
+                    yield replace(step, apply=reduce_summary)
         def omit(messages, batch=batch, group=group):
             remaining = list(messages)
             for section in batch:
@@ -82,7 +108,7 @@ def _optional_groups(sections):
                     return messages
                 del remaining[matches[0]]
             return remaining
-        yield Reduction(batch[0].name if len(batch) == 1 else 'recent', priority, omit)
+        yield Reduction(batch[0].name if len(batch) == 1 else 'recent', priority, omit, phase=2)
 
 
 def _named_projections(messages):
@@ -99,7 +125,12 @@ def _named_projections(messages):
                     key: _without_preview(record, 'preview', {'has_more': True})
                     for key, record in value['dependency_results'].items()
                 },
-            }, tuple(dependencies))] if dependencies else []
+            }, tuple(dependencies), phase=2)] if dependencies else []
+            if dependencies:
+                reductions.insert(0, Reduction('unit_dependencies', ReductionPriority.DEPENDENCY,
+                    lambda value: dict(value, dependency_results={
+                        k: head_tail(v, 'preview', tool='read_work_unit_result', args={'key': k})
+                        for k, v in value['dependency_results'].items()})))
         for reduction in reductions:
             def apply(current, name=message.name, reduction=reduction):
                 for index, previous in enumerate(current):
@@ -116,7 +147,7 @@ def _named_projections(messages):
 
 
 
-def fit_messages(messages, sections, fits):
+def fit_messages(messages, sections, fits, extra=()):
     if fits(messages):
         return messages, []
-    return fit_context(messages, [*_optional_groups(sections), *_named_projections(messages)], fits)
+    return fit_context(messages, [*_optional_groups(sections), *_named_projections(messages), *extra], fits)

@@ -126,7 +126,10 @@ class ContextBuilder:
 
         if fits(body):
             return body
-        bounded, changes = fit_context(body, snapshot_reductions(body), fits)
+        # Persist original whole turns where possible. Head/tail notices belong
+        # only to model requests and must not become the new source of truth.
+        storage = (r for r in snapshot_reductions(body) if r.phase == 2 or r.section == 'previous_attempt')
+        bounded, changes = fit_context(body, storage, fits)
         if changes:
             logger.info('context snapshot storage reductions=%s', changes)
         if not fits(bounded):

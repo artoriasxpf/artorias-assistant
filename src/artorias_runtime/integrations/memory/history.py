@@ -106,9 +106,12 @@ class ConversationHistory:
             except KeyError:
                 return None
         visible, params = self._step_scope(task_ref, anchor)
-        if db.execute('SELECT 1 ' + visible + ' LIMIT 1', params).fetchone():
-            return task
-        return None
+        latest_step = db.execute(
+            'SELECT s.updated_at ' + visible + ' ORDER BY s.updated_at DESC LIMIT 1', params,
+        ).fetchone()
+        if latest_step is None:
+            return None
+        return dict(task, last_step_updated_at=latest_step['updated_at'])
 
     def read_task(self, task_ref, step_ref, offset, limit, step_offset, *, accessible=False):
         with self.snapshot() as (db, anchor):

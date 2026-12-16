@@ -36,6 +36,17 @@ class RuntimeCommandClient:
     def sessions(self):
         return self._request('GET', '/sessions')
 
+    def session_memory(self, sid, *, mid=None, edit=None, rebuild=False, offset=None, limit=20):
+        path = f'/sessions/{sid}/memory'
+        if edit is not None:
+            return self._post(path + '/edit', edit)
+        if rebuild:
+            return self._post(path + '/rebuild')
+        if mid is not None:
+            return self._request('GET', f'{path}/messages/{mid}')
+        params = {'offset': offset, 'limit': limit} if offset is not None else None
+        return self._request('GET', path, params=params)
+
     def workspaces(self):
         return self._request('GET','/workspaces')
 

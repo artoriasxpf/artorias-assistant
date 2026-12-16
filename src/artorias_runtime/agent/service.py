@@ -129,6 +129,9 @@ class DeepAgentRuntime:
             from artorias_runtime.tasks.results import result_tool
             tools.append(result_tool(self.store,run['session'],run['task_id'],run['id'],run['task_step_id']))
             source_messages = run.get('task_context', {}).get('source_messages', [])
+            source_messages = [*source_messages, *(
+                {'message_ref': row['message_id']} for row in run.get('task_context', {}).get('history', [])
+                if not row.get('result_ref') and row.get('message_id'))]
             if source_messages:
                 from artorias_runtime.integrations.memory.history_tools import interaction_read_tool
 
