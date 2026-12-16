@@ -11,15 +11,19 @@ from artorias_runtime.tools.schemas.common import SchemaObject
 from .history_search import HistorySearch
 
 
+_DEFAULT_TASK_SCOPE = 'accessible_sessions'
+
+
 class SearchTasksArgs(SchemaObject):
     task_ref: str | None = Field(default=None, min_length=1, max_length=128, description=(
-        'Provide exactly one of task_ref and query. Copy a known task ID for exact lookup.'
+        'Required when query is omitted. Copy a known task ID for exact lookup. Omit when using query.'
     ))
     query: str | None = Field(default=None, min_length=1, max_length=500, description=(
-        'Provide exactly one of task_ref and query. Use focused keywords for unknown task IDs.'
+        'Required when task_ref is omitted. Use focused keywords such as the project or deliverable name.'
     ))
-    scope: Literal['current_session', 'accessible_sessions'] = Field(default='current_session', description=(
-        'Optional. Use accessible_sessions when the user refers to work from another session.'
+    scope: Literal['current_session', 'accessible_sessions'] = Field(default=_DEFAULT_TASK_SCOPE, description=(
+        'Optional. Defaults to accessible_sessions, covering all sessions under the current account. '
+        'Use current_session only to restrict results to this conversation.'
     ))
     limit: int = Field(default=5, ge=1, le=10, description='Optional. Maximum number of matching tasks.')
 
@@ -53,10 +57,14 @@ def conversation_search_tools(task_search, run):
     history = HistorySearch(task_search, run)
 
     @tool(args_schema=SearchTasksArgs)
-    def search_tasks(task_ref=None, query=None, scope='current_session', limit=5) -> dict:
-        """Find task candidates and return references for read_task.
-        If several matches fit, use the conversation to clarify which task the user means.
-        Examples: search_tasks(query="sales report") or search_tasks(task_ref="<known task ID>").
+    def search_tasks(task_ref=None, query=None, scope=_DEFAULT_TASK_SCOPE, limit=5) -> dict:
+        """Find previous tasks even from a new conversation. Use a returned task_ref with read_task.
+        Recent activity can improve keyword ranking. Older tasks remain searchable.
+        If several matches fit, clarify which task the user means. This lookup cannot count all tasks.
+        An unavailable index means keyword search could not run. Use a known task ID if available.
+        For a past report: search_tasks(query="sales report").
+        For this conversation only: search_tasks(query="sales report", scope="current_session").
+        For a known task ID: search_tasks(task_ref="<known task ID>").
         """
         return history.tasks(task_ref.strip() if task_ref else None, query.strip() if query else None, scope, limit)
 
