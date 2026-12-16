@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 from pathlib import PurePosixPath
 from typing import Literal
 
@@ -12,6 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from artorias_runtime.permissions import fingerprint, tool_call
 from artorias_runtime.scheduler.waits import ConditionPending
 from artorias_shared.ids import uid
+from artorias_device.browser.driver import BrowserError
+
+logger = logging.getLogger(__name__)
 
 
 class Args(BaseModel):
@@ -135,7 +139,11 @@ class BrowserService:
                     WHERE u.id=? AND r.id=? AND r.session=?""",(scope[2],scope[1],scope[0]))
                 if not rows or rows[0]['status'] in ('done','failed','blocked','cancelled') or rows[0]['run_status'] in (
                     'cancelled','failed','interrupted','completed'):
-                    await self.driver.close_scope(scope)
+                    try:
+                        await self.driver.close_scope(scope)
+                    except BrowserError as exc:
+                        logger.warning("Could not release a browser session: %s", exc)
+                        continue
                     with self.store.tx() as db:
                         db.execute("UPDATE browser_download_jobs SET status='unknown' WHERE unit_id=? AND status='running'",(scope[2],))
             await asyncio.sleep(.5)
@@ -195,6 +203,7 @@ class BrowserService:
                          filename=name[:240],path=path,size_bytes=len(data),sha256=hashlib.sha256(data).hexdigest())
         else:
             receipt={'execution_status':'unknown','effect_status':'unknown','download_id':job,
+                     'reason':payload or 'download_result_unavailable',
                      'notice':'Download could not be reconciled. Check the workspace before any new download.'}
         with self.store.tx() as db:
             db.execute('UPDATE browser_download_jobs SET status=?,result=? WHERE id=?',
@@ -221,14 +230,14 @@ class BrowserService:
 
         @tool(args_schema=Open)
         async def browser_open(**kwargs):
-            """Open an allowed site in this work unit's private browser, then observe it. Example: {"url":"https://example.com/"}. Redirects require explicit navigation. Call alone."""
+            """Start browser work here. Create or reuse this work unit's private browser, open an allowed URL and observe the page. Example: {"url":"https://example.com/"} if configured. Check any navigation_issue before using the page. Redirects require explicit navigation. Call alone."""
             self.assert_live(run)
             args=Open.model_validate(kwargs)
             return self.observation(run,await driver.open(scope,args.url))
 
         @tool(args_schema=Empty)
         async def browser_tabs():
-            """List this work unit's open tabs, including popups. Use only returned tab IDs. Call alone."""
+            """List this work unit's open tabs, including popups, and report the browser state. If not_created, call browser_open with an allowed URL. If disconnected, verify prior effects before reopening. Use only returned tab IDs. Call alone."""
             self.assert_live(run)
             return await driver.tabs(scope)
 

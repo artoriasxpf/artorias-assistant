@@ -23,6 +23,10 @@ uv run --locked --extra memory --extra browser --env-file .env artorias-assistan
 
 使用 macOS App（`apps/macos/build.sh`）时，构建脚本会同步 `browser` extra 并安装 Playwright Chromium；在 `.env` 中设置 `ARTORIAS_BROWSER_ENABLED=1` 与 `ARTORIAS_BROWSER_ORIGINS` 后重启 App 即可启用。
 
+在 macOS 上，新浏览器会话自动读取系统的安全网页代理（HTTPS）或 SOCKS 代理。系统未启用这两类代理时直连。PAC 和自动代理发现当前会返回明确错误。回环地址始终直连。
+
+`ARTORIAS_BROWSER_ORIGINS` 支持逗号分隔的精确来源和 HTTPS 子域通配规则。例如，`https://example.com,https://*.example.com` 允许主域和各级子域的默认 HTTPS 端口。其他主域和非默认端口需要单独授权。
+
 ## 使用外部 Memory 启动
 
 本地开发需要 Python 3.11+ 和 uv。默认以两个进程运行 Assistant 和 Memory Service。

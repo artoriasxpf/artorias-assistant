@@ -2,15 +2,26 @@
 import asyncio
 import hashlib
 import json
+import re
 import secrets
+import shutil
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit, urljoin
 
+from .system_proxy import system_browser_proxy
+
 MAX_ELEMENTS = 80
 MAX_TEXT = 6000
 MAX_DOWNLOAD = 32_000_000
+NETWORK_ERROR = re.compile(
+    r'\b(?:net::ERR_[A-Z0-9_]+|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|'
+    r'EHOSTUNREACH|ENETUNREACH|CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|'
+    r'SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT)\b'
+)
+DOMAIN_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 SELECTOR = 'a[href],button,input:not([type=hidden]),textarea,select,[role=button],[role=link],[role=checkbox],[role=combobox],[role=textbox],[contenteditable=true]'
 # Never return field values. Retain identity metadata privately for stale checks.
 ELEMENT = """e => {
@@ -35,9 +46,22 @@ def origin(url):
         raise ValueError('Plain HTTP is only supported on loopback')
     host = '['+p.hostname+']' if ':' in p.hostname else p.hostname
     port = p.port
-    if port and port != (443 if p.scheme == 'https' else 80):
+    if port is not None and port != (443 if p.scheme == 'https' else 80):
         host += ':'+str(port)
     return p.scheme+'://'+host
+
+
+def wildcard_origin(value):
+    parsed = urlsplit(value)
+    host = parsed.hostname or ''
+    port = parsed.port
+    labels = host.removeprefix('*.').split('.')
+    if (parsed.scheme != 'https' or parsed.path not in ('', '/') or parsed.query or parsed.fragment
+            or parsed.username is not None or parsed.password is not None or not host.startswith('*.')
+            or len(labels) < 2 or not all(DOMAIN_LABEL.fullmatch(label) for label in labels)
+            or not any(char.isalpha() for char in labels[-1]) or port == 0):
+        raise ValueError('Browser wildcard origins must use https://*.example.com with an optional port')
+    return '.'.join(labels), 443 if port is None else port
 
 
 def safe_url(url):
@@ -60,12 +84,40 @@ class BrowserError(ValueError):
     pass
 
 
+def failure_reason(exc):
+    """Keep the cause without returning Playwright call logs, URLs, or input values."""
+    if isinstance(exc, BrowserError):
+        return str(exc)
+    error_type = type(exc).__name__
+    message = str(exc).partition('\n')[0]
+    if error_type == 'TimeoutError':
+        return 'timed out'
+    if error_type == 'TargetClosedError':
+        return 'browser or tab closed'
+    if error_type == 'ModuleNotFoundError' and getattr(exc, 'name', '') == 'playwright':
+        return 'Playwright is missing. Install the browser extra.'
+    if "Executable doesn't exist" in message:
+        return 'Chromium executable is missing. Install Playwright Chromium or check ARTORIAS_BROWSER_EXECUTABLE.'
+    code = NETWORK_ERROR.search(message)
+    return code.group() if code else error_type
+
+
+def launch_failure_reason(exc):
+    message = str(exc)
+    if 'mach_port_rendezvous' in message and 'Permission denied' in message:
+        return 'macOS denied Chromium access to its Mach port during startup'
+    if 'No usable sandbox' in message:
+        return 'Chromium could not initialize its sandbox'
+    return failure_reason(exc)
+
+
 @dataclass
 class Tab:
     page: object
     ref: str = field(default_factory=ident)
     observation: dict | None = None
     revision: int = 0
+    navigation_issue: str | None = None
 
 
 @dataclass
@@ -76,6 +128,7 @@ class Session:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     write_origin: str | None = None
     handoff: bool = False
+    closed: bool = False
 
 
 class BrowserDriver:
@@ -83,8 +136,10 @@ class BrowserDriver:
     def __init__(self, data, origins, *, headless=True, executable_path=None, chromium_sandbox=True):
         self.root = Path(data).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.origins = frozenset(origin(item) for item in origins)
-        if not self.origins:
+        origins = tuple(origins)
+        self.origins = frozenset(origin(item) for item in origins if '*' not in item)
+        self.wildcard_origins = frozenset(wildcard_origin(item) for item in origins if '*' in item)
+        if not (self.origins or self.wildcard_origins):
             raise ValueError('Configure at least one allowed browser origin')
         self.headless, self.executable_path = headless, executable_path
         self.chromium_sandbox = chromium_sandbox
@@ -92,84 +147,134 @@ class BrowserDriver:
         self._playwright = None
         self._lock = asyncio.Lock()
 
+    def allows_origin(self, site):
+        if site in self.origins:
+            return True
+        parsed = urlsplit(site)
+        port = 443 if parsed.port is None else parsed.port
+        return parsed.scheme == 'https' and any(
+            parsed.hostname.endswith('.'+domain) and port == allowed_port
+            for domain, allowed_port in self.wildcard_origins
+        )
+
     def check(self, url):
-        if origin(url) not in self.origins:
-            raise BrowserError('origin_not_allowed')
+        try:
+            site = origin(url)
+        except ValueError:
+            raise BrowserError('invalid_browser_url; use a full HTTPS URL without credentials. HTTP is allowed only on loopback.') from None
+        if not self.allows_origin(site):
+            raise BrowserError('origin_not_allowed; the origin must be listed in ARTORIAS_BROWSER_ORIGINS')
         return url
 
     async def _session(self, scope, *, create=False):
         async with self._lock:
-            if scope in self.sessions:
-                return self.sessions[scope]
+            current = self.sessions.get(scope)
+            if current is not None and not current.closed:
+                return current
             if not create:
-                raise BrowserError('browser_session_unavailable; open a new browser after checking previous effects')
-            if len(self.sessions) >= 4:
-                raise BrowserError('browser_capacity; close an unused session or retry later')
-            if self._playwright is None:
-                from playwright.async_api import async_playwright
-                self._playwright = await async_playwright().start()
-            root = Path(tempfile.mkdtemp(prefix='profile-', dir=self.root))
+                if current is not None:
+                    raise BrowserError('browser_session_disconnected; verify any previous effects, then use browser_open to reconnect')
+                raise BrowserError('browser_session_not_created; use browser_open with an allowed URL first')
+            if sum(not session.closed for session in self.sessions.values()) >= 4:
+                raise BrowserError('browser_capacity; wait for another work unit to release its browser session')
+            if current is not None:
+                await self._close_scope(scope)
+            try:
+                proxy = await asyncio.to_thread(system_browser_proxy, self.origins)
+            except ValueError as exc:
+                raise BrowserError('browser_system_proxy_failed; '+str(exc)) from exc
+            except Exception as exc:
+                raise BrowserError('browser_system_proxy_failed; '+failure_reason(exc)) from exc
+            try:
+                if self._playwright is None:
+                    from playwright.async_api import async_playwright
+                    self._playwright = await async_playwright().start()
+                root = Path(tempfile.mkdtemp(prefix='profile-', dir=self.root))
+            except Exception as exc:
+                raise BrowserError('browser_startup_failed; '+failure_reason(exc)) from exc
             options = dict(headless=self.headless, chromium_sandbox=self.chromium_sandbox,
                            accept_downloads=True, service_workers='block', viewport={'width':1280,'height':800},
                            args=['--disable-quic','--disable-background-networking',
                                  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'])
             if self.executable_path:
                 options['executable_path'] = self.executable_path
+            if proxy:
+                options['proxy'] = proxy
             try:
                 context = await self._playwright.chromium.launch_persistent_context(str(root), **options)
-            except BaseException:
-                import shutil
+            except (Exception, asyncio.CancelledError) as exc:
                 shutil.rmtree(root, ignore_errors=True)
-                raise
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise BrowserError('browser_launch_failed; '+launch_failure_reason(exc)) from exc
             session = Session(context,root)
+            def closed():
+                session.closed = True
+                session.tabs.clear()
+
+            def navigation_issue(request, detail):
+                if request.is_navigation_request():
+                    with suppress(Exception):
+                        frame = request.frame
+                        if frame == frame.page.main_frame:
+                            for tab in session.tabs.values():
+                                if tab.page == frame.page:
+                                    tab.navigation_issue = detail
+                                    break
 
             async def route_request(route):
                 request = route.request
                 try:
-                    allowed = origin(request.url) in self.origins
+                    site = origin(request.url)
                 except ValueError:
-                    allowed = False
+                    site = None
+                allowed = site is not None and self.allows_origin(site)
                 method = request.method.upper()
                 if not allowed or (method not in ('GET','HEAD','OPTIONS') and
-                                   session.write_origin != origin(request.url) and not session.handoff):
+                                   session.write_origin != site and not session.handoff):
+                    detail = 'request_origin_not_allowed' if not allowed else 'request_method_not_authorized'
+                    navigation_issue(request, detail)
                     await route.abort()
                     return
+                phase = 'upstream request'
                 try:
                     # Playwright usually intercepts only the first URL of a redirect.
                     # Fetch exactly one hop; never allow a redirect chain to escape.
                     response = await route.fetch(max_redirects=0, timeout=15000)
                     try:
+                        phase = 'handling upstream response'
                         if 300 <= response.status < 400 and response.headers.get('location'):
                             target = urljoin(request.url,response.headers['location'])
                             if request.is_navigation_request():
                                 try:
                                     self.check(target)
                                     detail = 'Redirect blocked. Open allowed destination explicitly: '+safe_url(target)
+                                    navigation_issue(request, 'redirect_requires_explicit_open')
                                 except ValueError:
                                     detail = 'Redirect to unapproved origin blocked'
+                                    navigation_issue(request, 'redirect_origin_not_allowed')
                                 await route.fulfill(status=403,content_type='text/plain',body=detail)
                             else:
                                 await route.abort()
                         else:
                             length = response.headers.get('content-length')
                             if length and int(length) > MAX_DOWNLOAD:
+                                navigation_issue(request, 'response_too_large; limit is 32 MB')
                                 await route.abort()
                             else:
                                 body = await response.body()
                                 if len(body) > MAX_DOWNLOAD:
+                                    navigation_issue(request, 'response_too_large; limit is 32 MB')
                                     await route.abort()
                                 else:
                                     await route.fulfill(response=response,body=body)
                     finally:
                         await response.dispose()
-                except Exception:
-                    try:
+                except Exception as exc:
+                    navigation_issue(request, phase+': '+failure_reason(exc))
+                    with suppress(Exception):
                         await route.abort()
-                    except Exception:
-                        pass
 
-            await context.route('**/*',route_request)
-            await context.route_web_socket('**/*',lambda ws: ws.close())
             def register(page):
                 tab = Tab(page)
                 if len(session.tabs) >= 8:
@@ -183,16 +288,27 @@ class BrowserDriver:
                         tab.observation = None
                 page.on('framenavigated',navigated)
                 page.on('dialog',lambda dialog: dialog.dismiss())
-            context.on('page',register)
-            for page in context.pages:
-                register(page)
+            try:
+                context.on('close',closed)
+                await context.route('**/*',route_request)
+                await context.route_web_socket('**/*',lambda ws: ws.close())
+                context.on('page',register)
+                for page in context.pages:
+                    register(page)
+            except (Exception, asyncio.CancelledError) as exc:
+                with suppress(Exception):
+                    await context.close()
+                shutil.rmtree(root, ignore_errors=True)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise BrowserError('browser_setup_failed; '+failure_reason(exc)) from exc
             self.sessions[scope] = session
             return session
 
     def _tab(self, session, tab_id):
         tab = session.tabs.get(tab_id)
         if not tab or tab.page.is_closed():
-            raise BrowserError('tab_unavailable')
+            raise BrowserError('tab_unavailable; use browser_tabs to list current tab IDs')
         self.check(tab.page.url)
         if session.handoff:
             raise BrowserError('browser_handoff_active; wait for the user to resume')
@@ -208,22 +324,39 @@ class BrowserDriver:
                 raise BrowserError('tab_limit')
             blank = next((tab for tab in session.tabs.values() if tab.page.url=='about:blank'),None)
             if blank is None:
-                page = await session.context.new_page()
-                blank = next(tab for tab in session.tabs.values() if tab.page==page)
+                try:
+                    page = await session.context.new_page()
+                    blank = next(tab for tab in session.tabs.values() if tab.page==page)
+                except Exception as exc:
+                    raise BrowserError('browser_new_tab_failed; '+failure_reason(exc)) from exc
+            blank.navigation_issue = None
             try:
-                response = await blank.page.goto(url,wait_until='domcontentloaded',timeout=15000)
+                try:
+                    response = await blank.page.goto(url,wait_until='domcontentloaded',timeout=15000)
+                except Exception as exc:
+                    detail = blank.navigation_issue or failure_reason(exc)
+                    raise BrowserError('browser_navigation_failed; '+detail) from exc
                 self.check(blank.page.url)
                 result = await self._observe(blank)
                 result['http_status'] = response.status if response else None
+                if blank.navigation_issue:
+                    result['navigation_issue'] = blank.navigation_issue
                 return result
             except BaseException:
-                await blank.page.close()
+                with suppress(Exception):
+                    await blank.page.close()
                 raise
 
     async def tabs(self, scope):
-        session = await self._session(scope)
-        return {'tabs':[{'tab_id':t.ref,'url':safe_url(t.page.url)} for t in session.tabs.values()
-                        if t.page.url.startswith(('https://','http://'))], 'handoff':session.handoff}
+        session = self.sessions.get(scope)
+        if session is None:
+            return {'state':'not_created','tabs':[],'handoff':False,
+                    'notice':'Use browser_open with an allowed URL to create the browser session.'}
+        if session.closed:
+            return {'state':'disconnected','tabs':[],'handoff':False,
+                    'notice':'Verify any previous effects, then use browser_open to create a new session.'}
+        return {'state':'ready','tabs':[{'tab_id':t.ref,'url':safe_url(t.page.url)} for t in session.tabs.values()
+                        if not t.page.is_closed() and t.page.url.startswith(('https://','http://'))], 'handoff':session.handoff}
 
     async def _snapshot(self, tab):
         self.check(tab.page.url)
@@ -242,7 +375,12 @@ class BrowserDriver:
         return stamp, info, selected, title, text[:MAX_TEXT], len(handles)>len(selected)
 
     async def _observe(self, tab):
-        stamp, info, handles, title, text, truncated = await self._snapshot(tab)
+        try:
+            stamp, info, handles, title, text, truncated = await self._snapshot(tab)
+        except BrowserError:
+            raise
+        except Exception as exc:
+            raise BrowserError('browser_observation_failed; '+failure_reason(exc)) from exc
         obs = ident()
         elements = {}
         public = []
@@ -267,15 +405,30 @@ class BrowserDriver:
         obs=tab.observation
         if not obs or obs['id']!=observation_id or obs['revision']!=tab.revision:
             raise BrowserError('stale_observation; browser_observe again')
-        stamp,*_=await self._snapshot(tab)
+        try:
+            stamp,*_=await self._snapshot(tab)
+        except BrowserError:
+            raise
+        except Exception as exc:
+            raise BrowserError('browser_observation_check_failed; '+failure_reason(exc)) from exc
         if stamp!=obs['stamp']:
             tab.observation=None
             raise BrowserError('stale_observation; page changed')
         if element_ref is None:
             return tab,None,None
         item,handle=obs['elements'].get(element_ref,(None,None))
-        if item is None or await handle.evaluate(ELEMENT)!=item or item['disabled'] or item['sensitive']:
-            raise BrowserError('stale_or_unsupported_element; observe again; sensitive fields require user handoff')
+        if item is None:
+            raise BrowserError('element_ref_unknown; use a reference from the current observation')
+        try:
+            current = await handle.evaluate(ELEMENT)
+        except Exception as exc:
+            raise BrowserError('element_check_failed; observe again. '+failure_reason(exc)) from exc
+        if current!=item:
+            raise BrowserError('stale_element; observe again')
+        if item['disabled']:
+            raise BrowserError('element_disabled; wait until the control becomes available and observe again')
+        if item['sensitive']:
+            raise BrowserError('sensitive_element; use browser_handoff')
         return tab,item,handle
 
     async def describe_target(self,scope,tab_id,observation_id,element_ref=None):
@@ -291,6 +444,7 @@ class BrowserDriver:
             tab,item,handle=await self._validate(session,tab_id,observation_id,element_ref)
             before=tab.observation['stamp']
             tab.observation=None
+            tab.navigation_issue=None
             session.write_origin=origin(tab.page.url) if operation!='scroll' else None
             try:
                 if operation=='click':
@@ -314,15 +468,25 @@ class BrowserDriver:
                 else:
                     raise BrowserError('unsupported action')
                 await tab.page.wait_for_timeout(150)
+            except BrowserError:
+                raise
+            except Exception as exc:
+                detail = tab.navigation_issue or failure_reason(exc)
+                raise BrowserError(f'browser_{operation}_failed; {detail}. Verify any effect before retrying.') from exc
             finally:
                 session.write_origin=None
             try:
                 observation=await self._observe(tab)
-            except Exception:
+            except Exception as exc:
                 return {'execution_status':'unknown','effect_status':'unknown','tab_id':tab_id,
+                        'reason':tab.navigation_issue or failure_reason(exc),
                         'notice':'Action returned but current page cannot be observed. Do not repeat blindly.'}
-            return {'execution_status':'succeeded','effect_status':'observed_change' if before!=tab.observation['stamp'] else 'unverified',
-                    'observation':observation}
+            result = {'execution_status':'succeeded',
+                      'effect_status':'observed_change' if before!=tab.observation['stamp'] and not tab.navigation_issue else 'unverified',
+                      'observation':observation}
+            if tab.navigation_issue:
+                result['navigation_issue'] = tab.navigation_issue
+            return result
 
     async def wait(self,scope,tab_id,contains):
         session=await self._session(scope)
@@ -335,7 +499,10 @@ class BrowserDriver:
         session=await self._session(scope)
         async with session.lock:
             tab,_,_=await self._validate(session,tab_id,observation_id)
-            return await tab.page.screenshot(timeout=3000,mask=[tab.page.locator('input,textarea,[contenteditable=true]')])
+            try:
+                return await tab.page.screenshot(timeout=3000,mask=[tab.page.locator('input,textarea,[contenteditable=true]')])
+            except Exception as exc:
+                raise BrowserError('browser_screenshot_failed; '+failure_reason(exc)) from exc
 
     async def start_download(self,scope,job_id,tab_id,observation_id,element_ref):
         if job_id in self.jobs:
@@ -345,11 +512,15 @@ class BrowserDriver:
             async with session.lock:
                 tab,_,handle=await self._validate(session,tab_id,observation_id,element_ref)
                 tab.observation=None
+                tab.navigation_issue=None
                 session.write_origin=origin(tab.page.url)
+                phase = 'clicking the approved download element'
                 try:
                     async with tab.page.expect_download(timeout=15000) as pending:
                         await handle.click(timeout=3000)
+                        phase = 'waiting for the browser download event'
                     download=await pending.value
+                    phase = 'reading the downloaded file'
                     async with asyncio.timeout(120):
                         path=await download.path()
                         if path.stat().st_size>MAX_DOWNLOAD:
@@ -358,6 +529,10 @@ class BrowserDriver:
                         data=path.read_bytes()
                         await download.delete()
                     return data,download.suggested_filename
+                except BrowserError:
+                    raise
+                except Exception as exc:
+                    raise BrowserError(phase+': '+(tab.navigation_issue or failure_reason(exc))) from exc
                 finally:
                     session.write_origin=None
         self.jobs[job_id]=(scope,asyncio.create_task(worker()))
@@ -365,16 +540,16 @@ class BrowserDriver:
     def download_status(self,scope,job_id):
         item=self.jobs.get(job_id)
         if not item or item[0]!=scope:
-            return 'unknown',None
+            return 'unknown','download_job_unavailable'
         task=item[1]
         if not task.done():
             return 'running',None
         if task.cancelled():
-            return 'cancelled',None
+            return 'cancelled','download_job_cancelled'
         try:
             return 'succeeded',task.result()
-        except Exception:
-            return 'unknown',None
+        except Exception as exc:
+            return 'unknown',failure_reason(exc)
 
     def forget_download(self,scope,job_id):
         item=self.jobs.get(job_id)
@@ -397,19 +572,32 @@ class BrowserDriver:
         session=await self._session(scope)
         async with session.lock:
             tab=self._tab(session,tab_id)
-            await tab.page.close()
+            try:
+                await tab.page.close()
+            except Exception as exc:
+                raise BrowserError('browser_close_tab_failed; '+failure_reason(exc)) from exc
             return {'closed':tab_id}
 
     async def close_scope(self,scope):
-        import shutil
-        session=self.sessions.pop(scope,None)
+        async with self._lock:
+            await self._close_scope(scope)
+
+    async def _close_scope(self,scope):
+        session=self.sessions.get(scope)
         for key,(owner,task) in list(self.jobs.items()):
             if owner==scope:
                 task.cancel()
                 await asyncio.gather(task,return_exceptions=True)
                 self.jobs.pop(key,None)
         if session:
-            await session.context.close()
+            async with session.lock:
+                if not session.closed:
+                    try:
+                        await session.context.close()
+                    except Exception as exc:
+                        if not session.closed:
+                            raise BrowserError('browser_close_session_failed; '+failure_reason(exc)) from exc
+                self.sessions.pop(scope,None)
             shutil.rmtree(session.root,ignore_errors=True)
 
     async def close(self):

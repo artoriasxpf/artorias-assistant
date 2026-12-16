@@ -44,7 +44,7 @@
 | 浏览器工具 | open、tabs、close、observe、screenshot、click、fill、select、scroll、wait、download、upload、handoff（13 个），Pydantic 请求模型 |
 | 环境观察 | 标题、可见正文上限 6000 字符、最多 80 个元素、临时 observation_id 和 ElementHandle；导航、内容、属性、位置变化及节点替换使旧引用失效 |
 | 调度 | 浏览器工具仅在本地工作单元注册；规划 browser 工具组，单次单工具；复用运行预算、租约、动作日志、等待与审批 |
-| 授权 | 启用开关、精确 Origin 白名单；普通点击、填写、选择和文件传输每次审批；审批绑定观察及可见目标，上传额外绑定文件版本及 SHA-256 |
+| 授权 | 启用开关、精确 Origin 和 HTTPS 子域通配白名单；普通点击、填写、选择和文件传输每次审批；审批绑定观察及可见目标，上传额外绑定文件版本及 SHA-256 |
 | 下载 | 先持久化意图，注册监听后点击，后台轮询，按 operation_id 发布新文件（不覆盖），保留文件回执与 SHA-256；不重放不确定点击 |
 | 核验 | 新观察仅表示环境变化或未核实；观察 ID 可成为本任务本步骤的证据，不能冒充文件交付或业务成功；下载文件沿用现有 workspace 变更证据 |
 | UI | 现有审批卡展示目标、参数、上传路径和摘要；截图在本机 SQLite 留存、按 session 查询，鉴权 API 和工具卡展示，单 run 最多 10 张、单张 4 MiB |
@@ -69,7 +69,7 @@ sequenceDiagram
 
 ### 安全边界与已知限制
 
-- 仅允许明确配置的精确 HTTP(S) origin；HTTP 仅允许回环地址。阻断其他 origin 的常规 Playwright HTTP 请求、Service Worker 与 WebSocket。由于 Playwright 常规 route 只拦截重定向的第一个请求，MVP 采用单跳 fetch 并拒绝所有 HTTP 重定向（包括同源），允许目标需显式重新打开；常见 SSO、CDN、跨站登录以及某些动态页面会受限。该白名单不是操作系统级网络沙箱，GET 也可能产生业务副作用；批准动作期间同源请求可发送非 GET 方法，不是逐 HTTP 请求的业务授权。
+- 仅允许明确配置的 HTTP(S) origin 或 HTTPS 子域通配规则。HTTP 仅允许回环地址。阻断其他 origin 的常规 Playwright HTTP 请求、Service Worker 与 WebSocket。由于 Playwright 常规 route 只拦截重定向的第一个请求，MVP 采用单跳 fetch 并拒绝所有 HTTP 重定向（包括同源），允许目标需显式重新打开；常见 SSO、CDN、跨站登录以及某些动态页面会受限。该白名单不是操作系统级网络沙箱，GET 也可能产生业务副作用；批准动作期间同源请求可发送非 GET 方法，不是逐 HTTP 请求的业务授权。
 - 仅 DOM 顶层页面和原生控件；暂不处理 iframe、复杂自定义控件、视觉坐标与多模态推理。观察包含网站可见文本，不保证页面本身没有显示敏感信息；截图仅遮罩输入框、文本域及 contenteditable，不是全面脱敏。
 - 浏览器 Profile 为工作单元临时目录，正常终止清理；崩溃后可能残留，未实现跨重启登录态恢复及自动孤儿回收。浏览器失联后应重新观察并核对业务结果，不能假设原操作未发生。
 - 单次响应、下载、上传限制 32 MB（32,000,000 bytes，与 Workspace 上限一致）；目前 Playwright fetch 与上传使用内存缓冲，并非流式硬内存限制。大视频下载仍需后续流式传输与磁盘配额。下载过程丢失后保守标记 unknown，现有 workspace 变更日志供对账，不自动重复点击。
