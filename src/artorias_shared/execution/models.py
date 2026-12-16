@@ -57,7 +57,7 @@ class PythonRequest(ExecutionDirectories):
     working_directory: str | None = None
     environment: Literal['python-default'] = 'python-default'
     dependencies: list[str] = Field(default_factory=list, max_length=32)
-    timeout_seconds: int = Field(default=120, ge=1, le=300)
+    timeout_seconds: int = Field(default=120, ge=1, le=3600)
 
     @model_validator(mode='after')
     def validate_entrypoint(self):
@@ -85,7 +85,7 @@ class CommandRequest(ExecutionDirectories):
     command: str = Field(min_length=1, description='Bash command text; executed as bash -c.')
     mode: Literal['workspace_ro', 'workspace_rw'] = 'workspace_ro'
     working_directory: str | None = None
-    timeout_seconds: int = Field(default=120, ge=1, le=300)
+    timeout_seconds: int = Field(default=120, ge=1, le=3600)
     justification: str = Field(default='', max_length=2000)
 
     @model_validator(mode='after')

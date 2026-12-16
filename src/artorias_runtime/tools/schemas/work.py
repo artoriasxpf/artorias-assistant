@@ -12,8 +12,8 @@ class UnitSpec(SchemaObject):
     goal: str = Field(min_length=1, max_length=2000, description='Required independent goal. Specify known inputs, scope, and constraints.')
     output: str = Field(min_length=1, max_length=1000, description='Required verifiable result or artifact for downstream work.')
     depends_on: list[str] = Field(default_factory=list, description='Optional unit keys whose results are needed. Forward references are allowed. Do not use step keys, artifact names, or root.')
-    tool_groups: list[Literal['project_read', 'project_write', 'execution']] | None = Field(
-        default=None, description='Optional tool groups. Defaults to read-only. Write or execution groups trigger exclusive scheduling and remain limited by step permissions.',
+    tool_groups: list[Literal['project_read', 'project_write', 'execution', 'browser']] | None = Field(
+        default=None, description='Optional tool groups. Defaults to read-only. Write, execution or browser groups trigger exclusive scheduling and remain limited by step permissions.',
     )
 
 

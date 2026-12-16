@@ -33,7 +33,7 @@ class AssistantService:
                 return {'id': prior['run_id'], 'step_id': step_id}
             row = db.execute("""SELECT s.origin_run,s.step_key FROM execution_steps s
                 JOIN runs r ON r.id=s.origin_run JOIN execution_limits l ON l.step_id=s.id
-                WHERE s.id=? AND r.session=? AND r.status IN ('work_waiting','work_active','waiting') AND l.paused=1
+                WHERE s.id=? AND r.session=? AND r.status IN ('work_waiting','work_active','waiting','timer_waiting') AND l.paused=1
                 AND l.generation=?""",(step_id,sid,generation)).fetchone()
             if not row or additional_calls <= 0:
                 raise ValueError('需要当前暂停版本与正数追加额度')
@@ -46,3 +46,30 @@ class AssistantService:
                 (session_id,step_id,request_key,run_id,generation,additional_calls) VALUES (?,?,?,?,?,?)""",
                 (sid, step_id, request_key, row['origin_run'], generation, additional_calls))
             return {'id':row['origin_run'],'step_id':step_id}
+
+
+def acknowledge_unknown_execution(store, session, execution_id):
+    from artorias_runtime.scheduler.resources import acknowledge_unknown
+    return acknowledge_unknown(store, session, execution_id)
+
+
+def pause_local_step(store, session, step_id):
+    from artorias_runtime.work.repository import event, refresh
+    if not getattr(store, 'local_timers', False):
+        raise ValueError('此入口仅支持本地 Runtime')
+    with store.tx() as db:
+        row = db.execute("""SELECT s.origin_run,s.step_key FROM execution_steps s
+            JOIN runs r ON r.id=s.origin_run WHERE s.id=? AND r.session=?
+            AND r.status IN ('work_active','timer_waiting','waiting','work_waiting')
+            AND EXISTS (SELECT 1 FROM execution_units u WHERE u.step_id=s.id
+                        AND u.status IN ('ready','running','waiting','timer_waiting'))""",
+            (step_id,session)).fetchone()
+        if not row:
+            raise ValueError('没有可暂停的工作步骤')
+        changed = db.execute("""UPDATE execution_limits SET paused=1,generation=generation+1
+            WHERE step_id=? AND paused=0 RETURNING generation,call_limit""",(step_id,)).fetchone()
+        run = dict(id=row['origin_run'],session=session,step_id=step_id,step_key=row['step_key'])
+        refresh(db,run)
+        if changed:
+            event(db,run,'execution.pause',dict(changed,step_id=step_id,reason='user_requested'))
+        return {'paused':True}

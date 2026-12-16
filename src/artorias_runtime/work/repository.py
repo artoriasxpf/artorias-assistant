@@ -27,7 +27,7 @@ def _add_unit(db, step_id, name, goal, groups=None):
     unit_id = uid()
     db.execute('INSERT INTO execution_units(id,step_id,name,goal,dependencies) VALUES(?,?,?,?,?)',
                (unit_id, step_id, name, goal, '[]'))
-    exclusive = bool(set(groups or ()) & {'project_write', 'execution'})
+    exclusive = bool(set(groups or ()) & {'project_write', 'execution', 'browser'})
     db.execute('INSERT INTO unit_jobs(unit_id,tool_groups,exclusive) VALUES(?,?,?)',
                (unit_id, json.dumps(groups), exclusive))
     return unit_id
@@ -83,7 +83,7 @@ def claim(db):
         JOIN execution_steps s ON s.id=u.step_id JOIN execution_limits l ON l.step_id=s.id
         JOIN runs r ON r.id=s.origin_run
         WHERE u.status='ready' AND NOT EXISTS (SELECT 1 FROM runtime_leases WHERE resource='unit/' || u.id) AND (l.paused=0 OR j.submission IS NOT NULL)
-          AND r.status IN ('work_active','work_waiting','waiting','device_waiting')
+          AND r.status IN ('work_active','work_waiting','waiting','device_waiting','timer_waiting')
           AND NOT EXISTS (
             SELECT 1 FROM unit_dependencies d JOIN execution_units p ON p.id=d.prerequisite_id
             WHERE d.unit_id=u.id AND p.status!='done')
@@ -145,6 +145,8 @@ def refresh(db, run):
         status = 'waiting'
     elif 'device_waiting' in states:
         status = 'device_waiting'
+    elif 'timer_waiting' in states and not (runnable and paused):
+        status = 'timer_waiting'
     elif runnable and paused:
         status = 'work_waiting'
     else:
@@ -186,6 +188,16 @@ def finish(db, run, action, payload=None):
     elif action == 'approval':
         state = 'waiting'
         approval_seq = event(db, run, 'approval.requested', dict(payload, unit_id=unit['id']))
+    elif action == 'condition_wait':
+        from artorias_runtime.scheduler.waits import park_condition
+        park_condition(db, run, payload)
+        state = 'timer_waiting'
+        progress = ('condition.waiting', dict(payload, unit_id=unit['id']))
+    elif action == 'timer_wait':
+        from artorias_runtime.scheduler.waits import park
+        park(db, run, payload)
+        state = 'timer_waiting'
+        progress = ('timer.waiting', dict(payload, unit_id=unit['id']))
     elif action == 'device_wait':
         from artorias_runtime.scheduler.device_wait import park
         park(db, run, payload)

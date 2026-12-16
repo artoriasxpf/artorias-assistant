@@ -204,12 +204,12 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=RunPythonArguments)
     async def run_python(**kwargs) -> dict:
-        """Run Python in a workspace sandbox after approval. Use for data processing or repeated computation. Example: {"code":"print(2+2)"}. A common error is passing both path and code."""
+        """Run Python in a workspace sandbox after approval. Call alone in a work unit. Use for data processing or repeated computation. Example: {"code":"print(2+2)"}. A common error is passing both path and code."""
         return await run_bound(RunPythonArguments.model_validate(kwargs), 'run_python')
 
     @tool(args_schema=CommandArguments)
     async def run_command(**kwargs) -> dict:
-        """Run Bash in a supported workspace sandbox after approval. Use for project commands and pipes. Example: {"command":"pwd"}. A write command such as touch is blocked in workspace_ro."""
+        """Run Bash in a supported workspace sandbox after approval. Call alone in a work unit. Use for project commands and pipes. Example: {"command":"pwd"}. A write command such as touch is blocked in workspace_ro."""
         return await run_bound(CommandArguments.model_validate(kwargs), 'run_command')
 
     tools = [project_inventory, project_search, project_search_file, project_read_many,

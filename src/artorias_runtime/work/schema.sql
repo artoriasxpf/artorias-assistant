@@ -88,3 +88,43 @@ CREATE TABLE IF NOT EXISTS device_dispatches (
     location TEXT NOT NULL, request_id TEXT NOT NULL, run_id TEXT NOT NULL, PRIMARY KEY(location,request_id)
 );
 CREATE INDEX IF NOT EXISTS device_dispatches_run ON device_dispatches(run_id);
+
+CREATE TABLE IF NOT EXISTS unit_timers (
+    unit_id TEXT NOT NULL, run_id TEXT NOT NULL, call_id TEXT NOT NULL,
+    seconds INTEGER NOT NULL, due_ms INTEGER NOT NULL, resumed_ms INTEGER,
+    PRIMARY KEY(unit_id,call_id)
+);
+CREATE INDEX IF NOT EXISTS unit_timer_due ON unit_timers(due_ms) WHERE resumed_ms IS NULL;
+CREATE INDEX IF NOT EXISTS unit_timer_run ON unit_timers(run_id);
+
+CREATE TABLE IF NOT EXISTS wait_conditions (
+ unit_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL,
+ correlation_id TEXT NOT NULL, due_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS wait_conditions_due ON wait_conditions(due_ms);
+CREATE INDEX IF NOT EXISTS wait_conditions_run ON wait_conditions(run_id);
+
+CREATE TABLE IF NOT EXISTS action_journal (
+ unit_id TEXT NOT NULL, call_id TEXT NOT NULL, run_id TEXT NOT NULL,
+ attempt_id TEXT NOT NULL, operation TEXT NOT NULL, intent_hash TEXT NOT NULL,
+ status TEXT NOT NULL, receipt_hash TEXT, effect_status TEXT NOT NULL DEFAULT 'unknown',
+ started_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+ PRIMARY KEY(unit_id,call_id)
+);
+CREATE INDEX IF NOT EXISTS action_journal_run ON action_journal(run_id);
+CREATE TABLE IF NOT EXISTS unit_execution_budget (
+ unit_id TEXT NOT NULL, generation INTEGER NOT NULL, started_ms INTEGER NOT NULL,
+ active_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id,generation)
+);
+CREATE TABLE IF NOT EXISTS unit_tool_usage (
+ unit_id TEXT NOT NULL, generation INTEGER NOT NULL, call_id TEXT NOT NULL,
+ PRIMARY KEY(unit_id,generation,call_id)
+);
+CREATE TABLE IF NOT EXISTS unit_progress (
+ unit_id TEXT PRIMARY KEY, signature TEXT NOT NULL, repetitions INTEGER NOT NULL,
+ call_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resource_leases (
+ resource TEXT PRIMARY KEY, holder TEXT, generation INTEGER NOT NULL DEFAULT 0,
+ expires_ms INTEGER NOT NULL DEFAULT 0
+);

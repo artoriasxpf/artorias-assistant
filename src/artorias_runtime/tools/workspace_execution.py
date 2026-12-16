@@ -30,6 +30,8 @@ class WorkspaceExecutionDispatcher:
         runner = runner_for(self.service, ws)
         if runner is None:
             raise ValueError('该 workspace 未配置就地执行器')
+        if req.timeout_seconds > 300 and not getattr(runner, 'supports_local_background', False):
+            raise ValueError('当前执行器最长支持 300 秒；本地后台执行支持 3600 秒')
         if name == 'run_command' and os.getenv('ARTORIAS_COMMAND_SHELL', '0') != '1':
             result = dict(execution_result(phase='authorization'),
                           error='run_command shell 能力未启用（ARTORIAS_COMMAND_SHELL=1）')
@@ -129,13 +131,40 @@ class WorkspaceExecutionDispatcher:
         elif row['status'] == 'running':
             from artorias_runtime.scheduler.device_wait import active
 
+            from artorias_runtime.scheduler.waits import local_execution, ConditionPending
+            background = local_execution.get() and getattr(runner, "supports_local_background", False)
+            if background:
+                from artorias_runtime.scheduler.resources import acquire, valid
+                resource = 'workspace:' + binding['location_id'] + ':' + remote['workspace_root']
+                generation = acquire(repo.store, resource, eid, (req.timeout_seconds + 35) * 1000)
+                if generation is None:
+                    # A stale/unknown reservation cannot be stolen. A fresh
+                    # reservation may finish shortly, so park and re-check.
+                    holders = repo.store.query('SELECT expires_ms FROM resource_leases WHERE resource=?', (resource,))
+                    from artorias_runtime.scheduler.waits import now_ms
+                    if holders and holders[0]['expires_ms'] <= now_ms():
+                        raise ValueError('工作空间执行资源状态未知，请核对上一执行后恢复')
+                    raise ConditionPending('resource', resource)
+                # A resumed approved execution may already have acted. Re-check
+                # status before starting, and let the runner fence the same ID.
             try:
                 deadline = monotonic() + req.timeout_seconds + 35
                 started = False
                 while True:
                     try:
                         if not started:
-                            result = await runner.start(eid, remote['plan_hash'])
+                            if background:
+                                result = await runner.status(eid)
+                                if result['execution_status'] == 'prepared':
+                                    ws.authorize_execution(required_access)
+                                    for item in directories():
+                                        if item not in additional_access:
+                                            raise ValueError('目录授权已改变，请重新审批')
+                                    if not valid(repo.store, resource, eid, generation):
+                                        raise ValueError('执行资源租约已失效')
+                                    result = await runner.start(eid, remote['plan_hash'])
+                            else:
+                                result = await runner.start(eid, remote['plan_hash'])
                             started = True
                         else:
                             if isinstance(runner, WorkspaceRunnerUpdatesPort):
@@ -144,12 +173,14 @@ class WorkspaceExecutionDispatcher:
                                 await asyncio.sleep(.3)
                                 result = await runner.status(eid)
                     except httpx.TransportError:
-                        if monotonic() >= deadline:
+                        if background or monotonic() >= deadline:
                             raise
                         await asyncio.sleep(1)
                         continue
                     if result['execution_status'] != 'running':
                         break
+                    if background:
+                        raise ConditionPending('process', eid)
                     if monotonic() >= deadline:
                         raise ValueError('执行端未确认结束，请按 execution_id 核查')
             except asyncio.CancelledError:
@@ -157,6 +188,9 @@ class WorkspaceExecutionDispatcher:
                     result = await asyncio.shield(runner.cancel(eid))
                     if result['execution_status'] != 'running':
                         repo.save(eid, result['execution_status'], result)
+                        if background and result['execution_status'] not in ('unknown','prepared'):
+                            from artorias_runtime.scheduler.resources import release_holder
+                            release_holder(repo.store,eid)
                 finally:
                     raise
             except ValueError as exc:
@@ -179,9 +213,14 @@ class WorkspaceExecutionDispatcher:
                 result = dict(execution_status='unknown', error=str(exc),
                               effects='workspace_may_have_changed' if req.mode == 'workspace_rw' else 'none')
             else:
-                repo.save(eid, 'completed', result)
+                repo.save(eid, 'unknown' if result['execution_status'] == 'unknown' else 'completed', result)
         else:
             result = dict(execution_status=row['status'])
+        if result.get('execution_status') == 'unknown':
+            repo.save(eid, 'unknown', result)
+        if getattr(repo.store, 'local_timers', False) and result.get('execution_status') not in ('unknown', 'running', 'prepared'):
+            from artorias_runtime.scheduler.resources import release_holder
+            release_holder(repo.store, eid)
         phase = 'authorization' if result.get('execution_status') == 'rejected' else 'execute'
         result = {**execution_result(sandbox=remote.get('sandbox'), phase=phase), **result,
                   'execution_id': eid, 'execution_location': binding['location_id']}

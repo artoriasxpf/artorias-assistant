@@ -20,7 +20,7 @@ class WorkspaceExecutionArguments(BaseModel):
         default=None, description='Optional workspace-relative working directory. Defaults to the workspace root.',
     )
     timeout_seconds: int = Field(
-        default=120, ge=1, le=300, description='Default 120. Maximum execution time in seconds.',
+        default=120, ge=1, le=3600, description='Default 120. Maximum execution time in seconds. Local background runner supports up to 3600; other runners up to 300.',
     )
     read_roots: list[str] = Field(
         default_factory=list, max_length=16,

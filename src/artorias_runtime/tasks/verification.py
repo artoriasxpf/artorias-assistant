@@ -36,6 +36,12 @@ def _evidence_candidates(store, run, task_id, step_key):
         for change in changes:
             yield change["id"], "change_id", change
 
+    if "browser_observations" in tables:
+        for row in store.query("""SELECT id,url,title,digest FROM browser_observations
+            WHERE session_id=? AND run_id=? AND task_id=? AND step_key=? ORDER BY rowid DESC LIMIT 100""",
+            (run["session"], run["id"], task_id, step_key)):
+            yield row["id"], "browser_observation", row
+
     if "python_executions" not in tables:
         return
     executions = store.query(
@@ -67,6 +73,8 @@ def available_evidence(store, run, task_id, step_key):
         item = {"ref": ref, "type": kind}
         if kind == "execution_id":
             item["status"] = receipt["execution_status"]
+        elif kind == "browser_observation":
+            item.update(url=receipt["url"], title=receipt["title"])
         else:
             item["path"] = receipt["path"]
         items.append(item)
@@ -108,7 +116,11 @@ def resolve(store, run, step, result):
     if requested:
         for ref, kind, receipt in _evidence_candidates(store, run, step["task"], step["key"]):
             allowed_refs.add(ref)
-            if kind != "execution_id":
+            if kind == "browser_observation":
+                if ref in references:
+                    evidence[ref] = dict(role="browser_observation", observation_id=ref,
+                                         version=receipt["digest"], url=receipt["url"], title=receipt["title"])
+            elif kind != "execution_id":
                 published_ids.add(ref)
                 if ref in requested:
                     evidence[ref] = _verified_file(store, ref, kind, receipt)
@@ -147,7 +159,7 @@ def resolve(store, run, step, result):
             for j, ref in enumerate(entry.evidence_refs):
                 if ref not in evidence:
                     issues.append(field_issue((group, i, "evidence_refs", j), "unknown_evidence",
-                        "正文用 response，也可直接引用本次已提交的写入变更 ID、已发布的产物 ID 或本步已结束的执行回执 ID。自然语言写入 text。",
+                        "正文用 response，也可直接引用本次已提交的写入变更 ID、已发布的产物 ID 、本步浏览器观察 ID 或本步已结束的执行回执 ID。自然语言写入 text。",
                         actual=ref, allowed=allowed_refs, item=entry.key if group == "milestones" else entry.id))
 
     valid_deliveries = published_ids & delivery_refs

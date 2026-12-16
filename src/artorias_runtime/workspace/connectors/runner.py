@@ -13,7 +13,7 @@ from .socket import GatewaySocket
 
 
 class GatewayRunnerClient(WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort):
-    def __init__(self, url, token, *, transport=None):
+    def __init__(self, url, token, *, transport=None, local_background=False):
         endpoint = urlsplit(url)
         if endpoint.scheme != 'https' and not (endpoint.scheme == 'http' and endpoint.hostname in ('127.0.0.1','::1')):
             raise ValueError('Runner 需要 HTTPS 或回环隧道')
@@ -26,6 +26,9 @@ class GatewayRunnerClient(WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort):
         transport = transport or ('websocket' if '/routes/' in endpoint.path else 'http')
         if transport not in ('websocket', 'http'):
             raise ValueError('Unknown runner transport')
+        if local_background and (transport != 'http' or endpoint.hostname not in ('127.0.0.1','::1')):
+            raise ValueError('独立本地后台 Runner 仅允许回环 HTTP 地址')
+        self.supports_local_background = bool(local_background)
         self.socket = GatewaySocket(self.url, self.headers) if transport == 'websocket' else None
 
     async def close(self):
@@ -114,6 +117,6 @@ def configured_runners() -> dict[tuple[str, str], GatewayRunnerClient]:
         return {}
     with open(config) as handle:
         entries = json.load(handle)
-    return {(e['kind'], e['location_id']): GatewayRunnerClient(e['url'], os.environ[e['token_env']], transport=e.get('transport')) for e in entries}
+    return {(e['kind'], e['location_id']): GatewayRunnerClient(e['url'], os.environ[e['token_env']], transport=e.get('transport'), local_background=e.get('local_background', False)) for e in entries}
 
 

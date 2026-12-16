@@ -59,6 +59,7 @@ def read_input(root, relative, limit):
 
 
 class DeviceRunner(WorkspaceRunnerPort):
+    supports_local_background = True
     def __init__(self, data, resolve_workspace, *, external_access=None):
         self.data = Path(data).resolve()
         self.data.mkdir(parents=True, exist_ok=True)

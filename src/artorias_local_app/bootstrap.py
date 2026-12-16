@@ -62,6 +62,17 @@ def create_engine(data, store, **kwargs):
         service.runners.setdefault(('device_fs',catalog.device_id),runner)
         service.runners.setdefault(('cloud_storage','cloud-default'),runner)
         kwargs['execution_service'] = service
+    if 'browser_service' not in kwargs and os.getenv('ARTORIAS_BROWSER_ENABLED') == '1':
+        from artorias_device.browser.driver import BrowserDriver
+        from artorias_runtime.tools.browser import BrowserService
+        origins = [item.strip() for item in os.getenv('ARTORIAS_BROWSER_ORIGINS','').split(',') if item.strip()]
+        if not origins:
+            raise ValueError('ARTORIAS_BROWSER_ORIGINS must be set when browser tools are enabled')
+        if origins:
+            driver = BrowserDriver(Path(data)/'browser',origins,
+                                   headless=os.getenv('ARTORIAS_BROWSER_HEADLESS','1')!='0',
+                                   executable_path=os.getenv('ARTORIAS_BROWSER_EXECUTABLE') or None)
+            kwargs['browser_service'] = BrowserService(store,driver)
     return DeepAgentRuntime(Path(data), store, **kwargs)
 
 
@@ -73,12 +84,14 @@ def create_app(data=None, runtime_factory=None):
     store.bind_identity_mode(False)
     registry = build_registry(store)
     execution_service = None
+    browser_service = None
     search_sync = None
     search_client = None
     if runtime_factory is None:
         from artorias_runtime.tasks.executor import TaskRuntime
         engine = create_engine(data, store)
         execution_service = engine.execution_service
+        browser_service = engine.browser_service
         runtime_factory = lambda data, store: TaskRuntime(data, store, engine=engine)
     runtime = runtime_factory(data, store)
     if hasattr(runtime, 'repo') and getattr(runtime.repo.search.index, 'remote', False):
@@ -101,6 +114,8 @@ def create_app(data=None, runtime_factory=None):
             if execution_service is not None:
                 await execution_service.recover(lambda ctx:create_workspace(store,ctx['session'],ctx['run'],ctx['task'],registry=registry,step_key=ctx.get('step')))
             worker = asyncio.create_task(scheduler.loop())
+            process_worker = asyncio.create_task(execution_service.supervise()) if execution_service else None
+            browser_worker = asyncio.create_task(browser_service.supervise()) if browser_service else None
             sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
             memory_relay = asyncio.create_task(memory.relay()) if memory else None
             try:
@@ -108,12 +123,14 @@ def create_app(data=None, runtime_factory=None):
                 yield
             finally:
                 await cloud_device.close()
-                workers = [task for task in (worker, memory_relay, sync_worker) if task]
+                workers = [task for task in (worker, memory_relay, sync_worker, process_worker, browser_worker) if task]
                 for task in workers:
                     task.cancel()
                 for task in workers:
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
+                if browser_service:
+                    await browser_service.close()
                 if memory:
                     memory.client.close()
                 if search_client:

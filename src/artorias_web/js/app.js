@@ -34,7 +34,7 @@ const reviews = new Map();
 const toolCards = new Map();
 const workProgress = new Map();
 const TERMINAL = new Set(['run.completed', 'run.failed', 'run.cancelled', 'run.interrupted']);
-const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace|device)\./;
+const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace|device|timer|condition)\./;
 const EVENT_CARD_TERMINAL = new Set(['run.failed', 'run.cancelled', 'run.interrupted']);
 const TURN_STATES = {
   'message.accepted': '已排队',
@@ -62,7 +62,10 @@ const EVENT_LABELS = {
   'work.unit.completed': '步骤完成', 'work.unit.suspended': '步骤暂停', 'work.source.changed': '来源已变更', 'work.plan.waiting': '工作计划已暂停',
   'work.plan.resumed': '继续工作计划', 'work.idle': '等待继续',
   'work.execution.started': '工作单元开始', 'work.unit.failed': '工作单元失败',
-  'execution.pause': '执行预算已耗尽', 'execution.resumed': '继续执行',
+  'timer.waiting': '等待重试', 'timer.resumed': '继续检查',
+  'condition.waiting': '后台执行等待', 'condition.resumed': '检查后台回执',
+  'execution.reconciled_by_user': '已人工核对',
+  'execution.pause': '执行已暂停', 'execution.resumed': '继续执行',
   'work.plan.snapshot': '工作计划进度', 'work.plan.stopped': '工作计划已停止',
   'task.revised': '任务修订',
   'workspace.selected': '切换工作空间',
@@ -297,7 +300,7 @@ const STEP_STATUSES = {
   succeeded: '成功', success: '成功', completed: '已完成', delivered: '已交付',
   failed: '失败', error: '失败', timed_out: '超时', cancelled: '已取消',
   interrupted: '已中断', rejected: '已拒绝', partial: '部分完成',
-  waiting: '等待继续', device_waiting: '等待设备', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
+  waiting: '等待继续', device_waiting: '等待设备', timer_waiting: '等待重试', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
   blocked: '受阻', running: '进行中', pending: '待执行', suspended: '已暂停', unknown: '结果未知',
 };
 const EVENT_STATUSES = {
@@ -486,6 +489,12 @@ function approvalEvent(event) {
       ];
       if (scopes.length) action.append(element('pre', scopes.join('\n')));
     }
+    if (request.kind === 'browser_action' || request.kind === 'browser_handoff') {
+      action.append(element('p', request.notice || '核对网页目标与操作参数'));
+      if (request.target) action.append(element('pre', JSON.stringify(request.target, null, 2)));
+      if (request.arguments) action.append(element('pre', JSON.stringify(request.arguments, null, 2)));
+      if (request.path) action.append(element('pre', [request.path, request.sha256].filter(Boolean).join('\n')));
+    }
     if (request.kind === 'file_access' && request.directory_access?.length) {
       action.append(element('pre', request.path));
     }
@@ -550,6 +559,34 @@ function toolEventCard(event) {
   if (payload.effects === 'workspace_may_have_changed') notes.push('原目录可能已有修改');
   setStepNote(card.note, notes.join(' · '), Boolean(error));
   addArtifactActions(card.article, event);
+  if (payload.screenshot_ref && !card.screenshot) {
+    const button = element('button', '查看浏览器截图');
+    card.screenshot = button;
+    button.onclick = handle(async () => {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(event.session)}/browser-screenshots/${encodeURIComponent(payload.screenshot_ref)}`, {headers:headers()});
+      if (!response.ok) throw Error('截图读取失败');
+      const url = URL.createObjectURL(await response.blob());
+      const img = element('img');
+      img.alt = '浏览器截图';
+      img.style.maxWidth = '100%';
+      img.onload = () => URL.revokeObjectURL(url);
+      img.src = url;
+      card.article.append(img);
+      button.disabled = true;
+    });
+    card.article.append(button);
+  }
+  if (!isCloud() && payload.execution_status === 'unknown' && payload.execution_id && !card.reconcile) {
+    const button = element('button', '已核对原进程，释放执行资源');
+    card.reconcile = button;
+    button.addEventListener('click', handle(async () => {
+      if (!window.confirm('请确认原进程已经停止，并检查实际文件或外部效果。释放资源不会确认成功，也不会自动重试。')) return;
+      await api(`sessions/${encodeURIComponent(event.session)}/executions/${encodeURIComponent(payload.execution_id)}/acknowledge-unknown`, {confirmed_process_stopped:true});
+      button.disabled = true;
+      button.textContent = '已核对，效果仍需确认';
+    }));
+    card.article.append(button);
+  }
 }
 
 const WORK_STEP_NAMES = {
@@ -593,6 +630,14 @@ function workProgressCard(event) {
   details.append(list);
   if (seq) addJson(details, event, '完整事件 JSON · seq ' + seq);
   if (kind === 'execution.pause') addExecutionResume(entry.article, event);
+  else if (!isCloud() && payload.step_id && steps.some(step => ['pending','running','timer_waiting'].includes(step.status))) {
+    const pause = element('button', '暂停后续步骤');
+    pause.onclick = handle(async () => {
+      await api(`sessions/${event.session}/execution-steps/${payload.step_id}/pause`, {});
+      pause.disabled = true;
+    });
+    entry.article.append(pause);
+  }
 
   if (!workProgress.has(run)) workProgress.set(run, new Map());
   const cards = workProgress.get(run);
@@ -769,6 +814,8 @@ function renderEvent(event, replay = false) {
   } else {
     if (kind === 'run.started' || kind === 'work.execution.started' || kind === 'work.unit.started') runs.set(run, 'running');
     if (kind === 'execution.pause') runs.set(run, 'waiting');
+    if (kind === 'timer.waiting' || kind === 'condition.waiting') runs.set(run, 'timer_waiting');
+    if (kind === 'timer.resumed' || kind === 'condition.resumed') runs.set(run, 'queued');
     if (kind === 'execution.resumed' || TERMINAL.has(kind)) {
       turnFor(run).section.querySelectorAll('button[data-work-step]').forEach(button => {
         if (TERMINAL.has(kind) || button.dataset.workStep === payload.step_id) button.disabled = true;
@@ -811,7 +858,7 @@ function renderEvent(event, replay = false) {
 
 const SNAPSHOT_STATES = {
   queued: ['已排队', 'queued'], running: ['处理中', 'running'], waiting: ['等待审批', 'waiting'],
-  work_waiting: ['等待继续', 'waiting'], device_waiting: ['等待设备', 'waiting'], awaiting_review: ['等待验收'],
+  work_waiting: ['等待继续', 'waiting'], device_waiting: ['等待设备', 'waiting'], timer_waiting: ['等待重试', 'waiting'], awaiting_review: ['等待验收'],
   work_active: ['执行中', 'running'], completed: ['已完成'],
   failed: ['失败'], cancelled: ['已取消'], interrupted: ['已中断'],
 };

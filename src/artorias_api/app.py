@@ -93,8 +93,32 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
         store.require(sid)
         return store.query("""SELECT s.id,s.origin_run,s.step_key,l.generation,l.call_limit
             FROM execution_steps s JOIN execution_limits l ON l.step_id=s.id
-            JOIN runs r ON r.id=s.origin_run WHERE r.session=? AND r.status IN ('work_waiting','work_active','waiting')
+            JOIN runs r ON r.id=s.origin_run WHERE r.session=? AND r.status IN ('work_waiting','work_active','waiting','timer_waiting')
             AND l.paused=1""",(sid,))
+
+    @app.post('/api/sessions/{sid}/execution-steps/{step_id}/pause')
+    def pause_execution(sid: str, step_id: str):
+        from artorias_runtime.application.service import pause_local_step
+        return pause_local_step(store, sid, step_id)
+
+    @app.get('/api/sessions/{sid}/browser-screenshots/{ref}')
+    def browser_screenshot(sid: str, ref: str):
+        store.require(sid)
+        if not getattr(store, 'local_timers', False):
+            raise KeyError(ref)
+        exists = store.query("SELECT 1 FROM sqlite_master WHERE name='browser_screenshots'")
+        rows = store.query('SELECT png FROM browser_screenshots WHERE session_id=? AND id=?',(sid,ref)) if exists else []
+        if not rows:
+            raise KeyError(ref)
+        return Response(rows[0]['png'], media_type='image/png', headers={'Cache-Control':'no-store'})
+
+    @app.get('/api/sessions/{sid}/actions')
+    def actions(sid: str, limit: int = Query(default=100, ge=1, le=500)):
+        store.require(sid)
+        if not getattr(store, 'local_timers', False):
+            raise ValueError('本地动作日志不可用')
+        return store.query("""SELECT a.* FROM action_journal a JOIN runs r ON r.id=a.run_id
+            WHERE r.session=? ORDER BY a.updated_ms DESC LIMIT ?""", (sid,limit))
 
     @app.post('/api/sessions/{sid}/execution-steps/{step_id}/resume')
     def resume_execution(sid: str, step_id: str, body: WorkResume):
@@ -177,6 +201,14 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
     @app.post('/api/sessions/{sid}/changes/{cid}/revert')
     def revert(sid:str,cid:str):
         store.require(sid);return {'id':WorkspaceService(store,sid,registry=registry).revert(cid)}
+    @app.post('/api/sessions/{sid}/executions/{eid}/acknowledge-unknown')
+    def acknowledge_unknown(sid: str, eid: str, body: dict):
+        store.require(sid)
+        if not getattr(store, 'local_timers', False) or body.get('confirmed_process_stopped') is not True:
+            raise ValueError('请先确认原进程已停止且核对实际产物')
+        from artorias_runtime.application.service import acknowledge_unknown_execution
+        return acknowledge_unknown_execution(store, sid, eid)
+
     @app.get('/api/sessions/{sid}/executions/{eid}')
     async def execution(sid:str,eid:str):
         from artorias_runtime.storage.executions import ExecutionRepository

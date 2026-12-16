@@ -26,6 +26,7 @@ class StoreConnection(sqlite3.Connection):
 class Store:
     def __init__(self, path):
         self.path = str(path)
+        self.local_timers = True
         self._schema_version = None
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             if db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
@@ -133,6 +134,9 @@ class Store:
                 if c.execute("SELECT 1 FROM sqlite_master WHERE name='gateway_commands'").fetchone():
                     from artorias_runtime.scheduler.device_wait import wake
                     wake(c)
+            if getattr(self, 'local_timers', False):
+                from artorias_runtime.scheduler.waits import wake as wake_timers
+                wake_timers(c)
             unit = claim(c)
             if unit:
                 if owner:
@@ -170,7 +174,7 @@ class Store:
                     return
             if status == 'cancelled':
                 current = c.execute('SELECT status FROM runs WHERE id=?',(run['id'],)).fetchone()
-                if not current or current[0] not in ('queued','running','waiting','awaiting_review','work_waiting','work_active','device_waiting'):
+                if not current or current[0] not in ('queued','running','waiting','awaiting_review','work_waiting','work_active','device_waiting','timer_waiting'):
                     return
                 from artorias_runtime.work.repository import event
                 if current[0] == 'waiting' and not c.execute(
@@ -190,6 +194,10 @@ class Store:
                             AND d.location=gateway_commands.location AND d.request_id=gateway_commands.id)''',
                         (run['id'],))
                 c.execute('DELETE FROM device_waits WHERE run_id=?', (run['id'],))
+            if getattr(self, 'local_timers', False) and status in ('completed','cancelled','failed','interrupted'):
+                c.execute('DELETE FROM unit_timers WHERE run_id=?', (run['id'],))
+                c.execute('DELETE FROM wait_conditions WHERE run_id=?', (run['id'],))
+                c.execute("UPDATE action_journal SET status='unknown' WHERE run_id=? AND status IN ('started','waiting')", (run['id'],))
             c.execute('UPDATE runs SET status=? WHERE id=?',(status,run['id']))
             c.execute("UPDATE jobs SET status='done' WHERE run=?",(run['id'],))
             if status in ('cancelled','failed','interrupted'):
@@ -232,6 +240,8 @@ class Store:
         with self.tx() as c:
             c.execute("DELETE FROM runtime_leases")
             recover(c)
+            from artorias_runtime.actions.journal import recover as recover_actions
+            recover_actions(c)
             has_plans = c.execute("SELECT 1 FROM sqlite_master WHERE name='task_plans'").fetchone()
             for run in c.execute("SELECT * FROM runs WHERE status IN ('running','analysis_waiting','work_waiting','waiting')").fetchall():
                 rid, status = run['id'], run['status']

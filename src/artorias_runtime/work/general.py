@@ -9,7 +9,7 @@ from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.tools import tool
 from langchain_core.messages import AIMessage, ToolMessage
 
-from artorias_runtime.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS
+from artorias_runtime.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS, BROWSER_TOOLS, BROWSER_EFFECT_TOOLS
 
 from artorias_runtime.tools.schemas.work import FinishWorkUnit, WorkProposal
 from artorias_runtime.agent.budget import ModelBudgetBoundary
@@ -27,9 +27,11 @@ class StepBudgetEnded(ModelBudgetBoundary):
 
 
 class Execution(AgentMiddleware):
-    def __init__(self, store, run, workspace=None):
+    def __init__(self, store, run, workspace=None, *, local_guard=False):
         self.store = store
         self.run = run
+        from artorias_runtime.agent.execution_guard import ExecutionGuard
+        self.guard = ExecutionGuard(store, run) if local_guard else None
         self.unit = store.query('SELECT * FROM execution_units WHERE id=?', (run['unit_id'],))[0]
         rows = store.query("""
             SELECT p.name,p.result,r.details
@@ -93,17 +95,59 @@ class Execution(AgentMiddleware):
                 content = system.content
                 updated = content + text if isinstance(content, str) else [*content, {'type': 'text', 'text': text}]
                 request = request.override(system_message=system.model_copy(update={'content': updated}))
+        if self.guard:
+            reservation = self.guard.reserve()
+            try:
+                return await handler(request)
+            finally:
+                self.guard.charge(reservation)
         return await handler(request)
 
     async def awrap_tool_call(self, request, handler):
         name = request.tool_call['name']
-        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step'}:
+        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step', 'wait_for_retry'} or (self.guard and name in EXECUTION_TOOLS | BROWSER_TOOLS):
             message = next((item for item in reversed(request.state['messages']) if isinstance(item, AIMessage)), None)
             if message and len(message.tool_calls) + len(message.invalid_tool_calls) > 1:
                 raise ValueError(f'{name} 必须单独调用，请先核对其他工具的结果')
-        if name in WRITE_TOOLS | EXECUTION_TOOLS:
-            begin_side_effect(self.store, self.run)
-        return await handler(request)
+        effects = name in WRITE_TOOLS | EXECUTION_TOOLS | BROWSER_EFFECT_TOOLS
+        if not self.guard:
+            if effects:
+                begin_side_effect(self.store, self.run)
+            return await handler(request)
+        from artorias_runtime.actions import journal
+        from langgraph.errors import GraphBubbleUp
+        from artorias_runtime.scheduler.waits import ConditionPending
+        call = request.tool_call
+        reservation = self.guard.reserve(call['id'])
+        try:
+            self.guard.before(call)
+            if effects:
+                journal.prepare(self.store, self.run, call, resumable=name in EXECUTION_TOOLS or name=='browser_download')
+                begin_side_effect(self.store, self.run)
+            try:
+                result = await handler(request)
+            except (GraphBubbleUp, ConditionPending):
+                if effects:
+                    journal.record(self.store, self.run, call, 'waiting')
+                raise
+            except BaseException:
+                if effects:
+                    journal.record(self.store, self.run, call, 'unknown')
+                raise
+            if effects:
+                content = getattr(result, 'content', result)
+                try:
+                    receipt = json.loads(content) if isinstance(content, str) else content
+                except (ValueError, TypeError):
+                    receipt = {}
+                uncertain = getattr(result,'status',None) == 'error' or (
+                    isinstance(receipt, dict) and receipt.get('execution_status') == 'unknown')
+                journal.record(self.store, self.run, call,
+                               'unknown' if uncertain else 'returned', str(content))
+            self.guard.after(call, result)
+            return result
+        finally:
+            self.guard.charge(reservation)
 
     def dependency_context(self):
         return {

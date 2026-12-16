@@ -483,3 +483,204 @@ def test_finish_step_receives_fresh_persisted_evidence(tmp_path, monkeypatch):
              model_type=EvidenceModel)
     assert seen[0] == [{'ref': 'response', 'type': 'response'}]
     assert len(seen) == 2
+
+
+@pytest.mark.parametrize('cancel', [True, False])
+def test_local_timer_yields_and_recovers(tmp_path, monkeypatch, cancel):
+    from artorias_runtime.scheduler import waits
+    monkeypatch.setattr(waits, 'now_ms', lambda: 1000)
+    store = exercise(tmp_path, [call('wait_for_retry', {'seconds': 5}, 'delay')],
+                     expected='timer_waiting')
+    assert store.claim() is None
+    run = store.query('SELECT * FROM runs')[0]
+    other = store.submit(store.session(), 'other work', 'other')
+    assert store.claim()['id'] == other['id']
+    if cancel:
+        store.finish(run, 'cancelled')
+    store = Store(tmp_path/'app.sqlite')
+    store.recover()
+    monkeypatch.setattr(waits, 'now_ms', lambda: 5999)
+    assert store.claim() is None
+    monkeypatch.setattr(waits, 'now_ms', lambda: 6000)
+    if cancel:
+        assert store.claim() is None
+        assert not store.query('SELECT * FROM unit_timers')
+        assert store.query('SELECT status FROM runs WHERE id=?', (run['id'],))[0]['status'] == 'cancelled'
+        return
+    model = Model(disable_streaming=True, messages=iter([finish_message('已核对')]))
+    engine = create_engine(tmp_path, store, model_factory=lambda: model)
+    scheduler = Scheduler(store, TaskRuntime(tmp_path, store, engine, None))
+    for _ in range(2):
+        asyncio.run(scheduler.execute(store.claim()))
+    assert store.claim() is None
+    assert store.query('SELECT status FROM runs WHERE id=?', (run['id'],))[0]['status'] == 'completed'
+    assert len(store.query("SELECT seq FROM events WHERE kind='timer.resumed'")) == 1
+    assert not store.query('SELECT * FROM unit_timers')
+
+
+@pytest.mark.parametrize('seconds', [0, -1, 301, True, '1', 1.5])
+def test_timer_rejects_invalid_delays(seconds):
+    from artorias_runtime.scheduler.waits import WaitArgs
+    with pytest.raises(ValueError):
+        WaitArgs(seconds=seconds)
+
+
+@pytest.mark.parametrize('cancel,restart', [(False,False),(True,False),(False,True),(True,True)])
+def test_background_execution_releases_worker(tmp_path, monkeypatch, cancel, restart):
+    from artorias_runtime.scheduler import waits
+    from artorias_device.tools.workspace_runner import DeviceRunner
+    from artorias_shared.execution.workspace import execution_result
+
+    clock = [1000]
+    monkeypatch.setattr(waits, 'now_ms', lambda: clock[0])
+    started = []
+    release = asyncio.Event()
+
+    async def launch(self, job, plan, tmp, *, deadline):
+        started.append(job.execution_id)
+        await release.wait()
+        return dict(execution_result(status='succeeded', phase='execute'),
+                    stdout_tail='done', exit_code=0)
+
+    monkeypatch.setattr(DeviceRunner, 'launch', launch)
+    store = Store(tmp_path/'app.sqlite')
+    first = store.submit(store.session(), 'run code', 'first')['id']
+    model = Model(disable_streaming=True, messages=iter([
+        call('run_python', {'code': 'print(1)', 'timeout_seconds': 1800}, 'python'),
+        finish_message('done'),
+    ]))
+    async def planner(payload):
+        return Plan(kind='tasks', items=[plan_item(key='a', goal='run code')])
+    engine = create_engine(tmp_path, store, model_factory=lambda: model)
+    scheduler = Scheduler(store, TaskRuntime(tmp_path, store, engine, planner))
+
+    async def drive():
+        nonlocal store, scheduler, engine
+        await scheduler.execute(store.claim())
+        await scheduler.execute(store.claim())
+        assert store.query('SELECT status FROM runs WHERE id=?',(first,))[0]['status'] == 'waiting'
+        store.decide(first, 'approve')
+        await scheduler.execute(store.claim())
+        assert store.query('SELECT status FROM runs WHERE id=?',(first,))[0]['status'] == 'timer_waiting'
+        assert len(started) == 1
+        assert store.query('SELECT status FROM action_journal')[0]['status'] == 'waiting'
+        second = store.submit(store.session(), 'other work', 'second')
+        assert store.claim()['id'] == second['id']
+        if restart:
+            # The independently owned runner survives recreation of the Runtime
+            # and its SQLite connection. The graph must retain the original ID.
+            from artorias_runtime.tools.execution_service import ExecutionService
+            runners = engine.execution_service.runners
+            store = Store(tmp_path/'app.sqlite')
+            service = ExecutionService(tmp_path, store, runners=runners)
+            await service.recover(None)
+            store.recover()
+            engine = create_engine(tmp_path, store, model_factory=lambda:model, execution_service=service)
+            scheduler = Scheduler(store, TaskRuntime(tmp_path,store,engine,planner))
+        if cancel:
+            scheduler.cancel(first)
+            await engine.execution_service.reconcile_cancelled()
+            assert not store.query('SELECT * FROM wait_conditions')
+            assert not store.query('SELECT * FROM resource_leases WHERE holder IS NOT NULL')
+            assert store.query('SELECT status FROM runs WHERE id=?',(first,))[0]['status'] == 'cancelled'
+        else:
+            clock[0] += 1000
+            await scheduler.execute(store.claim())
+            assert len(started) == 1
+            release.set()
+            runner = next(r for r in engine.execution_service.runners.values() if started[0] in r.active)
+            await runner.active[started[0]]
+            clock[0] += 1000
+            await scheduler.execute(store.claim())
+            await scheduler.execute(store.claim())
+            assert store.query('SELECT status FROM runs WHERE id=?',(first,))[0]['status'] == 'completed'
+            assert store.query('SELECT status FROM action_journal')[0]['status'] == 'returned'
+            assert not store.query('SELECT * FROM resource_leases WHERE holder IS NOT NULL')
+        assert len(started) == 1
+
+    asyncio.run(drive())
+
+
+def test_resource_lease_fences_previous_holder(tmp_path):
+    from artorias_runtime.scheduler import resources
+    store = Store(tmp_path/'app.sqlite')
+    generation = resources.acquire(store, 'desktop:1', 'first', 10000)
+    assert resources.valid(store, 'desktop:1', 'first', generation)
+    assert resources.acquire(store, 'desktop:1', 'second', 10000) is None
+    assert resources.release(store, 'desktop:1', 'first', generation)
+    later = resources.acquire(store, 'desktop:1', 'second', 10000)
+    assert later > generation
+    assert not resources.release(store, 'desktop:1', 'first', generation)
+    assert resources.valid(store, 'desktop:1', 'second', later)
+
+
+def test_tool_budget_pauses_and_resumes(tmp_path, monkeypatch):
+    monkeypatch.setenv('ARTORIAS_UNIT_TOOL_CALLS', '1')
+    store = exercise(tmp_path, [
+        call('project_list', {'path':'.'}, 'read'),
+        finish_message('done'),
+    ], expected='work_waiting')
+    assert store.query('SELECT paused FROM execution_limits')[0]['paused'] == 1
+    assert len(store.query('SELECT * FROM unit_tool_usage')) == 1
+    from artorias_runtime.application.service import AssistantService
+    step = store.query('SELECT * FROM execution_limits')[0]
+    sid = store.query('SELECT session FROM runs')[0]['session']
+    AssistantService(store).resume_execution(sid, step['step_id'], step['generation'], 10, 'continue')
+    model = Model(disable_streaming=True, messages=iter([]))
+    engine = create_engine(tmp_path, store, model_factory=lambda:model)
+    scheduler = Scheduler(store, TaskRuntime(tmp_path,store,engine,None))
+    async def drive():
+        for _ in range(3):
+            run=store.claim()
+            if not run:
+                break
+            await scheduler.execute(run)
+    asyncio.run(drive())
+    assert store.query('SELECT status FROM runs')[0]['status'] == 'completed'
+
+
+def test_repeated_reads_guard(tmp_path):
+    from artorias_runtime.agent.execution_guard import ExecutionGuard
+    from langchain_core.messages import ToolMessage
+    store = Store(tmp_path/'app.sqlite')
+    guard = ExecutionGuard(store, {'unit_id':'u'})
+    for i in range(3):
+        c = dict(name='project_list',args={'path':'.'},id=str(i))
+        guard.before(c)
+        guard.after(c,ToolMessage(content='same files',tool_call_id=str(i)))
+    with pytest.raises(ValueError, match='连续三次'):
+        guard.before(dict(name='project_list',args={'path':'.'},id='4'))
+    guard.before(dict(name='project_list',args={'path':'other'},id='5'))
+
+
+def test_unknown_resource_requires_explicit_reconciliation(tmp_path):
+    from artorias_runtime.scheduler import resources
+    from artorias_runtime.storage.executions import ExecutionRepository
+    store = Store(tmp_path/'app.sqlite')
+    sid = store.session()
+    rid = store.submit(sid,'run code','first')['id']
+    repo=ExecutionRepository(store)
+    repo.install(dict(id='e',context=dict(session=sid,run=rid,task=None,call='call'),request_hash='hash'))
+    repo.save('e','unknown',{'execution_status':'unknown'})
+    resources.acquire(store,'workspace','e',1)
+    assert resources.acquire(store,'workspace','other',1000) is None
+    with pytest.raises(KeyError):
+        resources.acknowledge_unknown(store,store.session(),'e')
+    assert resources.acknowledge_unknown(store,sid,'e')['released'] == 1
+    assert repo.get('e')['status'] == 'unknown'
+    assert resources.acquire(store,'workspace','other',1000) is not None
+
+
+def test_manual_pause_waiting_unit(tmp_path, monkeypatch):
+    from artorias_runtime.scheduler import waits
+    from artorias_runtime.application.service import pause_local_step, AssistantService
+    monkeypatch.setattr(waits, 'now_ms', lambda: 1000)
+    store = exercise(tmp_path, [call('wait_for_retry', {'seconds':1}, 'delay')], expected='timer_waiting')
+    step = store.query('SELECT step_id FROM execution_limits')[0]['step_id']
+    sid = store.query('SELECT session FROM runs')[0]['session']
+    pause_local_step(store,sid,step)
+    monkeypatch.setattr(waits, 'now_ms', lambda: 2000)
+    assert store.claim() is None
+    generation = store.query('SELECT generation FROM execution_limits')[0]['generation']
+    AssistantService(store).resume_execution(sid,step,generation,10,'resume')
+    assert store.claim()['unit_id']

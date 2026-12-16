@@ -137,7 +137,7 @@ class Scheduler:
         if not rows:
             raise KeyError(rid)
         run = rows[0]
-        if run['status'] in ('queued', 'running', 'waiting', 'awaiting_review', 'work_waiting', 'work_active', 'device_waiting'):
+        if run['status'] in ('queued', 'running', 'waiting', 'awaiting_review', 'work_waiting', 'work_active', 'device_waiting', 'timer_waiting'):
             self.store.finish(run, 'cancelled')
             for origin, task in list(self.active.values()):
                 if origin == rid:

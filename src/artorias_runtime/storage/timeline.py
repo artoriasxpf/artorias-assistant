@@ -156,7 +156,7 @@ def page(store, session, before, limit):
                 WHERE review.session=r.session AND review.run=r.id AND review.state='pending')""" if has_reviews else ''
             active = db.execute(
                 f"""SELECT {RUN_COLUMNS} FROM runs r WHERE r.session=? AND (
-                 r.status IN ('queued','running','waiting','work_waiting','awaiting_review','work_active','device_waiting')
+                 r.status IN ('queued','running','waiting','work_waiting','awaiting_review','work_active','device_waiting','timer_waiting')
                  {review_filter})""",
                 (session,),
             )
