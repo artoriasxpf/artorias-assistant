@@ -15,15 +15,18 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 ```bash
 uv run --locked --extra browser playwright install chromium
 # .env: ARTORIAS_BROWSER_ENABLED=1
+# .env: ARTORIAS_BROWSER_SECURITY_MODE=balanced
 # .env: ARTORIAS_BROWSER_ORIGINS=https://example.com
 uv run --locked --extra memory --extra browser --env-file .env artorias-assistant --memory managed
 ```
+
+启用浏览器后默认使用 **balanced**。白名单管理主页面，新站点按工作单元审批，页面的公网 HTTPS 资源、iframe 和播放接口自动加载。**若需保持原来的全请求白名单，请显式设置 strict**。open 允许直接浏览公网 HTTPS，建议仅用于匿名浏览。三种模式均保留文件上传审批。详见阶段 2.1 设计。
 
 仅在本地任务执行中提供 browser 工具组。每个工作单元使用临时独立 Profile，网页文本与元素观察供普通文本模型使用；截图只供用户查看。需要登录时设置 `ARTORIAS_BROWSER_HEADLESS=0`，通过接管审批在专用窗口手动操作。不要在 MVP 中使用敏感账户或执行高风险操作。详见[浏览器设计与验收](docs/design/cua/02-browser.md)。
 
 使用 macOS App（`apps/macos/build.sh`）时，构建脚本会同步 `browser` extra 并安装 Playwright Chromium；在 `.env` 中设置 `ARTORIAS_BROWSER_ENABLED=1` 与 `ARTORIAS_BROWSER_ORIGINS` 后重启 App 即可启用。
 
-在 macOS 上，新浏览器会话自动读取系统的安全网页代理（HTTPS）或 SOCKS 代理。系统未启用这两类代理时直连。PAC 和自动代理发现当前会返回明确错误。回环地址始终直连。
+在 macOS 上，新浏览器会话自动读取系统的安全网页代理（HTTPS）或 SOCKS 代理。系统未启用这两类代理时直连。PAC 和自动代理发现当前会返回明确错误。三种模式均保留检测到的固定系统代理和绕过列表，代理请求保留目标域名，由代理决定解析和分流。此时最终出口由代理控制。仅在未检测到系统代理的 Balanced/Open 模式下使用本地 CONNECT 检查。
 
 `ARTORIAS_BROWSER_ORIGINS` 支持逗号分隔的精确来源和 HTTPS 子域通配规则。例如，`https://example.com,https://*.example.com` 允许主域和各级子域的默认 HTTPS 端口。其他主域和非默认端口需要单独授权。
 

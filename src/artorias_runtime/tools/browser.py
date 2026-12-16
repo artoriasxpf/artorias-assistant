@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from artorias_runtime.permissions import fingerprint, tool_call
 from artorias_runtime.scheduler.waits import ConditionPending
 from artorias_shared.ids import uid
-from artorias_device.browser.driver import BrowserError
+from artorias_shared.browser import BrowserError
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ class Empty(Args):
 
 
 class Open(Args):
-    url: str = Field(min_length=1,max_length=2048,description='Required HTTP(S) URL on a configured origin. Use a full URL without credentials.')
+    url: str = Field(min_length=1,max_length=2048,description='Required public HTTPS URL. Strict mode requires an allowed origin. Use a full URL without credentials.')
 
 
 class Tab(Args):
@@ -230,10 +230,21 @@ class BrowserService:
 
         @tool(args_schema=Open)
         async def browser_open(**kwargs):
-            """Start browser work here. Create or reuse this work unit's private browser, open an allowed URL and observe the page. Example: {"url":"https://example.com/"} if configured. Check any navigation_issue before using the page. Redirects require explicit navigation. Call alone."""
+            """Start browser work here. Create or reuse this work unit's private browser, open an allowed URL and observe the page. Example: {"url":"https://example.com/"} Balanced mode asks before visiting a new origin. For blocked cross-site links use browser_open with the intended destination, never repeat the click blindly. Check any navigation_issue before using the page. Redirects require explicit navigation. Call alone."""
             self.assert_live(run)
             args=Open.model_validate(kwargs)
-            return self.observation(run,await driver.open(scope,args.url))
+            preflight = getattr(driver, 'navigation_approval', None)
+            site = await preflight(scope, args.url) if preflight else None
+            if site:
+                self.pin_approval(run, ['browser_open', site, args.url])
+                decision = interrupt(dict(kind='browser_action', tool='browser_open',
+                    target={'origin': site}, allow_remember=False,
+                    notice='允许当前工作单元访问此新站点及其公网依赖？工作单元结束后失效。'))
+                if decision != 'approve':
+                    return {'rejected': True}
+                self.assert_live(run)
+                return self.observation(run, await driver.open(scope, args.url, approved_origin=site))
+            return self.observation(run, await driver.open(scope, args.url))
 
         @tool(args_schema=Empty)
         async def browser_tabs():

@@ -25,10 +25,13 @@ open apps/macos/build/Artorias.app
 
 ```dotenv
 ARTORIAS_BROWSER_ENABLED=1
+ARTORIAS_BROWSER_SECURITY_MODE=balanced
 ARTORIAS_BROWSER_ORIGINS=https://example.com
 # 需要可见窗口人工登录/接管时：
 # ARTORIAS_BROWSER_HEADLESS=0
 ```
+
+启用浏览器后默认使用 **balanced**。白名单管理主页面，新站点按工作单元审批，页面的公网 HTTPS 资源、iframe 和播放接口自动加载。**若需保持原来的全请求白名单，请显式设置 strict**。open 允许直接浏览公网 HTTPS，建议仅用于匿名浏览。三种模式均保留文件上传审批。详见阶段 2.1 设计。
 
 - 浏览器工具只在本机工作单元中注册；
 - 默认 headless；`browser_handoff` 接管时需要 `ARTORIAS_BROWSER_HEADLESS=0`；

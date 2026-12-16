@@ -66,13 +66,11 @@ def create_engine(data, store, **kwargs):
         from artorias_device.browser.driver import BrowserDriver
         from artorias_runtime.tools.browser import BrowserService
         origins = [item.strip() for item in os.getenv('ARTORIAS_BROWSER_ORIGINS','').split(',') if item.strip()]
-        if not origins:
-            raise ValueError('ARTORIAS_BROWSER_ORIGINS must be set when browser tools are enabled')
-        if origins:
-            driver = BrowserDriver(Path(data)/'browser',origins,
-                                   headless=os.getenv('ARTORIAS_BROWSER_HEADLESS','1')!='0',
-                                   executable_path=os.getenv('ARTORIAS_BROWSER_EXECUTABLE') or None)
-            kwargs['browser_service'] = BrowserService(store,driver)
+        mode = os.getenv('ARTORIAS_BROWSER_SECURITY_MODE', 'balanced').strip().lower()
+        driver = BrowserDriver(Path(data)/'browser', origins, mode=mode,
+                               headless=os.getenv('ARTORIAS_BROWSER_HEADLESS','1')!='0',
+                               executable_path=os.getenv('ARTORIAS_BROWSER_EXECUTABLE') or None)
+        kwargs['browser_service'] = BrowserService(store,driver)
     return DeepAgentRuntime(Path(data), store, **kwargs)
 
 

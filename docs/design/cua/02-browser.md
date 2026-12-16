@@ -2,7 +2,44 @@
 
 [返回总方案](README.md) · MVP 已实现，实机验收待完成。依赖阶段一的动作日志、租约、审批和恢复机制。
 
-## 边界与协议
+## 阶段 2.1 · 浏览器访问策略（当前实现）
+
+**用户只授权业务站点。** 以视频网站为例，Balanced 模式下用户预先配置主站，播放器、字幕、播放接口和视频分片可从其他公网 HTTPS 来源加载。资源成功加载不会产生该站点的导航授权。下方最初的 MVP 记录用于追溯历史，若有差异以本节为准。
+
+### 配置与迁移
+
+```dotenv
+ARTORIAS_BROWSER_ENABLED=1
+ARTORIAS_BROWSER_SECURITY_MODE=balanced
+ARTORIAS_BROWSER_ORIGINS=https://www.bilibili.com
+```
+
+浏览器仍默认关闭。启用后本地应用缺省模式为 balanced。**原先依赖全请求白名单的部署升级前应显式设为 strict。** 修改后重启。直接构造 BrowserDriver 的旧调用者继续默认 strict。未知模式会阻止启动。允许来源按协议、主机、端口匹配，HTTPS 通配符不含根域。Balanced 允许空清单并在访问新来源时请求授权。Open 允许空清单。Strict 必须提供清单。
+
+| 行为 | strict | balanced | open |
+|---|---|---|---|
+| 顶层页面、新标签页、弹窗 | 仅清单 | 清单或当前工作单元临时授权 | 任意公网 HTTPS |
+| 公网 iframe 与子资源 | 仅清单 | 已授权主页面自动加载 | 已授权主页面自动加载 |
+| 页面 JS 的 POST、XHR、Fetch | 保留同源动作窗口与接管规则 | 允许页面正常发起 | 同 balanced |
+| 非公网地址 | 仅精确列出的 IP 或 localhost 作为专门授权 | 拒绝 | 拒绝 |
+| Agent 点击、填写、选择、上传、下载 | 既有审批 | 既有审批 | 既有审批 |
+
+### 判定与执行
+
+1. Device 的 access_policy.py 依据 Playwright 的 is_navigation_request 与 main_frame 区分导航、嵌入文档和资源。早期导航缺少 frame 时按主导航处理。无法关联到已授权主页面的普通依赖默认拒绝。加载第三方 iframe 不增加 DOM 操作能力。
+2. Runtime 在 browser_open 前先检查目标。Balanced 遇到新来源时使用现有审批卡，仅展示 origin，审批摘要绑定完整 URL。批准后只在本工作单元临时浏览器会话内生效，不写入全局白名单。拒绝不会打开页面。直接点击跨站链接或页面自行跳转会先被阻断，必要时调用 browser_open 单独授权。不会自动重放点击或 POST。
+3. 校验浏览器请求中的目标站点。系统代理本身可以位于回环或内网，代理地址不作为目标站点参与授权。三种模式均复用 system_proxy.py 的 macOS 固定 HTTPS / SOCKS5 代理检测和绕过列表。新建上下文时读取一次作为实际配置，现有上下文保持原配置。切换代理后重新创建工作单元。PAC 与自动发现继续按原逻辑报错。
+4. 已检测到固定代理时，原样将 server 和 bypass 传给 Playwright，不创建 TunnelGuard。对代理域名保留原始域名，不先做本地 DNS 解析，不把代理端解析结果、Fake IP 或实际出口地址当成新站点。对显式非公网 IP、本机 IP、localhost、.local 和单标签主机仍执行限制，strict 中明确授权的本地地址例外。匹配绕过列表的直连域名做本地 DNS 检查。代理拒绝时不自行回退直连。代理内部的域名解析、分流及其最终连接目标由用户信任的代理负责，不能保证代理域名最终只到达公网。普通子资源重定向由 Chromium 跟随，Playwright 可能看不到后续每一跳，需由系统网络策略兜底。
+   未检测到系统代理时沿用原有检查。DNS、ipaddress 和 psutil 检查 IPv4、IPv6 及本机接口。Balanced 和 Open 在临时回环 CONNECT 代理中检查实际连接地址，Strict 对域名做解析时检查。分类依据 [IANA IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/) 与 [IANA IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/)。仅有 TUN 或终端代理环境变量时，macOS 固定代理检测可能返回空，此时仍使用无系统代理路径。
+5. 顶层文档保留单跳 fetch，HTTP 重定向仍需显式打开。Playwright [路由文档](https://playwright.dev/python/docs/api/class-page#page-route)说明只对重定向首个 URL 调用处理器。Strict 保留旧传输路径和系统代理，域名检查只提供解析时防护。上传与落盘下载、顶层文档沿用 32 MB 限制，公网子资源不再使用这个上限。
+
+### 边界与验收
+
+页面脚本可以自行发送请求，工具审批无法逐次授权网站内部行为。Open 建议仅用于匿名调研。已有登录态、敏感数据输入和高风险业务请使用隔离环境及严格策略。WebSocket、Service Worker 仍关闭。回环代理仅在本机临时监听，其他本机进程若知道端口也可通过它连接公网。该机制覆盖受管浏览器 HTTPS 流量，不能替代操作系统防火墙或为其他 Agent 工具提供网络隔离。
+
+运行 `uv run --locked --extra browser --extra dev pytest -q tests/test_browser_access.py tests/test_browser_diagnostics.py tests/test_browser_use.py`。Linux Chromium 158 本地站专项 33 项通过。测试仅在夹具中将模拟主站与 CDN 映射到回环地址并信任自签证书，用 FFmpeg 生成 WebM 并验证 Chromium 跨站播放时间超过 0.3 秒，同时覆盖跨站 POST、iframe、Range、资源重定向、32,000,001 字节响应、拦截私网跳转、新站授权与工作单元隔离。独立测试用真实地址分类检查 CONNECT 拒绝。另用本地 HTTP CONNECT 与 SOCKS5 测试代理记录三种模式收到的目标域名，并验证拒绝连接时不改为直连。仍需 macOS 系统代理和实际网站播放验收，包括编解码、鉴权及受保护媒体。
+
+## 原始 MVP 边界与协议
 
 在 artorias_device/browser/ 管理 Playwright 进程、专用 Profile、Context、Tab、下载和元素映射。Runtime 的 tools/browser.py 负责请求校验、授权和证据转换。按账号隔离 Profile，任务默认独占标签页。持久化逻辑会话 ID、Profile 引用、最近可信来源、恢复策略，禁止把 Cookie 或登录凭据注入模型。
 
@@ -81,7 +118,7 @@ sequenceDiagram
 
 `uv run --extra browser --extra dev pytest -q tests/test_browser_use.py`（如果本项目未安装测试依赖，先安装 pytest）。真实浏览器用例使用本地 HTTP fixture，测试同名按钮、旧引用、DOM 替换、输入/选择、上传/下载、跨 origin 跳转、截图和 Tab 隔离。可用 `ARTORIAS_BROWSER_TEST_EXECUTABLE` 指定可运行 Chromium。测试环境无可运行 Chromium 二进制且浏览器 CDN 下载被拦截，真实浏览器用例暂未通过验收；Runtime 测试使用替身验证注册、观察证据与下载回执去重，并运行现有回归。
 
-### 本次测试结果
+### 原始 MVP 测试结果
 
 - 全量 Runtime + Memory 回归：332 passed, 28 skipped（99.42s）；运行时包含最初 3 个新增通过用例及 1 个真实 Chromium 跳过用例。
 - 最终浏览器专项：6 passed, 1 skipped；追加验证真实 Runtime 审批恢复（批准和拒绝分支）和下载工作单元的持久等待、恢复、发布文件及防止重复点击。驱动使用测试替身，真实 Chromium 用例仍未执行。

@@ -1,6 +1,7 @@
 """Owned browser contexts and short-lived observations, independent of the LLM."""
 import asyncio
 import hashlib
+import ipaddress
 import json
 import re
 import secrets
@@ -11,6 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit, urljoin
 
+from artorias_shared.browser import BrowserError
+
+from .access_policy import Mode, check_public, classify, decide
+from .network_guard import TunnelGuard, check_proxy_target
 from .system_proxy import system_browser_proxy
 
 MAX_ELEMENTS = 80
@@ -40,7 +45,7 @@ ELEMENT = """e => {
 
 def origin(url):
     p = urlsplit(url)
-    if p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password:
+    if p.scheme not in ('http', 'https') or not p.hostname or p.username is not None or p.password is not None or '\\' in p.netloc:
         raise ValueError('Only HTTP(S) URLs without credentials are allowed')
     if p.scheme == 'http' and p.hostname not in ('localhost', '127.0.0.1', '::1'):
         raise ValueError('Plain HTTP is only supported on loopback')
@@ -80,10 +85,6 @@ def signature(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-class BrowserError(ValueError):
-    pass
-
-
 def failure_reason(exc):
     """Keep the cause without returning Playwright call logs, URLs, or input values."""
     if isinstance(exc, BrowserError):
@@ -118,6 +119,7 @@ class Tab:
     observation: dict | None = None
     revision: int = 0
     navigation_issue: str | None = None
+    grants: set = field(default_factory=set)
 
 
 @dataclass
@@ -129,17 +131,21 @@ class Session:
     write_origin: str | None = None
     handoff: bool = False
     closed: bool = False
+    grants: set = field(default_factory=set)
+    guard: TunnelGuard | None = None
+    system_proxy: dict | None = None
 
 
 class BrowserDriver:
     """A dedicated temporary browser profile per work unit, never the user's default."""
-    def __init__(self, data, origins, *, headless=True, executable_path=None, chromium_sandbox=True):
+    def __init__(self, data, origins, *, mode="strict", headless=True, executable_path=None, chromium_sandbox=True):
         self.root = Path(data).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.mode = Mode(mode)
         origins = tuple(origins)
         self.origins = frozenset(origin(item) for item in origins if '*' not in item)
         self.wildcard_origins = frozenset(wildcard_origin(item) for item in origins if '*' in item)
-        if not (self.origins or self.wildcard_origins):
+        if self.mode == Mode.STRICT and not (self.origins or self.wildcard_origins):
             raise ValueError('Configure at least one allowed browser origin')
         self.headless, self.executable_path = headless, executable_path
         self.chromium_sandbox = chromium_sandbox
@@ -157,12 +163,48 @@ class BrowserDriver:
             for domain, allowed_port in self.wildcard_origins
         )
 
-    def check(self, url):
+    async def _system_proxy(self):
+        try:
+            return await asyncio.to_thread(system_browser_proxy, self.origins)
+        except ValueError as exc:
+            raise BrowserError('browser_system_proxy_failed; '+str(exc)) from exc
+        except Exception as exc:
+            raise BrowserError('browser_system_proxy_failed; '+failure_reason(exc)) from exc
+
+    async def check_network(self, site, proxy):
+        # A literal address in the strict allowlist is an explicit local grant.
+        if self.mode == Mode.STRICT and site in self.origins:
+            host = urlsplit(site).hostname
+            if host == 'localhost':
+                return
+            with suppress(ValueError):
+                ipaddress.ip_address(host)
+                return
+        if proxy:
+            await check_proxy_target(site, proxy)
+        else:
+            await check_public(site)
+
+    async def navigation_approval(self, scope, url):
+        site = origin(url)
+        if self.mode == Mode.STRICT:
+            self.check(url)
+        session = self.sessions.get(scope)
+        proxy = session.system_proxy if session and not session.closed else await self._system_proxy()
+        await self.check_network(site, proxy)
+        granted = session and not session.closed and site in session.grants
+        if decide(self.mode, 'navigation', self.allows_origin(site) or granted, False) == 'ask':
+            return site
+        return None
+
+    def check(self, url, grants=()):
         try:
             site = origin(url)
         except ValueError:
             raise BrowserError('invalid_browser_url; use a full HTTPS URL without credentials. HTTP is allowed only on loopback.') from None
-        if not self.allows_origin(site):
+        if self.mode != Mode.STRICT and not site.startswith("https://"):
+            raise BrowserError("restricted_network")
+        if self.mode != Mode.OPEN and site not in grants and not self.allows_origin(site):
             raise BrowserError('origin_not_allowed; the origin must be listed in ARTORIAS_BROWSER_ORIGINS')
         return url
 
@@ -179,12 +221,7 @@ class BrowserDriver:
                 raise BrowserError('browser_capacity; wait for another work unit to release its browser session')
             if current is not None:
                 await self._close_scope(scope)
-            try:
-                proxy = await asyncio.to_thread(system_browser_proxy, self.origins)
-            except ValueError as exc:
-                raise BrowserError('browser_system_proxy_failed; '+str(exc)) from exc
-            except Exception as exc:
-                raise BrowserError('browser_system_proxy_failed; '+failure_reason(exc)) from exc
+            proxy = await self._system_proxy()
             try:
                 if self._playwright is None:
                     from playwright.async_api import async_playwright
@@ -198,17 +235,25 @@ class BrowserDriver:
                                  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'])
             if self.executable_path:
                 options['executable_path'] = self.executable_path
-            if proxy:
-                options['proxy'] = proxy
+            guard = None
             try:
+                if proxy:
+                    options['proxy'] = proxy
+                elif self.mode != Mode.STRICT:
+                    guard = TunnelGuard()
+                    options['proxy'] = await guard.start()
                 context = await self._playwright.chromium.launch_persistent_context(str(root), **options)
             except (Exception, asyncio.CancelledError) as exc:
+                if guard:
+                    guard.stop()
                 shutil.rmtree(root, ignore_errors=True)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 raise BrowserError('browser_launch_failed; '+launch_failure_reason(exc)) from exc
-            session = Session(context,root)
+            session = Session(context,root,guard=guard,system_proxy=proxy)
             def closed():
+                if guard:
+                    guard.stop()
                 session.closed = True
                 session.tabs.clear()
 
@@ -228,14 +273,44 @@ class BrowserDriver:
                     site = origin(request.url)
                 except ValueError:
                     site = None
-                allowed = site is not None and self.allows_origin(site)
-                method = request.method.upper()
-                if not allowed or (method not in ('GET','HEAD','OPTIONS') and
-                                   session.write_origin != site and not session.handoff):
-                    detail = 'request_origin_not_allowed' if not allowed else 'request_method_not_authorized'
-                    navigation_issue(request, detail)
-                    await route.abort()
-                    return
+                kind = classify(request)
+                if not site:
+                    navigation_issue(request, 'invalid_browser_url')
+                    return await route.abort()
+                authorized = self.allows_origin(site) or site in session.grants
+                trusted = False
+                if kind != 'navigation':
+                    with suppress(Exception):
+                        page = request.frame.page
+                        if any(t.page == page for t in session.tabs.values()):
+                            self.check(page.url, session.grants)
+                            trusted = True
+                decision = decide(self.mode, kind, authorized, trusted)
+                if decision == 'deny':
+                    navigation_issue(request, 'request_origin_not_allowed')
+                    return await route.abort()
+                if self.mode != Mode.STRICT:
+                    if not site.startswith('https://'):
+                        navigation_issue(request, 'restricted_network')
+                        return await route.abort()
+                try:
+                    if self.mode != Mode.STRICT and kind != 'navigation':
+                        if proxy:
+                            await check_proxy_target(site, proxy)
+                        # With no system proxy, TunnelGuard validates each connection.
+                        return await route.continue_()
+                    await self.check_network(site, proxy)
+                except ValueError as exc:
+                    navigation_issue(request, str(exc))
+                    return await route.abort()
+                if self.mode != Mode.STRICT:
+                    if decision == 'ask':
+                        navigation_issue(request, 'navigation_approval_required; use browser_open for '+safe_url(request.url))
+                        return await route.abort()
+                elif (request.method.upper() not in ('GET','HEAD','OPTIONS')
+                      and session.write_origin != site and not session.handoff):
+                    navigation_issue(request, 'request_method_not_authorized')
+                    return await route.abort()
                 phase = 'upstream request'
                 try:
                     # Playwright usually intercepts only the first URL of a redirect.
@@ -247,11 +322,13 @@ class BrowserDriver:
                             target = urljoin(request.url,response.headers['location'])
                             if request.is_navigation_request():
                                 try:
-                                    self.check(target)
+                                    self.check(target, session.grants)
                                     detail = 'Redirect blocked. Open allowed destination explicitly: '+safe_url(target)
                                     navigation_issue(request, 'redirect_requires_explicit_open')
                                 except ValueError:
                                     detail = 'Redirect to unapproved origin blocked'
+                                    if self.mode == Mode.BALANCED:
+                                        detail += '; use browser_open for ' + safe_url(target)
                                     navigation_issue(request, 'redirect_origin_not_allowed')
                                 await route.fulfill(status=403,content_type='text/plain',body=detail)
                             else:
@@ -276,7 +353,7 @@ class BrowserDriver:
                         await route.abort()
 
             def register(page):
-                tab = Tab(page)
+                tab = Tab(page, grants=session.grants)
                 if len(session.tabs) >= 8:
                     asyncio.create_task(page.close())
                     return
@@ -298,6 +375,8 @@ class BrowserDriver:
             except (Exception, asyncio.CancelledError) as exc:
                 with suppress(Exception):
                     await context.close()
+                if guard:
+                    guard.stop()
                 shutil.rmtree(root, ignore_errors=True)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
@@ -309,17 +388,22 @@ class BrowserDriver:
         tab = session.tabs.get(tab_id)
         if not tab or tab.page.is_closed():
             raise BrowserError('tab_unavailable; use browser_tabs to list current tab IDs')
-        self.check(tab.page.url)
+        self.check(tab.page.url, tab.grants)
         if session.handoff:
             raise BrowserError('browser_handoff_active; wait for the user to resume')
         return tab
 
-    async def open(self, scope, url):
-        self.check(url)
+    async def open(self, scope, url, *, approved_origin=None):
+        pending = await self.navigation_approval(scope, url)
+        if pending and approved_origin != pending:
+            raise BrowserError('navigation_approval_required')
         session = await self._session(scope,create=True)
         async with session.lock:
             if session.handoff:
                 raise BrowserError('browser_handoff_active')
+            if pending:
+                session.grants.add(pending)
+            self.check(url, session.grants)
             if len(session.tabs) >= 8:
                 raise BrowserError('tab_limit')
             blank = next((tab for tab in session.tabs.values() if tab.page.url=='about:blank'),None)
@@ -336,7 +420,7 @@ class BrowserDriver:
                 except Exception as exc:
                     detail = blank.navigation_issue or failure_reason(exc)
                     raise BrowserError('browser_navigation_failed; '+detail) from exc
-                self.check(blank.page.url)
+                self.check(blank.page.url, session.grants)
                 result = await self._observe(blank)
                 result['http_status'] = response.status if response else None
                 if blank.navigation_issue:
@@ -359,7 +443,7 @@ class BrowserDriver:
                         if not t.page.is_closed() and t.page.url.startswith(('https://','http://'))], 'handoff':session.handoff}
 
     async def _snapshot(self, tab):
-        self.check(tab.page.url)
+        self.check(tab.page.url, tab.grants)
         handles = await tab.page.query_selector_all(SELECTOR)
         info, selected = [], []
         for h in handles[:400]:
@@ -597,6 +681,8 @@ class BrowserDriver:
                     except Exception as exc:
                         if not session.closed:
                             raise BrowserError('browser_close_session_failed; '+failure_reason(exc)) from exc
+                if session.guard:
+                    session.guard.stop()
                 self.sessions.pop(scope,None)
             shutil.rmtree(session.root,ignore_errors=True)
 
