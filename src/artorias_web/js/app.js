@@ -192,7 +192,7 @@ function assistantBubble(run, text) {
   const entry = bubble('assistant', 'Artorias', '最终回复', run, 'reply');
   const content = element('div', undefined, 'message-text');
   entry.article.append(content);
-  showReplyMarkdown(content, text);
+  renderDelivery(content, text);
   return entry.article;
 }
 
@@ -244,7 +244,7 @@ function promoteStream(run, text) {
       turn.reply.append(stream.article);
       turn.activity.hidden = !turn.steps.childElementCount;
     }
-    showReplyMarkdown(stream.content, text ?? stream.text);
+    renderDelivery(stream.content, text ?? stream.text);
     return;
   }
   if (text) assistantBubble(run, text);
@@ -366,21 +366,41 @@ function prominentFields(kind, payload) {
   return [];
 }
 
+function renderDelivery(container, text) {
+  const sid = sessionId;
+  showReplyMarkdown(container, text);
+  for (const anchor of container.querySelectorAll('a[href^="artifact:"]')) {
+    const id = anchor.getAttribute('href').slice('artifact:'.length);
+    anchor.removeAttribute('href');
+    if (!/^[a-zA-Z0-9_-]{1,160}$/.test(id)) continue;
+    const button = element('button', '下载 · ' + anchor.textContent);
+    button.onclick = handle(() => downloadArtifact({session:sid}, {id, path:anchor.textContent}));
+    anchor.replaceWith(button);
+  }
+}
+
 async function downloadArtifact(event, artifact) {
-  const url = `/api/sessions/${encodeURIComponent(event.session)}/executions/${encodeURIComponent(event.payload.execution_id)}/artifacts/${encodeURIComponent(artifact.id)}`;
+  const base = `/api/sessions/${encodeURIComponent(event.session)}`;
+  const url = event.payload?.execution_id
+    ? `${base}/executions/${encodeURIComponent(event.payload.execution_id)}/artifacts/${encodeURIComponent(artifact.id)}`
+    : `${base}/artifacts/${encodeURIComponent(artifact.id)}`;
   const response = await fetch(url, { headers: headers() });
   if (!response.ok) throw Error('产物下载失败：' + response.status);
   const objectUrl = URL.createObjectURL(await response.blob());
   const link = document.createElement('a');
   link.href = objectUrl;
-  link.download = artifact.path.split('/').pop();
+  const name = response.headers.get('Content-Disposition')?.match(/filename\*=UTF-8''([^;]+)/i);
+  link.download = name ? decodeURIComponent(name[1]) : artifact.path.split('/').pop();
   link.click();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 function addArtifactActions(container, event) {
   const artifacts = (event.payload.artifacts || []).filter(item => item.action === 'write');
-  if (!event.payload.execution_id || !artifacts.length) return;
+  if (event.payload.artifact_id && event.payload.path) {
+    artifacts.push({id:event.payload.artifact_id, path:event.payload.path});
+  }
+  if (!artifacts.length) return;
   const actions = element('div', undefined, 'event-actions');
   for (const artifact of artifacts) {
     const button = element('button', '下载：' + artifact.path);
@@ -482,6 +502,7 @@ function approvalEvent(event) {
         request.executable_sha256 && 'sha256 ' + request.executable_sha256].filter(Boolean).join('\n')));
     }
     if (request.kind === 'code_execution' || request.kind === 'command_authorization') {
+      if (request.artifact_paths?.length) action.append(element('pre', '发布文件 · ' + request.artifact_paths.join(', ')));
       const writes = new Set(request.write_roots || []);
       const scopes = [
         ...(request.read_roots || []).filter(path => !writes.has(path)).map(path => '只读 · ' + path),
@@ -563,7 +584,8 @@ function toolEventCard(event) {
     const button = element('button', '查看浏览器截图');
     card.screenshot = button;
     button.onclick = handle(async () => {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(event.session)}/browser-screenshots/${encodeURIComponent(payload.screenshot_ref)}`, {headers:headers()});
+      const endpoint = payload.artifact_id ? 'artifacts' : 'browser-screenshots';
+      const response = await fetch(`/api/sessions/${encodeURIComponent(event.session)}/${endpoint}/${encodeURIComponent(payload.screenshot_ref)}`, {headers:headers()});
       if (!response.ok) throw Error('截图读取失败');
       const url = URL.createObjectURL(await response.blob());
       const img = element('img');

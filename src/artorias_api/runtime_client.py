@@ -80,6 +80,9 @@ class RuntimeCommandClient:
     def review_evidence(self, sid, rid):
         return unpack(self._request('GET', f'/sessions/{sid}/reviews/{rid}/evidence'))
 
+    def workspace_artifact(self, sid, ref):
+        return unpack(self._request('GET', f'/sessions/{sid}/artifacts/{ref}'))
+
     def artifact(self, sid, eid, aid):
         return unpack(self._request('GET', f'/sessions/{sid}/executions/{eid}/artifacts/{aid}'))
 

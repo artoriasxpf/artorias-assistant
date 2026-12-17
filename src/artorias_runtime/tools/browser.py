@@ -10,6 +10,7 @@ from langchain_core.tools import tool
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field
 
+from artorias_runtime.workspace.artifacts import publish
 from artorias_runtime.permissions import fingerprint, tool_call
 from artorias_runtime.scheduler.waits import ConditionPending
 from artorias_shared.ids import uid
@@ -93,9 +94,10 @@ class BrowserService:
                     url TEXT NOT NULL,title TEXT NOT NULL,digest TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS browser_observation_scope ON browser_observations(run_id,step_key);
-                CREATE TABLE IF NOT EXISTS browser_screenshots (
+                CREATE TABLE IF NOT EXISTS browser_captures (
                     id TEXT PRIMARY KEY,session_id TEXT NOT NULL,run_id TEXT NOT NULL,
-                    unit_id TEXT NOT NULL,observation_id TEXT NOT NULL,sha256 TEXT NOT NULL,png BLOB NOT NULL
+                    unit_id TEXT NOT NULL,observation_id TEXT NOT NULL,sha256 TEXT NOT NULL,
+                    path TEXT NOT NULL,workspace_id TEXT NOT NULL
                 );
             """)
 
@@ -204,9 +206,9 @@ class BrowserService:
             self.assert_live(run)
             data,name=payload
             ws.authorize_execution('write')
-            result=ws.write_bytes(path,data,expected=None,operation_id=job)
+            result=publish(ws,job,path,data,'browser_download',job)
             receipt=dict(result,execution_status='succeeded',effect_status='verified_file',download_id=job,
-                         filename=name[:240],path=path,size_bytes=len(data),sha256=hashlib.sha256(data).hexdigest())
+                         filename=name[:240],url=f"/api/sessions/{run['session']}/artifacts/{job}")
         else:
             receipt={'execution_status':'unknown','effect_status':'unknown','download_id':job,
                      'reason':payload or 'download_result_unavailable',
@@ -316,7 +318,7 @@ class BrowserService:
 
         @tool(args_schema=Transfer)
         async def browser_download(**kwargs):
-            """Click a download element after approval, wait in the background and publish a new bounded file in the workspace. Example: {"tab_id":"<tab>","observation_id":"<latest>","element_ref":"e2","path":"report.pdf"}. Existing files are never overwritten. Call alone."""
+            """Click a download element after approval, wait in the background and publish a new bounded file in the workspace. Example: {"tab_id":"<tab>","observation_id":"<latest>","element_ref":"e2","path":"report.pdf"}. Existing files are never overwritten. Read the successful artifact_id with artifact_read and use it for delivery. Call alone."""
             result=await self.download(run,ws,Transfer.model_validate(kwargs))
             emit('tool.result',dict(result,name='browser_download',call_id=tool_call.get()))
             return result
@@ -348,21 +350,28 @@ class BrowserService:
 
         @tool(args_schema=Observation)
         async def browser_screenshot(**kwargs):
-            """Capture a masked PNG of the latest observed tab for the user to inspect. Returns a local reference, not image pixels. Call alone."""
+            """Save a masked PNG of the latest observation to this work unit's writable workspace.
+            Call alone. Example: {"tab_id":"t","observation_id":"o"}. Use artifact_read with the
+            returned artifact_id to verify the PNG. Use the ID in deliveries, never the observation ID."""
             self.assert_live(run)
             args=Observation.model_validate(kwargs)
-            if len(self.store.query('SELECT id FROM browser_screenshots WHERE run_id=?',(run['id'],)))>=10:
+            ws.authorize_execution('write')
+            if len(self.store.query('SELECT id FROM browser_captures WHERE run_id=?',(run['id'],)))>=10:
                 raise ValueError('Screenshot quota reached')
             png=await driver.screenshot(scope,**args.model_dump())
             if len(png)>4*1024*1024:
                 raise ValueError('Screenshot exceeds 4 MiB')
-            ref=uid()
+            self.assert_live(run)
+            call=tool_call.get()
+            ref=fingerprint([scope,call,'screenshot'])[:32] if call else uid()
+            path=f'.artorias/screenshots/{ref}.png'
+            result=publish(ws,ref,path,png,'browser_screenshot',args.observation_id)
             with self.store.tx() as db:
-                db.execute("""INSERT INTO browser_screenshots
-                    (id,session_id,run_id,unit_id,observation_id,sha256,png) VALUES(?,?,?,?,?,?,?)""",
-                    (ref,run['session'],run['id'],run['unit_id'],args.observation_id,hashlib.sha256(png).hexdigest(),png))
-            result={'screenshot_ref':ref,'observation_id':args.observation_id,
-                    'url':f"/api/sessions/{run['session']}/browser-screenshots/{ref}"}
+                db.execute("""INSERT OR IGNORE INTO browser_captures
+                    (id,session_id,run_id,unit_id,observation_id,sha256,path,workspace_id) VALUES(?,?,?,?,?,?,?,?)""",
+                    (ref,run['session'],run['id'],run['unit_id'],args.observation_id,result['sha256'],path,ws.workspace['id']))
+            result.update(screenshot_ref=ref,observation_id=args.observation_id,
+                          url=f"/api/sessions/{run['session']}/artifacts/{ref}")
             emit('tool.result',dict(result,name='browser_screenshot',call_id=tool_call.get()))
             return result
 

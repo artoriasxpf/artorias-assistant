@@ -221,6 +221,10 @@ class WorkspaceExecutionDispatcher:
         if getattr(repo.store, 'local_timers', False) and result.get('execution_status') not in ('unknown', 'running', 'prepared'):
             from artorias_runtime.scheduler.resources import release_holder
             release_holder(repo.store, eid)
+        if req.artifact_paths and result.get('execution_status') == 'succeeded' and 'published' not in result:
+            from artorias_runtime.workspace.artifacts import publish_outputs
+            result = dict(result, **publish_outputs(ws, eid, req.artifact_paths))
+            repo.save(eid, 'completed', result)
         phase = 'authorization' if result.get('execution_status') == 'rejected' else 'execute'
         result = {**execution_result(sandbox=remote.get('sandbox'), phase=phase), **result,
                   'execution_id': eid, 'execution_location': binding['location_id']}
@@ -256,7 +260,7 @@ class WorkspaceExecutionDispatcher:
             sandbox=remote['sandbox'], timeout_seconds=req.timeout_seconds, plan_hash=remote['plan_hash'],
             notice=('直接写入原目录，超时或失败可能保留部分修改'
                     if remote['mode'] == 'workspace_rw' else '工作空间只读'),
-            allow_remember=False,
+            allow_remember=False, artifact_paths=req.artifact_paths,
         )
 
     def _grant_python(self, remote, req, approve):
@@ -273,6 +277,8 @@ class WorkspaceExecutionDispatcher:
                     executable_sha256=remote['executable_sha256'], command_hash=remote['command_hash'],
                     read_roots=scope['read_roots'], write_roots=scope['write_roots'],
                     access='write' if scope['mode'] == 'workspace_rw' else 'read')
+        if req.artifact_paths:
+            rule['artifact_paths']=req.artifact_paths
         binding = ws.describe()
         resource = dict(location_id=binding['location_id'], workspace_id=binding['id'], action='execute',
                         resource_kind='command', rule=rule, rule_hash=fingerprint(rule))

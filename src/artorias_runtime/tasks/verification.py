@@ -36,6 +36,12 @@ def _evidence_candidates(store, run, task_id, step_key):
         for change in changes:
             yield change["id"], "change_id", change
 
+    if "gateway_file_changes" in tables:
+        for change in store.query("""SELECT id,path,after_hash,workspace_id FROM gateway_file_changes
+            WHERE session=? AND run=? AND task_id=? AND step_key=? AND after_hash IS NOT NULL
+            ORDER BY rowid""", (run["session"],run["id"],task_id,step_key)):
+            yield change["id"], "change_id", change
+
     if "browser_observations" in tables:
         for row in store.query("""SELECT id,url,title,digest FROM browser_observations
             WHERE session_id=? AND run_id=? AND task_id=? AND step_key=? ORDER BY rowid DESC LIMIT 100""",
@@ -55,7 +61,7 @@ def _evidence_candidates(store, run, task_id, step_key):
             published = {item["artifact_id"]: item for item in result.get("published", [])}
             for item in result.get("artifacts", []):
                 aid = item["id"]
-                if aid in published and item["action"] == "write":
+                if aid in published and published[aid]["change_id"] != aid and item["action"] == "write":
                     yield aid, "artifact_id", {
                         "path": item["path"], "version": item["sha256"], "execution_id": row["id"],
                         "change_id": published[aid]["change_id"],
@@ -81,7 +87,20 @@ def available_evidence(store, run, task_id, step_key):
     return items
 
 
-def _verified_file(store, ref, kind, receipt):
+def _verified_file(store, ref, kind, receipt, *, registry=None, session=None):
+    if registry is not None:
+        from artorias_runtime.workspace.artifacts import read
+        version = receipt["after_hash"] if kind=="change_id" else receipt["version"]
+        cid = ref if kind=="change_id" else receipt["change_id"]
+        file = read(store, registry, session, cid, expected=version)
+        verified = dict(artifact_id=ref, change_id=cid, version=version, path=receipt["path"],
+                        workspace_id=file["workspace_id"], size_bytes=file["size_bytes"])
+        if kind=="artifact_id":
+            verified["execution_id"]=receipt["execution_id"]
+        return verified
+    if kind=="change_id" and "blob_root" not in receipt:
+        raise ValueError("Remote verification requires a workspace connector")
+    # Compatibility for legacy local verification without an injected registry.
     if kind == "change_id":
         version = receipt["after_hash"]
         path = Path(receipt["blob_root"]) / version
@@ -96,7 +115,7 @@ def _verified_file(store, ref, kind, receipt):
     return evidence
 
 
-def resolve(store, run, step, result):
+def resolve(store, run, step, result, *, registry=None):
     evidence = {
         "response": {
             "artifact_id": "response",
@@ -123,7 +142,7 @@ def resolve(store, run, step, result):
             elif kind != "execution_id":
                 published_ids.add(ref)
                 if ref in requested:
-                    evidence[ref] = _verified_file(store, ref, kind, receipt)
+                    evidence[ref] = _verified_file(store, ref, kind, receipt, registry=registry, session=run["session"])
             elif ref in references and ref not in evidence:
                 evidence[ref] = {
                     "role": "execution",
@@ -189,8 +208,8 @@ def resolve(store, run, step, result):
     return evidence, rules, local
 
 
-def assess(store, run, step, result):
-    evidence, rules, local = resolve(store, run, step, result)
+def assess(store, run, step, result, *, registry=None):
+    evidence, rules, local = resolve(store, run, step, result, registry=registry)
     assessments = []
     for claim in result.criterion_claims:
         rule = local.get(claim.id) or rules[claim.id]

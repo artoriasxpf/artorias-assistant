@@ -13,6 +13,16 @@ from artorias_runtime.workspace.routing import WorkspaceService
 from artorias_runtime.workspace.catalog import WorkspaceCatalog
 from artorias_shared.workspace import ConnectorUnavailable
 
+def artifact_response(item):
+    from urllib.parse import quote
+    name = quote(Path(item['path']).name, safe='')
+    content = item['content']
+    media = 'image/png' if content.startswith(b'\x89PNG\r\n\x1a\n') else 'application/octet-stream'
+    return Response(content, media_type=media, headers={
+        'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff',
+        'Content-Disposition':"attachment; filename*=UTF-8''"+name, 'ETag':'"'+item['sha256']+'"'})
+
+
 class Input(BaseModel):
     text:str=Field(min_length=1,max_length=30000)
     request_key:str=Field(min_length=1,max_length=100)
@@ -101,11 +111,20 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
         from artorias_runtime.application.service import pause_local_step
         return pause_local_step(store, sid, step_id)
 
+    @app.get('/api/sessions/{sid}/artifacts/{ref}')
+    def workspace_artifact(sid: str, ref: str):
+        from artorias_runtime.workspace.artifacts import read
+        store.require(sid)
+        return artifact_response(read(store,registry,sid,ref))
+
     @app.get('/api/sessions/{sid}/browser-screenshots/{ref}')
     def browser_screenshot(sid: str, ref: str):
         store.require(sid)
         if not getattr(store, 'local_timers', False):
             raise KeyError(ref)
+        if store.query("SELECT 1 FROM sqlite_master WHERE name='browser_captures'") and store.query(
+                'SELECT 1 FROM browser_captures WHERE session_id=? AND id=?',(sid,ref)):
+            return workspace_artifact(sid,ref)
         exists = store.query("SELECT 1 FROM sqlite_master WHERE name='browser_screenshots'")
         rows = store.query('SELECT png FROM browser_screenshots WHERE session_id=? AND id=?',(sid,ref)) if exists else []
         if not rows:
@@ -167,6 +186,10 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
         if aid=='response':
             from fastapi.responses import PlainTextResponse
             return PlainTextResponse(row['result'],headers={'X-Content-Type-Options':'nosniff'})
+        if evidence.get('change_id') and evidence.get('workspace_id'):
+            from artorias_runtime.workspace.artifacts import read
+            return artifact_response(read(store,registry,sid,evidence['change_id'],
+                                          expected=row['evidence_version'],workspace_id=evidence['workspace_id']))
         if evidence.get('execution_id'):
             return artifact(sid,evidence['execution_id'],aid)
         changes=store.query("""SELECT r.blob_root FROM resource_changes r JOIN changes c ON c.id=r.change_id
@@ -263,6 +286,9 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
         items=(row['result'] or {}).get('artifacts',[])
         item=next((x for x in items if x['id']==aid and x['action']=='write'),None)
         if item is None:raise KeyError(aid)
+        if any(p['artifact_id']==aid for p in row['result'].get('published', [])):
+            from artorias_runtime.workspace.artifacts import read
+            return artifact_response(read(store,registry,sid,aid,expected=item['sha256']))
         if 'runner' in row['plan']:
             content = runner_file(row, 'artifacts/'+item['id'])
             if hashlib.sha256(content).hexdigest() != item['sha256']:

@@ -11,6 +11,8 @@ from artorias_shared.execution.models import CommandRequest, PythonRequest
 class WorkspaceExecutionArguments(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
+    artifact_paths: list[str] = Field(default_factory=list, max_length=8,
+        description='Optional output files relative to the workspace root, up to 8. Use only in workspace_rw. Successful execution publishes versioned copies and returns artifact IDs.')
     tool_call_id: Annotated[str, InjectedToolCallId, Field(description='Runtime-injected identifier for approval and results.')]
     mode: Literal['workspace_ro', 'workspace_rw'] = Field(
         default='workspace_ro',

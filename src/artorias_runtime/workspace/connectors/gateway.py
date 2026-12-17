@@ -153,9 +153,9 @@ class GatewayWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, Workspace
                         if source:
                             path = source[0]
                     db.execute("""INSERT OR IGNORE INTO gateway_file_changes
-                        (id,session,workspace_id,path,before_hash,after_hash,run,task_id) VALUES(?,?,?,?,?,?,?,?)""",
+                        (id,session,workspace_id,path,before_hash,after_hash,run,task_id,step_key) VALUES(?,?,?,?,?,?,?,?,?)""",
                                (key,self.context.session_id,self.workspace['id'],path,packet.get('before_hash'),
-                                packet.get('after_hash'),self.context.run_id,self.context.task_id))
+                                packet.get('after_hash'),self.context.run_id,self.context.task_id,self.context.step_key))
         return result
 
 
@@ -177,7 +177,7 @@ class GatewayChanges:
                 id TEXT PRIMARY KEY,session TEXT NOT NULL,workspace_id TEXT NOT NULL,path TEXT NOT NULL,
                 before_hash TEXT,after_hash TEXT,run TEXT,task_id TEXT)""")
             columns = {row[1] for row in db.execute('PRAGMA table_info(gateway_file_changes)')}
-            for name in ('run', 'task_id'):
+            for name in ('run', 'task_id', 'step_key'):
                 if name not in columns:
                     db.execute(f'ALTER TABLE gateway_file_changes ADD COLUMN {name} TEXT')
 

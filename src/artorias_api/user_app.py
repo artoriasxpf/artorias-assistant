@@ -111,6 +111,11 @@ def user_app(commands, identities, lifespan=None):
         return Response(evidence['content'], media_type=evidence['media_type'],
                         headers={'X-Content-Type-Options': 'nosniff'})
 
+    @api.get('/api/sessions/{sid}/artifacts/{ref}')
+    def workspace_artifact(sid: str, ref: str):
+        from .app import artifact_response
+        return artifact_response(commands.workspace_artifact(sid, ref))
+
     @api.get('/api/sessions/{sid}/executions/{eid}/artifacts/{aid}')
     def artifact(sid: str, eid: str, aid: str):
         return Response(commands.artifact(sid, eid, aid), media_type='application/octet-stream',

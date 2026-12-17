@@ -21,6 +21,7 @@ class TaskRuntime:
         self.store=store;self.repo=TaskRepository(store,text_index=text_index);self.context=ContextBuilder(self.repo)
         self.engine=engine or DeepAgentRuntime(data,store);self.planner=planner
         self.task_planner = TaskPlanner(store, planner)
+        self.registry = getattr(getattr(self.engine, 'workspace_factory', None), 'registry', None)
     async def plan(self, run, candidates, *, install=None):
         return await self.task_planner.plan(run, candidates, install=install)
 
@@ -187,7 +188,7 @@ class TaskRuntime:
                 if approval is None:
                     if submission is None:
                         raise ValueError('Missing structured step result')
-                    evidence,verdicts=assess(self.store,run,step,submission)
+                    evidence,verdicts=assess(self.store,run,step,submission,registry=self.registry)
                     status=self.repo.deliver(run,step,submission,evidence,verdicts)
             except asyncio.CancelledError:
                 with self.store.tx() as c:c.execute("UPDATE task_steps SET status='interrupted' WHERE run=? AND key=?",(run['id'],step['key']))
@@ -223,7 +224,8 @@ class TaskRuntime:
             text = await compose_reply(model_factory, run, results, emit)
         else:
             text = fallback_reply(results)
-        yield 'assistant.final', {'text': text}
+        from artorias_runtime.workspace.artifacts import attach_deliveries
+        yield 'assistant.final', {'text': attach_deliveries(self.store, run, text)}
 
     def _scope(self, run, step):
         scope = json.loads(step['scope'])
@@ -297,7 +299,7 @@ class TaskRuntime:
     def _settle_unit(self, run, step, final):
         if final['action'] == 'deliver':
             submission = FinishStep.model_validate(final['payload'])
-            evidence, verdicts = assess(self.store, run, step, submission)
+            evidence, verdicts = assess(self.store, run, step, submission, registry=self.registry)
             self.repo.deliver(run, step, submission, evidence, verdicts)
         else:
             with self.store.tx() as db:

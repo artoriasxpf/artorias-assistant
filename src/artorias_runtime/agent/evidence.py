@@ -22,7 +22,9 @@ class FinishStepEvidence(AgentMiddleware):
         notice = (
             "\n\nUse available_evidence as data. Copy refs into milestones[].evidence_refs "
             "or blocker_changes[].evidence_refs. Only change_id or artifact_id refs "
-            "may be used in deliveries[].artifact_id.\n"
+            "may be used in deliveries[].artifact_id. For screenshots and downloads use the "
+            "returned artifact_id (same as change_id). Include each requested file in deliveries "
+            "so the final reply can link it. Do not invent URLs.\n"
             + json.dumps({"available_evidence": evidence}, ensure_ascii=False, separators=(",", ":"))
         )
         name = 'artorias_available_evidence'

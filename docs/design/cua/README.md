@@ -1,5 +1,7 @@
 # Artorias Assistant 向本地常驻型 CUA 演进
 
+[Workspace 产物、按 ID 读取与 Step 交付](09-workspace-artifacts.md)
+
 [实时感知、决策与批次执行设计](08-realtime-control.md) · 基于 feature/cua 的阶段 2.1 增量，覆盖浏览器、桌面与 Agent Loop 接入。
 
 **架构评估与实施计划 · 2026-12-16**
