@@ -221,7 +221,9 @@ export function setupWorkspace(current, handle, nativePicker) {
       const row = document.createElement('p');
       const command = grant.rule_json ? JSON.parse(grant.rule_json).request : null;
       const target = command ? [command.path, ...command.args].join(' ') : grant.root;
-      row.textContent = `${grant.action} · ${target} `;
+      row.textContent = grant.resource_kind === 'browser'
+        ? `浏览器 · ${target} · 任务 ${grant.source_task_id} `
+        : `${grant.action} · ${target} `;
       const button = document.createElement('button');
       button.textContent = '撤销';
       button.onclick = handle(async () => {

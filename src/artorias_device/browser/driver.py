@@ -7,12 +7,13 @@ import re
 import secrets
 import shutil
 import tempfile
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit, urljoin
 
-from artorias_shared.browser import BrowserActionStopped, BrowserError
+from artorias_shared.browser import BrowserActionStopped, BrowserError, origin
 
 from .access_policy import Mode, check_public, classify, decide
 from .network_guard import TunnelGuard, check_proxy_target
@@ -54,19 +55,6 @@ ELEMENT = """e => {
  form_method:e.getAttribute('formmethod')||e.form?.method||'',name_attr:e.getAttribute('name')||'',
  position:[Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)], checked:!!e.checked, options:tag==='select'?Array.from(e.options).slice(0,30).map(o=>({label:o.label.slice(0,120),value:o.value.slice(0,120)})):[]};
 }"""
-
-
-def origin(url):
-    p = urlsplit(url)
-    if p.scheme not in ('http', 'https') or not p.hostname or p.username is not None or p.password is not None or '\\' in p.netloc:
-        raise ValueError('Only HTTP(S) URLs without credentials are allowed')
-    if p.scheme == 'http' and p.hostname not in ('localhost', '127.0.0.1', '::1'):
-        raise ValueError('Plain HTTP is only supported on loopback')
-    host = '['+p.hostname+']' if ':' in p.hostname else p.hostname
-    port = p.port
-    if port is not None and port != (443 if p.scheme == 'https' else 80):
-        host += ':'+str(port)
-    return p.scheme+'://'+host
 
 
 def wildcard_origin(value):
@@ -157,8 +145,6 @@ class Tab:
     ref: str = field(default_factory=ident)
     observation: dict | None = None
     revision: int = 0
-    monitor: object | None = None
-    document_id: str | None = None
     navigation_issue: str | None = None
     grants: set = field(default_factory=set)
 
@@ -171,12 +157,11 @@ class Session:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     write_origin: str | None = None
     handoff: bool = False
-    epoch: int = 0
-    paused: bool = False
     closed: bool = False
     grants: set = field(default_factory=set)
     guard: TunnelGuard | None = None
     system_proxy: dict | None = None
+    site_allowed: Callable[[str], bool] | None = None
 
 
 class BrowserDriver:
@@ -321,6 +306,14 @@ class BrowserDriver:
                     navigation_issue(request, 'invalid_browser_url')
                     return await route.abort()
                 authorized = self.allows_origin(site) or site in session.grants
+                if kind == 'navigation' and session.site_allowed:
+                    # Recheck task grants for links, popups and already-open tabs.
+                    if not session.site_allowed(site):
+                        navigation_issue(request, 'navigation_approval_required; use browser_open for '+safe_url(request.url))
+                        return await route.abort()
+                    if self.mode == Mode.BALANCED:
+                        session.grants.add(site)
+                        authorized = True
                 trusted = False
                 if kind != 'navigation':
                     with suppress(Exception):
@@ -395,12 +388,7 @@ class BrowserDriver:
                     with suppress(Exception):
                         await route.abort()
 
-            async def dismiss_dialog(dialog):
-                session.epoch += 1
-                await dialog.dismiss()
-
             def register(page):
-                session.epoch += 1
                 tab = Tab(page, grants=session.grants)
                 if len(session.tabs) >= 8:
                     asyncio.create_task(page.close())
@@ -410,9 +398,8 @@ class BrowserDriver:
                 def navigated(frame):
                     if frame == page.main_frame:
                         tab.revision += 1
-                        tab.monitor = None
                 page.on('framenavigated',navigated)
-                page.on('dialog',dismiss_dialog)
+                page.on('dialog',lambda dialog: dialog.dismiss())
             try:
                 context.on('close',closed)
                 await context.route('**/*',route_request)
@@ -437,22 +424,22 @@ class BrowserDriver:
         if not tab or tab.page.is_closed():
             raise BrowserError('tab_unavailable; use browser_tabs to list current tab IDs')
         self.check(tab.page.url, tab.grants)
-        if session.paused:
-            raise BrowserError('user_input; use browser_handoff')
+        if session.site_allowed and not session.site_allowed(origin(tab.page.url)):
+            raise BrowserError('navigation_approval_required; use browser_open')
         if session.handoff:
             raise BrowserError('browser_handoff_active; wait for the user to resume')
         return tab
 
-    async def open(self, scope, url, *, approved_origin=None):
+    async def open(self, scope, url, *, approved_origin=None, site_allowed=None):
         pending = await self.navigation_approval(scope, url)
         if pending and approved_origin != pending:
             raise BrowserError('navigation_approval_required')
         session = await self._session(scope,create=True)
         async with session.lock:
-            if session.paused:
-                raise BrowserError('user_input; use browser_handoff')
             if session.handoff:
                 raise BrowserError('browser_handoff_active')
+            if site_allowed is not None:
+                session.site_allowed = site_allowed
             if pending:
                 session.grants.add(pending)
             self.check(url, session.grants)
@@ -548,14 +535,6 @@ class BrowserDriver:
                 'title':title[:240],'text':text,'elements':public,'truncated':truncated,'dialog_open':dialog_open,
                 'untrusted_content':True}
 
-    def batch_surface(self, scope, plan):
-        from .realtime import batch_surface
-        return batch_surface(self, scope, plan)
-
-    async def read_many(self, scope, args):
-        from .realtime import read_many
-        return await read_many(self, scope, args)
-
     async def observe(self,scope,tab_id):
         session=await self._session(scope)
         async with session.lock:
@@ -601,9 +580,6 @@ class BrowserDriver:
         async with session.lock:
             tab,item,handle=await self._validate(session,tab_id,observation_id,element_ref)
             before=tab.observation['stamp']
-            if tab.monitor is not None:
-                from .realtime import release_monitor
-                await release_monitor(session, tab)
             tab.observation=None
             tab.navigation_issue=None
             session.write_origin=origin(tab.page.url) if operation!='scroll' else None
@@ -683,9 +659,6 @@ class BrowserDriver:
         async def worker():
             async with session.lock:
                 tab,_,handle=await self._validate(session,tab_id,observation_id,element_ref)
-                if tab.monitor is not None:
-                    from .realtime import release_monitor
-                    await release_monitor(session, tab)
                 tab.observation=None
                 tab.navigation_issue=None
                 session.write_origin=origin(tab.page.url)
@@ -733,19 +706,14 @@ class BrowserDriver:
 
     async def handoff(self,scope,enabled):
         session=await self._session(scope)
-        session.epoch += 1
         async with session.lock:
             if enabled and self.headless:
                 raise BrowserError('Headed mode is required for user handoff')
             session.handoff=enabled
-            session.paused=False
             # Navigation and GET continue; authenticated form POST is user controlled
             # only during handoff and still constrained by the configured origin list.
             for tab in session.tabs.values():
                 tab.observation=None
-                if tab.monitor is not None:
-                    from .realtime import release_monitor
-                    await release_monitor(session, tab, takeover=True)
             return {'handoff':enabled}
 
     async def close_tab(self,scope,tab_id):

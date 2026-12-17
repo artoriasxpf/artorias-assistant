@@ -44,6 +44,6 @@
 
 ## 部署和验证
 
-更新 Runtime、API 与 Web 前端并重启。新表和网关 step_key 列按需建立。浏览器执行入口仍限原本启用浏览器的本地 Runtime。远程存取沿用已有的 Workspace 网关能力。无需启用实时批次即可使用产物工具。
+更新 Runtime、API 与 Web 前端并重启。新表和网关 step_key 列按需建立。浏览器执行入口仍限原本启用浏览器的本地 Runtime。远程存取沿用已有的 Workspace 网关能力。
 
 重点测试位于 tests/test_workspace_artifacts.py 和 tests/test_workspace_runner_ports.py。覆盖本机、托管云空间、网关设备、权限撤销、跨会话拒绝、只读保护、源文件覆盖、备份篡改、历史截图、脚本部分发布以及浏览器专用工作单元的最终回复。

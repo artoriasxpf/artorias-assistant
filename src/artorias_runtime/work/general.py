@@ -105,7 +105,7 @@ class Execution(AgentMiddleware):
 
     async def awrap_tool_call(self, request, handler):
         name = request.tool_call['name']
-        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step', 'wait_for_retry', 'browser_batch', 'browser_read_many'} or (self.guard and name in EXECUTION_TOOLS | BROWSER_TOOLS):
+        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step', 'wait_for_retry'} or (self.guard and name in EXECUTION_TOOLS | BROWSER_TOOLS):
             message = next((item for item in reversed(request.state['messages']) if isinstance(item, AIMessage)), None)
             if message and len(message.tool_calls) + len(message.invalid_tool_calls) > 1:
                 raise ValueError(f'{name} 必须单独调用，请先核对其他工具的结果')

@@ -527,7 +527,7 @@ function approvalEvent(event) {
     options.setAttribute('aria-label', '审批决定：' + (row.subject || row.label.textContent));
     const decisions = [
       ['reject', '拒绝'],
-      ['approve', request.approve_scope === 'run' ? '允许本轮' : '允许本次'],
+      ['approve', request.approve_scope === 'task' ? '允许本任务操作此站点' : request.approve_scope === 'run' ? '允许本轮' : '允许本次'],
     ];
     if (request.allow_remember) decisions.push(['remember', '在此会话记住']);
     for (const [choice, label] of decisions) {

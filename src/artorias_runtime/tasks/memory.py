@@ -61,6 +61,10 @@ def refresh(c, task_id, search):
         )
     ):
         status = "needs_review"
+    if status == "done" and c.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='browser_site_grants'"
+    ).fetchone():
+        c.execute("DELETE FROM browser_site_grants WHERE task_id=?", (task_id,))
     inputs = [task["goal"], json.loads(task["constraints"]), rules, status, progress]
     fingerprint = digest(dump(inputs))
     parts = [task["goal"], status]

@@ -2,8 +2,6 @@
 
 [Workspace 产物、按 ID 读取与 Step 交付](09-workspace-artifacts.md)
 
-[实时感知、决策与批次执行设计](08-realtime-control.md) · 基于 feature/cua 的阶段 2.1 增量，覆盖浏览器、桌面与 Agent Loop 接入。
-
 **架构评估与实施计划 · 2026-12-16**
 分析基线为 [master 4029e96](https://github.com/artoriasxpf/artorias-assistant/tree/4029e96)，包含 PR #20 的 Topic 存储、上下文预算和跨会话任务召回。本文以 macOS 单用户本地部署为第一目标。后文区分基线能力、已实现的增量与规划，基线未覆盖用户电脑上未提交的修改。
 
