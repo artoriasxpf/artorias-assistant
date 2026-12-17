@@ -5,8 +5,8 @@ READ_TOOLS = frozenset({'project_tree', 'project_list', 'project_read', 'project
 WRITE_TOOLS = frozenset({'project_write', 'project_edit', 'project_delete', 'project_move',
                          'project_mkdir', 'project_change_apply'})
 EXECUTION_TOOLS = frozenset({'run_python', 'run_command'})
-BROWSER_READ_TOOLS = frozenset({'browser_tabs','browser_observe','browser_wait','browser_screenshot'})
-BROWSER_EFFECT_TOOLS = frozenset({'browser_open','browser_click','browser_fill','browser_select',
+BROWSER_READ_TOOLS = frozenset({'browser_read_many','browser_tabs','browser_observe','browser_wait','browser_screenshot'})
+BROWSER_EFFECT_TOOLS = frozenset({'browser_batch','browser_open','browser_click','browser_fill','browser_select',
                                   'browser_scroll','browser_download','browser_upload','browser_handoff','browser_close'})
 BROWSER_TOOLS = BROWSER_READ_TOOLS | BROWSER_EFFECT_TOOLS
 

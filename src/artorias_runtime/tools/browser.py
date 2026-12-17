@@ -70,7 +70,11 @@ def relative(path):
 
 
 class BrowserService:
-    def __init__(self,store,driver):
+    def __init__(self,store,driver,*,realtime=False):
+        self.realtime = realtime
+        if realtime:
+            from artorias_runtime.cua.journal import install
+            install(store)
         self.store,self.driver=store,driver
         with store.tx() as db:
             db.executescript("""
@@ -145,6 +149,8 @@ class BrowserService:
                         logger.warning("Could not release a browser session: %s", exc)
                         continue
                     with self.store.tx() as db:
+                        if self.realtime:
+                            db.execute("DELETE FROM cua_grants WHERE unit_id=?", (scope[2],))
                         db.execute("UPDATE browser_download_jobs SET status='unknown' WHERE unit_id=? AND status='running'",(scope[2],))
             await asyncio.sleep(.5)
 
@@ -376,5 +382,9 @@ class BrowserService:
             self.assert_live(run)
             return await driver.close_tab(scope,Tab.model_validate(kwargs).tab_id)
 
-        return [browser_open,browser_tabs,browser_observe,browser_click,browser_fill,browser_select,browser_scroll,
+        extra = []
+        if self.realtime:
+            from artorias_runtime.cua.browser import browser_tools
+            extra = browser_tools(self, run)
+        return extra + [browser_open,browser_tabs,browser_observe,browser_click,browser_fill,browser_select,browser_scroll,
                 browser_wait,browser_download,browser_upload,browser_screenshot,browser_handoff,browser_close]

@@ -157,6 +157,8 @@ class Tab:
     ref: str = field(default_factory=ident)
     observation: dict | None = None
     revision: int = 0
+    monitor: object | None = None
+    document_id: str | None = None
     navigation_issue: str | None = None
     grants: set = field(default_factory=set)
 
@@ -169,6 +171,8 @@ class Session:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     write_origin: str | None = None
     handoff: bool = False
+    epoch: int = 0
+    paused: bool = False
     closed: bool = False
     grants: set = field(default_factory=set)
     guard: TunnelGuard | None = None
@@ -391,7 +395,12 @@ class BrowserDriver:
                     with suppress(Exception):
                         await route.abort()
 
+            async def dismiss_dialog(dialog):
+                session.epoch += 1
+                await dialog.dismiss()
+
             def register(page):
+                session.epoch += 1
                 tab = Tab(page, grants=session.grants)
                 if len(session.tabs) >= 8:
                     asyncio.create_task(page.close())
@@ -401,8 +410,9 @@ class BrowserDriver:
                 def navigated(frame):
                     if frame == page.main_frame:
                         tab.revision += 1
+                        tab.monitor = None
                 page.on('framenavigated',navigated)
-                page.on('dialog',lambda dialog: dialog.dismiss())
+                page.on('dialog',dismiss_dialog)
             try:
                 context.on('close',closed)
                 await context.route('**/*',route_request)
@@ -427,6 +437,8 @@ class BrowserDriver:
         if not tab or tab.page.is_closed():
             raise BrowserError('tab_unavailable; use browser_tabs to list current tab IDs')
         self.check(tab.page.url, tab.grants)
+        if session.paused:
+            raise BrowserError('user_input; use browser_handoff')
         if session.handoff:
             raise BrowserError('browser_handoff_active; wait for the user to resume')
         return tab
@@ -437,6 +449,8 @@ class BrowserDriver:
             raise BrowserError('navigation_approval_required')
         session = await self._session(scope,create=True)
         async with session.lock:
+            if session.paused:
+                raise BrowserError('user_input; use browser_handoff')
             if session.handoff:
                 raise BrowserError('browser_handoff_active')
             if pending:
@@ -534,6 +548,14 @@ class BrowserDriver:
                 'title':title[:240],'text':text,'elements':public,'truncated':truncated,'dialog_open':dialog_open,
                 'untrusted_content':True}
 
+    def batch_surface(self, scope, plan):
+        from .realtime import batch_surface
+        return batch_surface(self, scope, plan)
+
+    async def read_many(self, scope, args):
+        from .realtime import read_many
+        return await read_many(self, scope, args)
+
     async def observe(self,scope,tab_id):
         session=await self._session(scope)
         async with session.lock:
@@ -579,6 +601,9 @@ class BrowserDriver:
         async with session.lock:
             tab,item,handle=await self._validate(session,tab_id,observation_id,element_ref)
             before=tab.observation['stamp']
+            if tab.monitor is not None:
+                from .realtime import release_monitor
+                await release_monitor(session, tab)
             tab.observation=None
             tab.navigation_issue=None
             session.write_origin=origin(tab.page.url) if operation!='scroll' else None
@@ -658,6 +683,9 @@ class BrowserDriver:
         async def worker():
             async with session.lock:
                 tab,_,handle=await self._validate(session,tab_id,observation_id,element_ref)
+                if tab.monitor is not None:
+                    from .realtime import release_monitor
+                    await release_monitor(session, tab)
                 tab.observation=None
                 tab.navigation_issue=None
                 session.write_origin=origin(tab.page.url)
@@ -705,14 +733,19 @@ class BrowserDriver:
 
     async def handoff(self,scope,enabled):
         session=await self._session(scope)
+        session.epoch += 1
         async with session.lock:
             if enabled and self.headless:
                 raise BrowserError('Headed mode is required for user handoff')
             session.handoff=enabled
+            session.paused=False
             # Navigation and GET continue; authenticated form POST is user controlled
             # only during handoff and still constrained by the configured origin list.
             for tab in session.tabs.values():
                 tab.observation=None
+                if tab.monitor is not None:
+                    from .realtime import release_monitor
+                    await release_monitor(session, tab, takeover=True)
             return {'handoff':enabled}
 
     async def close_tab(self,scope,tab_id):

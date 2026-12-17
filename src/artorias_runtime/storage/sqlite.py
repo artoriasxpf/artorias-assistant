@@ -242,6 +242,8 @@ class Store:
             recover(c)
             from artorias_runtime.actions.journal import recover as recover_actions
             recover_actions(c)
+            from artorias_runtime.cua.journal import recover as recover_cua
+            recover_cua(c)
             has_plans = c.execute("SELECT 1 FROM sqlite_master WHERE name='task_plans'").fetchone()
             for run in c.execute("SELECT * FROM runs WHERE status IN ('running','analysis_waiting','work_waiting','waiting')").fetchall():
                 rid, status = run['id'], run['status']

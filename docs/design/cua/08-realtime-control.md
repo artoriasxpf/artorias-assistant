@@ -6,6 +6,54 @@
 
 **结论**　主 Agent 委托一个有边界的子目标，例如“在指定频道找到最新视频，返回标题、链接和发布日期”。局部控制器负责观察与执行，按需请模型生成下一小批动作。设备端一直保有停止权。批次可随时截断，已经发生的效果独立保留。持续感知仅在委托有效时开启，实时性首先体现在本地停止和条件核验，不承诺模型能在固定时间内回答。
 
+## 首版实现与试用
+
+本节记录已实现范围。后文 A–D 保留目标设计，未在本节列出的能力仍属于规划。
+
+本地进程读取以下配置，重启后为具有 browser 工具组的执行单元注册两个工具。默认关闭。需要可见窗口接管时设 HEADLESS 为 0。原来的访问模式、站点清单和系统代理配置继续生效。
+
+```dotenv
+ARTORIAS_BROWSER_ENABLED=1
+ARTORIAS_BROWSER_REALTIME=1
+ARTORIAS_BROWSER_HEADLESS=0
+```
+
+| 文件 | 当前职责 |
+|---|---|
+| src/artorias_runtime/cua/browser.py | 定义工具参数，绑定授权意图，处理审批恢复，把中断和剩余步骤交还执行图 |
+| src/artorias_runtime/cua/controller.py | 通用顺序执行、局部条件核验、超时、中断与决策。通过 Surface 协议调用适配器 |
+| src/artorias_runtime/cua/journal.py | SQLite 范围授权、原子扣减、批次游标、逐步回执、重启处理 |
+| src/artorias_shared/cua.py | 设备和 Runtime 共用的探测及停止类型 |
+| src/artorias_device/browser/realtime.py | 页面事件、节点绑定、命中检测、表单与滚动操作、结构化批量读取 |
+
+**执行示例。** 先用 browser_open 或 browser_observe 获取真实引用，再用 browser_read_many 读取同一观察中的 1–30 个控件。传入上次返回的 baseline 可以省略未变化的行。它只返回控件摘要和去掉查询参数的链接，不能据此还原完整的业务 URL。下面是使用当前工具参数的批次示例，e2 必须是最新观察中的普通输入框。
+
+```json
+{
+  "tab_id": "t1",
+  "observation_id": "o17",
+  "actions": [
+    {"op":"focus","element_ref":"e2"},
+    {"op":"fill","element_ref":"e2","value":"ZR1"},
+    {"op":"wait_text","value":"ZR1 搜索结果"}
+  ]
+}
+```
+
+每次 1–5 步。focus 验证焦点，fill 与 select 验证值，scroll 验证页面纵向位移方向，wait_text 验证正文前 6000 字符内存在指定文字。已存在的文字也满足条件，不能单独证明查询完成。事件触发局部复核，100–500 ms 退避兜底，每步核验上限 2 秒，执行循环总上限 12 秒，不含审批和批末读取。返回的 verified_prefix、current、not_started 使用从 0 开始的下标。结合原调用和最新观察决定下一步，不再自动执行旧尾部。用户接管时不回传新页面内容。Graph 仍负责语义重规划，没有新增模型服务。
+
+**授权范围。** 审批卡列出动作和参数。在同一工作单元、标签页、文档、URL 和控制代次内，可复用相同节点和参数的操作或其子集，每份授权最多 20 步，10 分钟有效。更换输入值会重新审批。跨文档、手工交还控制权、旧单步写操作切换或重启使相关旧绑定失效。遇到身份不确定、遮挡和目标失效时停止。页面可能在填写时自动发送请求，现阶段没有通用账号识别或站点业务风险分类。仅在信任的页面上试用。点击、上传、下载、导航由既有单步工具处理。
+
+**恢复和局限。** 派发前写入 unknown，同一 unit_id 与 call_id 不可重复启动。重启时清除授权并中断未完成批次，保留已确认前缀和未知派发。无法凭本地记录推断站点业务结果，换 call_id 的新请求仍需人工或模型对账。短等在当前协程内完成，尚无跨 Worker 的事件唤醒、独立局部模型或桌面驱动。输入监测从首次实时工具绑定开始，覆盖当前网页的键盘、指针按下、滚轮、触摸、输入法、粘贴和窗口失焦等信号，不覆盖全系统输入，不能撤回已派发操作。遇到 user_input 时使用原有 browser_handoff。无界面模式无法人工接管。
+
+**测试记录。** Linux 上使用 Chromium 138 和本地测试站点，19 项 CUA 测试通过。覆盖审批恢复、授权子集、输入变化、页面导航、广告与遮挡、在途接管、滚动、节点失效、重启后未知结果和旧工具切换。未验证 macOS 实站或真实账号。
+
+**验证与回退。** 使用安装了 dev 和 browser 扩展的环境运行下列测试。Chromium 不在默认位置时可通过 ARTORIAS_BROWSER_TEST_EXECUTABLE 指定。关闭 ARTORIAS_BROWSER_REALTIME 后重启可退回单步模式，保留审计表。切换前先停止活动批次，核对未知副作用。
+
+```bash
+python -m pytest -q tests/test_cua_realtime.py tests/test_browser*.py tests/test_package_split.py
+```
+
 ## A　浏览器与桌面共用的控制流程
 
 ### A1　分工与数据流

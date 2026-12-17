@@ -70,7 +70,7 @@ def create_engine(data, store, **kwargs):
         driver = BrowserDriver(Path(data)/'browser', origins, mode=mode,
                                headless=os.getenv('ARTORIAS_BROWSER_HEADLESS','1')!='0',
                                executable_path=os.getenv('ARTORIAS_BROWSER_EXECUTABLE') or None)
-        kwargs['browser_service'] = BrowserService(store,driver)
+        kwargs['browser_service'] = BrowserService(store,driver,realtime=os.getenv('ARTORIAS_BROWSER_REALTIME') == '1')
     return DeepAgentRuntime(Path(data), store, **kwargs)
 
 

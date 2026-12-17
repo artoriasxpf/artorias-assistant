@@ -260,7 +260,11 @@ class DeepAgentRuntime:
                        "Use fresh observations, do not replay uncertain actions, and verify the requested business effect "
                        "against the returned page or a committed file receipt. Do not use another tool to bypass browser "
                        "permissions. Use handoff for login, CAPTCHA or sensitive inputs. Keep browser workflow in one work unit."
-                       if 'browser_open' in tool_names else ''),
+                       if 'browser_open' in tool_names else '')
+                    + (" Prefer browser_read_many for several visible links and browser_batch for short sequences. "
+                       "On interruption keep verified progress, reconcile unknown effects, and replan only the remaining goal. "
+                       "If user input is detected use browser_handoff and wait for explicit return of control."
+                       if 'browser_batch' in tool_names else ''),
                 )
             result=None
             from artorias_runtime.scheduler.device_wait import DevicePending, active
