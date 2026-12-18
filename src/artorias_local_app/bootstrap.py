@@ -1,6 +1,6 @@
 """Local composition root: the only package wiring server and device together."""
 import asyncio
-import contextlib
+import logging
 import os
 import sys
 from pathlib import Path
@@ -99,6 +99,8 @@ def create_app(data=None, runtime_factory=None):
     from artorias_runtime.integrations.memory.worker import wire_memory
     memory = wire_memory(store, runtime) if hasattr(runtime, 'task_planner') else None
     scheduler = Scheduler(store, runtime)
+    from .automations import LocalAutomationService, router as automation_router
+    automations = LocalAutomationService(store)
     from artorias_device.folder_picker import pick_folder
     from .cloud_account import cloud_account_router
     from .cloud_device import CloudDevice
@@ -112,21 +114,27 @@ def create_app(data=None, runtime_factory=None):
             if execution_service is not None:
                 await execution_service.recover(lambda ctx:create_workspace(store,ctx['session'],ctx['run'],ctx['task'],registry=registry,step_key=ctx.get('step')))
             worker = asyncio.create_task(scheduler.loop())
+            automation_worker = asyncio.create_task(automations.loop())
             process_worker = asyncio.create_task(execution_service.supervise()) if execution_service else None
             browser_worker = asyncio.create_task(browser_service.supervise()) if browser_service else None
             sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
             memory_relay = asyncio.create_task(memory.relay()) if memory else None
+            named = {'scheduler': worker, 'automations': automation_worker,
+                     'processes': process_worker, 'browser': browser_worker,
+                     'search': sync_worker, 'memory': memory_relay}
+            app.state.resident_workers = {name: task for name, task in named.items() if task is not None}
             try:
                 cloud_device.restore()
                 yield
             finally:
                 await cloud_device.close()
-                workers = [task for task in (worker, memory_relay, sync_worker, process_worker, browser_worker) if task]
+                workers = [task for task in (worker, automation_worker, memory_relay, sync_worker, process_worker, browser_worker) if task]
                 for task in workers:
                     task.cancel()
-                for task in workers:
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                results = await asyncio.gather(*workers, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        logging.getLogger(__name__).error('Local worker exited: %s', type(result).__name__)
                 if browser_service:
                     await browser_service.close()
                 if memory:
@@ -135,11 +143,28 @@ def create_app(data=None, runtime_factory=None):
                     search_client.close()
     import artorias_web
     from artorias_runtime.application.service import AssistantService
-    commands = AssistantService(store, scheduler, getattr(getattr(runtime, 'repo', None), 'search', None))
+    commands = AssistantService(store, scheduler, getattr(getattr(runtime, 'repo', None), 'search', None),
+                                event_intake=automations.intake)
     app = create_http_app(data, store, commands, workspace_registry=registry,
         web_root=Path(artorias_web.__file__).parent, lifespan=lifespan,
         folder_picker=folder_picker)
     app.include_router(cloud_account_router(cloud_device))
+    app.include_router(automation_router(automations))
+    from artorias_runtime.automations.http import router as common_automation_router
+    app.include_router(common_automation_router(automations,prefix='/api'))
+    from fastapi.responses import FileResponse, JSONResponse
+    @app.get('/api/local/health')
+    def health():
+        workers = getattr(app.state,'resident_workers',{})
+        failed = [name for name,task in workers.items() if task.done()]
+        healthy = bool(workers) and not failed
+        return JSONResponse({'healthy':healthy,'failed':failed,'workers':list(workers)},
+                            status_code=200 if healthy else 503)
+
+    @app.get('/automations')
+    def automation_page():
+        return FileResponse(Path(artorias_web.__file__).parent/'automations.html')
+
     from artorias_runtime.integrations.memory.summary_source import mount_source
     if memory:
         mount_source(app, store, runtime)

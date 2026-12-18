@@ -3,7 +3,7 @@ import base64
 
 READ = {'files','files_under','list_directory','tree','head','read_bytes','read_version',
         'read_binary_version','analysis_text','analysis_range','analysis_inventory_page',
-        'analysis_search_page','analysis_search','analysis_observation','change_content'}
+        'analysis_search_page','analysis_search','analysis_observation','change_content','file_event_snapshot'}
 WRITE = {'write','write_bytes','delete','delete_version','mkdir','revert'}
 
 

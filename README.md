@@ -67,6 +67,8 @@ uv run --locked --extra memory --extra browser --env-file .env artorias-assistan
 - **工作区文件**。支持工作区相对路径、授权的本机绝对路径和 `workspace://ID/path`。可通过 `project_tree` 浏览、`project_list` 完整列出直属条目及文件大小，也可清点、搜索、分页读取、编辑、移动和保存变更。已绑定工作区内可直接读写。当前步骤从用户交互确定的外部本机位置可直接读取，写入与删除需要已有授权或审批。macOS 可用系统窗口选择本机目录。默认云端逻辑空间由当前服务的数据目录托管。[工作区设计](docs/design/workspace/workspace_design.md) · [文件工具](docs/design/workspace/project_tooling.md)
 - **脚本与命令**。Python 接受脚本路径或内联代码；`run_python` 与 `run_command` 均使用就地执行，默认 `workspace_ro`，需要修改时显式用 `workspace_rw`。`run_command` 在 macOS Seatbelt 下执行 `bash -c`，默认关闭（`ARTORIAS_COMMAND_SHELL=0`）；开启后每次调用需授权，审批卡展示命令、可执行文件、读写目录和超时。就地执行在授权允许的范围内操作原目录。[run_command 与授权设计](docs/design/execution/run_command_authorization.md) · [本地执行与远程 Runner](docs/design/execution/local_agent_execution.md)
 
+Main Agent 本地与云端共享独立常驻及持久化事件触发能力，通过本地或云端 Web 的设置或 macOS 助理菜单打开「常驻与自动化」。详见[常驻服务](docs/design/cua/03-resident.md)及[公共事件接入层](docs/design/cua/08-event-intake.md)。
+
 本地常驻与计算机操作的架构评估、阶段设计和验收进度见 [CUA 改造计划](docs/design/cua/README.md)。
 
 ## 项目结构

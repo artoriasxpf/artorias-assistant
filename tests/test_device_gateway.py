@@ -123,6 +123,19 @@ def test_real_gateway_device_and_server_workspace(tmp_path):
             assert service.revert(changed['change_id'])
             assert (root/'a.txt').read_text()=='original'
             assert len(registry.list_changes(sid))==2
+            # The Runtime only knows a logical cloud path; stat versions are captured on Device.
+            from artorias_runtime.automations.service import Automations, Rule
+            from artorias_runtime.automations.sources import WorkspaceFileSource
+            (root/'incoming').mkdir()
+            clock=[100]
+            automation=Automations(store,lambda:clock[0],file_source=WorkspaceFileSource(registry))
+            rid=automation.create(Rule(session_id=sid,goal='process file',kind='file',
+                directory='incoming',suffix='.mp4',stable_seconds=2))['id']
+            (root/'incoming'/'clip.mp4').write_bytes(b'content')
+            (root/'incoming'/'outside.mp4').symlink_to(root/'a.txt')
+            automation.tick();clock[0]+=3;automation.tick()
+            events=automation.history(rid)
+            assert len(events)==1 and json.loads(events[0]['payload'])['path']=='incoming/clip.mp4'
             async def check_runtime_socket():
                 try:
                     # Both correlated requests use the same persistent Runtime connection.

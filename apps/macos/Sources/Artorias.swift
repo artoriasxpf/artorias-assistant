@@ -3,7 +3,6 @@ import SwiftUI
 @MainActor
 final class Lifecycle: NSObject, NSApplicationDelegate {
     let desktop = Desktop()
-    func applicationWillTerminate(_ notification: Notification) { desktop.service.stop() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag { sender.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil) }
@@ -29,6 +28,11 @@ struct Artorias: App {
                     .keyboardShortcut("r", modifiers: [.command, .shift])
             }
             CommandMenu("助理") {
+                Button("常驻与自动化…") { NSWorkspace.shared.open(LocalService.url.appendingPathComponent("automations")) }
+                Button("启用登录时启动服务") { Task { await lifecycle.desktop.manageService("enable-login") } }
+                Button("关闭登录时启动服务") { Task { await lifecycle.desktop.manageService("disable-login") } }
+                Button("停止常驻服务") { Task { await lifecycle.desktop.manageService("stop") } }
+                Divider()
                 Button("云端账户…") { lifecycle.desktop.command("account") }
                 ForEach(Destination.sidebar) { item in
                     Button(item.title) { lifecycle.desktop.command(item.rawValue) }

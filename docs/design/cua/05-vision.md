@@ -1,12 +1,14 @@
 # 阶段五 · 多模态感知与上下文预算
 
-[返回总方案](README.md) · 设计阶段。依赖阶段二、四的可版本化环境。
+[返回总方案](README.md) · 目标设计，2026-12-18 修订。
+
+对应总览 B、E、H。浏览器可先于原生桌面接入。主 Agent 决定业务目标，CUR 独立选择模型并以单动作循环执行。下文中压缩策略名称代表设计意图，按需采集，不维护实时页面副本。
 
 ## 输入协议
 
 Observation 包含 observation_id、observed_at、device_id、应用、窗口、目标版本、state_hash、elements_ref、screenshot_ref 和 changes。优先获取结构化控件和变化摘要。目标缺失时使用 OCR、局部截图，最后考虑整窗。截图标记窗口边界、像素比例和坐标原点。动作前重查目标，过期引用只能用于回溯。
 
-扩展 ModelCapabilities，声明 supports_tools、supports_structured_output、supports_vision、supports_multiple_images、supports_computer_use、max_image_pixels、max_context_tokens。文本模型负责规划和结构化动作。视觉请求先脱敏，再根据授权选本地或云端。缺少视觉能力时明确返回需要用户协助，禁止猜测坐标。
+扩展现有 ModelMetadata.capabilities，按端点实测图像、多帧、短视频、结构化输出和坐标约定。优先用元素引用，缺少可靠目标时停止。观察媒体默认仅在本机临时缓存，向模型发送前独立校验授权。用户要求的截图沿用 Workspace 发布流程。视频可用于判断时序，执行前须取得新观察。
 
 ## 统一压缩顺序
 

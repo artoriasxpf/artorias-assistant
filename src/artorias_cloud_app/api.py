@@ -49,6 +49,10 @@ def create_app():
         def cloud_home():
             return FileResponse(web / 'index.html')
 
+        @app.get('/automations')
+        def automation_page():
+            return FileResponse(web/'automations.html')
+
         @app.get('/bootstrap')
         def bootstrap():
             return JSONResponse({'deployment': 'cloud'}, headers={'Cache-Control': 'no-store'})

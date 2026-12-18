@@ -140,6 +140,10 @@ class DeviceWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, WorkspaceA
     def head(self, path):
         return digest(self._snapshot(path)[0])
 
+    def file_event_snapshot(self, directory, suffix):
+        from .file_events import snapshot
+        return snapshot(self.root, directory, suffix)
+
     def files(self):
         return self.files_under('.')
 

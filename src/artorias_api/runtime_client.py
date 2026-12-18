@@ -9,6 +9,7 @@ from artorias_shared.workspace import ConnectorUnavailable
 class RuntimeCommandClient:
     def __init__(self, client: httpx.Client):
         self.client = client
+        self.automations = AutomationClient(self)
 
     def _request(self, method, path, **kwargs):
         try:
@@ -117,3 +118,33 @@ class RuntimeCommandClient:
     def resume_execution(self, sid, step_id, generation, additional_calls, request_key):
         return self._post(f'/sessions/{sid}/steps/{step_id}/resume',
                           {'generation': generation, 'additional_calls': additional_calls, 'request_key': request_key})
+
+
+class AutomationClient:
+    """Proxy the same automation port through the authenticated Runtime transport."""
+    def __init__(self, runtime):
+        self.runtime=runtime
+
+    def capabilities(self):
+        return self.runtime._request('GET','/event-intake/capabilities')
+
+    def accept_event(self,event):
+        return self.runtime._post('/event-intake/events',event.model_dump(mode='json'))
+
+    def event_receipt(self,eid):
+        return self.runtime._request('GET',f'/event-intake/events/{eid}')
+
+    def list(self):
+        return self.runtime._request('GET','/automations')
+
+    def create(self, rule):
+        return self.runtime._post('/automations',rule.model_dump(mode='json'))
+
+    def history(self,rid):
+        return self.runtime._request('GET',f'/automations/{rid}/events')
+
+    def set_enabled(self,rid,enabled):
+        return self.runtime._post(f'/automations/{rid}/enabled',{'enabled':enabled})
+
+    def fire(self,rid,key):
+        return self.runtime._post(f'/automations/{rid}/fire',{'request_key':key})

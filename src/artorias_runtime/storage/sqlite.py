@@ -111,17 +111,22 @@ class Store:
         from artorias_runtime.workspace.catalog import WorkspaceCatalog
         WorkspaceCatalog(self).current(s)
         with self.tx() as c:
-            old=c.execute('SELECT * FROM runs WHERE session=? AND request_key=?',(s,key)).fetchone()
-            if old:
-                if old['input']!=text:raise ValueError('幂等键对应不同输入')
-                return dict(old)
-            run,turn=uid(),uid()
-            c.execute('INSERT INTO runs(id,session,turn,status,input,request_key) VALUES(?,?,?,?,?,?)',(run,s,turn,'queued',text,key))
-            c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',(uid(),s,run,'user',text))
-            c.execute('INSERT INTO jobs(id,run,status) VALUES(?,?,?)',(uid(),run,'queued'))
-            c.execute('''INSERT INTO run_workspace_bindings(run,task,workspace_id,access)
-                      SELECT ?,'',workspace_id,access FROM session_workspaces WHERE session=?''',(run,s))
-            c.execute('INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',(s,run,'message.accepted',json.dumps({'text':text})))
+            return self.enqueue(c,s,text,key)
+
+    @staticmethod
+    def enqueue(c,s,text,key):
+        """Insert a normal ingress run inside the caller’s transaction."""
+        old=c.execute('SELECT * FROM runs WHERE session=? AND request_key=?',(s,key)).fetchone()
+        if old:
+            if old['input']!=text:raise ValueError('幂等键对应不同输入')
+            return dict(old)
+        run,turn=uid(),uid()
+        c.execute('INSERT INTO runs(id,session,turn,status,input,request_key) VALUES(?,?,?,?,?,?)',(run,s,turn,'queued',text,key))
+        c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',(uid(),s,run,'user',text))
+        c.execute('INSERT INTO jobs(id,run,status) VALUES(?,?,?)',(uid(),run,'queued'))
+        c.execute('''INSERT INTO run_workspace_bindings(run,task,workspace_id,access)
+                  SELECT ?,'',workspace_id,access FROM session_workspaces WHERE session=?''',(run,s))
+        c.execute('INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',(s,run,'message.accepted',json.dumps({'text':text})))
         return {'id':run,'turn':turn,'status':'queued'}
     def emit(self,s,run,kind,payload):
         with self.tx() as c:c.execute('INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',(s,run,kind,json.dumps(payload,ensure_ascii=False)))
@@ -129,6 +134,10 @@ class Store:
     def claim(self, owner=None, ttl=60):
         with self.tx() as c:
             from artorias_runtime.work.repository import claim
+            if not owner and getattr(self, 'local_dispatch_control', False) and c.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='local_runtime_control'").fetchone():
+                if c.execute('SELECT paused FROM local_runtime_control WHERE id=1').fetchone()[0]:
+                    return None
             if owner:
                 leases.recover_expired(c)
                 if c.execute("SELECT 1 FROM sqlite_master WHERE name='gateway_commands'").fetchone():
@@ -258,7 +267,7 @@ class Store:
                 if not resume:
                     event(c, run, 'run.interrupted', {'reason': '执行中断，请核对已有产物后继续。'})
 
-    def decide(self,rid,value,request_seq=None):
+    def decide(self,rid,value,request_seq=None,*,intake=None):
         allowed = ('approve', 'remember', 'reject')
         individual = isinstance(value, dict)
         if not individual and value not in allowed:
@@ -267,6 +276,9 @@ class Store:
             row=c.execute('SELECT session,status FROM runs WHERE id=?',(rid,)).fetchone()
             if not row:
                 raise ValueError('审批不存在')
+            if intake is not None:
+                owner = intake.actor()
+                intake.require_session(c,row['session'],owner)
             if request_seq is not None:
                 previous = c.execute(
                     """SELECT payload FROM events WHERE run=? AND kind='approval.decided'
@@ -342,8 +354,14 @@ class Store:
                           (rid, resume_value))
                 c.execute("UPDATE runs SET status='queued' WHERE id=?", (rid,))
                 c.execute("UPDATE jobs SET status='queued' WHERE run=?", (rid,))
-            c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'approval.decided',?)",
-                      (row['session'],rid,json.dumps(decision,ensure_ascii=False)))
+            receipt = c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'approval.decided',?) RETURNING seq",
+                      (row['session'],rid,json.dumps(decision,ensure_ascii=False))).fetchone()
+            if intake is not None:
+                key = str(request['seq']) if request else 'receipt:'+str(receipt[0])
+                eid,_ = intake.record(c,owner=owner,event_type='approval.decided',scope=rid,key=key,
+                                       payload={'decision':value,'request_seq':decision['request_seq']})
+                intake.target(c,eid,'run',rid)
+                intake.finish(c,eid,'run',rid,session=row['session'],run=rid)
 
     def bind_identity_mode(self, multi_user):
         """Keep a data directory tied to its authentication boundary across restarts."""

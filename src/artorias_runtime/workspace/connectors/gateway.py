@@ -44,6 +44,9 @@ class GatewayWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, Workspace
         return self._call('tree', directory, max_depth=max_depth, max_entries=max_entries,
                           include_hidden=include_hidden)
 
+    def file_event_snapshot(self, directory, suffix):
+        return self._call('file_event_snapshot',directory,suffix)
+
     def head(self, path: str) -> str | None:
         return self._call('head', path)
 

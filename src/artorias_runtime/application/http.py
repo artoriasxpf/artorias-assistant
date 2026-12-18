@@ -29,7 +29,7 @@ class Resume(BaseModel):
     additional_calls: int = Field(ge=0, le=1000)
 
 
-def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identities=None):
+def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identities=None, automations=None):
     async def authenticate(authorization: str = Header(default=''), x_artorias_user_authorization: str = Header(default='')):
         if not secrets.compare_digest(authorization.encode(), ('Bearer ' + token).encode()):
             raise HTTPException(401, 'Invalid service credential')
@@ -156,4 +156,7 @@ def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identit
     def resume(sid: str, step_id: str, body: Resume):
         return commands.resume_execution(sid, step_id, body.generation, body.additional_calls, body.request_key)
 
+    if automations is not None:
+        from artorias_runtime.automations.http import router
+        app.include_router(router(automations))
     return app

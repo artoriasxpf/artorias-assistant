@@ -80,6 +80,13 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
     memory = wire_memory(store, tasks)
     scheduler = Scheduler(store,tasks,leased=leased)
 
+    from artorias_runtime.automations.service import Automations
+    from artorias_runtime.automations.sources import WorkspaceFileSource
+    from artorias_runtime.event_intake.capabilities import deployment_profile
+    from artorias_runtime.event_intake.service import EventIntake
+    intake = EventIntake(store, deployment_profile("cloud", files=workspace_registry is not None),multi_user=multi_user)
+    automations = Automations(store,multi_user=multi_user,intake=intake,
+                              file_source=WorkspaceFileSource(workspace_registry) if workspace_registry is not None else None)
     index = tasks.repo.search.index
 
     async def maintain():
@@ -90,6 +97,7 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
                         store,ctx['session'],ctx['run'],ctx['task'],registry=workspace_registry,
                         step_key=ctx.get('step')))
                     async with asyncio.TaskGroup() as group:
+                        group.create_task(automations.loop())
                         if memory:
                             group.create_task(memory.relay())
                         if getattr(index, 'remote', False):
@@ -117,7 +125,8 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
                 index.client.close()
 
     from artorias_runtime.application.service import AssistantService
-    commands = AssistantService(store, scheduler, tasks.repo.search)
+    commands = AssistantService(store, scheduler, tasks.repo.search, event_intake=automations.intake)
+    commands.automations = automations
     return data, store, commands, lifespan, workspace_registry, tasks
 
 
@@ -138,10 +147,11 @@ def create_runtime_app(*, workspace_registry=None):
         def before_submit(_user_id, session):
             store.user_model_credentials.model(session)
 
+    automations = commands.automations
     if identities:
         from artorias_runtime.application.user_sessions import UserCommands
         commands = UserCommands(store, commands, registry=registry, before_submit=before_submit)
-    app = command_app(commands, runtime_token(), identities=identities, lifespan=lifespan)
+    app = command_app(commands, runtime_token(), identities=identities, lifespan=lifespan, automations=automations)
     from artorias_runtime.integrations.memory.summary_source import mount_source
     mount_source(app, store, tasks)
     return app

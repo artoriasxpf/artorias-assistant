@@ -358,4 +358,11 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
     def revoke(gid:str):
         with store.tx() as c:c.execute('DELETE FROM workspace_grants WHERE id=?',(gid,))
         return {'revoked':True}
+    if hasattr(commands,'automations'):
+        from artorias_runtime.automations.http import router
+        app.include_router(router(commands.automations,prefix='/api'))
+        if web_root is not None:
+            @app.get('/automations')
+            def automation_page():
+                return FileResponse(Path(web_root)/'automations.html')
     return app

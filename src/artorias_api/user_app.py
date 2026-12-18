@@ -158,5 +158,8 @@ def user_app(commands, identities, lifespan=None):
     @api.post('/api/sessions/{sid}/execution-steps/{step_id}/resume')
     def resume(sid: str, step_id: str, body: WorkResume):
         return commands.resume_execution(sid,step_id,body.generation,body.additional_calls,body.request_key)
+    if hasattr(commands,"automations"):
+        from artorias_runtime.automations.http import router
+        api.include_router(router(commands.automations,prefix="/api"))
     app.include_router(api)
     return app

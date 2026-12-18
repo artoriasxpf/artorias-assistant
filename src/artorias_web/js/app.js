@@ -1161,6 +1161,11 @@ let sessionStorageKey = 'artoriasSession';
 (async () => {
   setupInlineSelects();
   const settings = await bootstrap();
+  const automationsLink = document.getElementById('automationsSettings');
+  if (automationsLink) {
+    automationsLink.hidden = false;
+    automationsLink.onclick = () => window.location.assign('/automations');
+  }
   const chooseWorkspaceToPublish = setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
   const user = await setupAccount(chooseWorkspaceToPublish);
   if (isCloud()) sessionStorageKey = 'artoriasCloudSession:' + user.id;
