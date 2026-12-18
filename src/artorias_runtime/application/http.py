@@ -111,6 +111,10 @@ def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identit
         def review_evidence(sid: str, rid: str):
             return pack(commands.review_evidence(sid, rid))
 
+        @app.get('/sessions/{sid}/artifacts/{ref}')
+        def workspace_artifact(sid: str, ref: str):
+            return pack(commands.workspace_artifact(sid, ref))
+
         @app.get('/sessions/{sid}/executions/{eid}/artifacts/{aid}')
         def artifact(sid: str, eid: str, aid: str):
             return pack(commands.artifact(sid, eid, aid))

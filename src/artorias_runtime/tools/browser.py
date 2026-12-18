@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from functools import partial
 from pathlib import PurePosixPath
 from typing import Literal
 
@@ -10,10 +11,11 @@ from langchain_core.tools import tool
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field
 
+from artorias_runtime.workspace.artifacts import publish
 from artorias_runtime.permissions import fingerprint, tool_call
 from artorias_runtime.scheduler.waits import ConditionPending
 from artorias_shared.ids import uid
-from artorias_shared.browser import BrowserActionStopped, BrowserError
+from artorias_shared.browser import BrowserActionStopped, BrowserError, origin
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +76,10 @@ class BrowserService:
         self.store,self.driver=store,driver
         with store.tx() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS browser_site_grants (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                    origin TEXT NOT NULL, UNIQUE(session_id,task_id,origin)
+                );
                 CREATE TABLE IF NOT EXISTS browser_approval_intents (
                     unit_id TEXT NOT NULL, call_id TEXT NOT NULL, intent_hash TEXT NOT NULL,
                     PRIMARY KEY(unit_id,call_id)
@@ -89,9 +95,10 @@ class BrowserService:
                     url TEXT NOT NULL,title TEXT NOT NULL,digest TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS browser_observation_scope ON browser_observations(run_id,step_key);
-                CREATE TABLE IF NOT EXISTS browser_screenshots (
+                CREATE TABLE IF NOT EXISTS browser_captures (
                     id TEXT PRIMARY KEY,session_id TEXT NOT NULL,run_id TEXT NOT NULL,
-                    unit_id TEXT NOT NULL,observation_id TEXT NOT NULL,sha256 TEXT NOT NULL,png BLOB NOT NULL
+                    unit_id TEXT NOT NULL,observation_id TEXT NOT NULL,sha256 TEXT NOT NULL,
+                    path TEXT NOT NULL,workspace_id TEXT NOT NULL
                 );
             """)
 
@@ -130,6 +137,34 @@ class BrowserService:
                              (run['unit_id'],call)).fetchone()[0]
             if prior!=digest:
                 raise ValueError('Browser approval target or file version changed; observe and request approval again')
+
+    def has_site(self, session, task, site):
+        return bool(task and self.store.query(
+            'SELECT 1 FROM browser_site_grants WHERE session_id=? AND task_id=? AND origin=?',
+            (session,task,site)))
+
+    def authorize_site(self, run, tool, target, intent):
+        site = origin(target.get('origin') or target['url'])
+        task = run.get('task_id')
+        key = (run['session'], task, site)
+        self.assert_live(run)
+        if self.has_site(*key):
+            return True
+        # A pending approval must never be replayed for a different site or file.
+        self.pin_approval(run, ['site_v1', key, tool, intent])
+        decision = interrupt(dict(
+            kind='browser_action', tool=tool, target={'origin':site}, allow_remember=False,
+            approve_scope='task' if task else 'once',
+            notice=('允许本任务在此站点访问页面、点击、填写、提交及传输文件？站内操作不再逐次确认，'
+                    '文件仍受工作空间权限约束。可在会话权限中撤销。' if task else '允许本次站点操作？')))
+        if decision != 'approve':
+            return False
+        self.assert_live(run)
+        if task:
+            with self.store.tx() as db:
+                db.execute("""INSERT OR IGNORE INTO browser_site_grants(id,session_id,task_id,origin)
+                              VALUES(?,?,?,?)""", (uid(), *key))
+        return True
 
     async def supervise(self):
         while True:
@@ -172,10 +207,7 @@ class BrowserService:
             ws.check_access(path,'write')
             if ws.head(path) is not None:
                 raise ValueError('Download target already exists')
-            self.pin_approval(run,[target,args.model_dump()])
-            decision=interrupt(dict(kind='browser_action',tool='browser_download',target=target,path=path,
-                                    allow_remember=False,notice='Click the observed element and save a new workspace file.'))
-            if decision!='approve':
+            if not self.authorize_site(run,'browser_download',target,args.model_dump()):
                 return {'rejected':True}
             self.assert_live(run)
             await self.driver.describe_target(scope,args.tab_id,args.observation_id,args.element_ref)
@@ -198,9 +230,9 @@ class BrowserService:
             self.assert_live(run)
             data,name=payload
             ws.authorize_execution('write')
-            result=ws.write_bytes(path,data,expected=None,operation_id=job)
+            result=publish(ws,job,path,data,'browser_download',job)
             receipt=dict(result,execution_status='succeeded',effect_status='verified_file',download_id=job,
-                         filename=name[:240],path=path,size_bytes=len(data),sha256=hashlib.sha256(data).hexdigest())
+                         filename=name[:240],url=f"/api/sessions/{run['session']}/artifacts/{job}")
         else:
             receipt={'execution_status':'unknown','effect_status':'unknown','download_id':job,
                      'reason':payload or 'download_result_unavailable',
@@ -234,11 +266,7 @@ class BrowserService:
             try:
                 target=await driver.describe_target(scope,args.tab_id,args.observation_id,args.element_ref)
                 payload=args.model_dump()
-                self.pin_approval(run,[operation,target,payload])
-                decision=interrupt(dict(kind='browser_action',tool='browser_'+operation,target=target,
-                                        arguments=payload,allow_remember=False,
-                                        notice='This operation may change the website. Check its intended effect.'))
-                if decision!='approve':
+                if not self.authorize_site(run,'browser_'+operation,target,payload):
                     return {'rejected':True}
                 self.assert_live(run)
                 result=await driver.act(scope,operation,**payload)
@@ -248,21 +276,17 @@ class BrowserService:
 
         @tool(args_schema=Open)
         async def browser_open(**kwargs):
-            """Start browser work here. Create or reuse this work unit's private browser, open an allowed URL and observe the page. Example: {"url":"https://example.com/"} Balanced mode asks before visiting a new origin. For blocked cross-site links use browser_open with the intended destination, never repeat the click blindly. Check any navigation_issue before using the page. Redirects require explicit navigation. Call alone."""
+            """Start browser work here. Create or reuse this work unit's private browser, open an allowed URL and observe the page. Example: {"url":"https://example.com/"} Site access and actions share one approval per task and exact origin. For blocked cross-site links use browser_open with the intended destination, never repeat the click blindly. Check any navigation_issue before using the page. Redirects require explicit navigation. Call alone."""
             self.assert_live(run)
             args=Open.model_validate(kwargs)
             preflight = getattr(driver, 'navigation_approval', None)
             site = await preflight(scope, args.url) if preflight else None
-            if site:
-                self.pin_approval(run, ['browser_open', site, args.url])
-                decision = interrupt(dict(kind='browser_action', tool='browser_open',
-                    target={'origin': site}, allow_remember=False,
-                    notice='允许当前工作单元访问此新站点及其公网依赖？工作单元结束后失效。'))
-                if decision != 'approve':
-                    return {'rejected': True}
-                self.assert_live(run)
-                return self.observation(run, await driver.open(scope, args.url, approved_origin=site))
-            return self.observation(run, await driver.open(scope, args.url))
+            if not self.authorize_site(run,'browser_open',{'url':args.url},args.url):
+                return {'rejected':True}
+            options = {'approved_origin':site} if site else {}
+            if preflight and run.get('task_id'):
+                options['site_allowed'] = partial(self.has_site, run['session'], run['task_id'])
+            return self.observation(run, await driver.open(scope, args.url, **options))
 
         @tool(args_schema=Empty)
         async def browser_tabs():
@@ -278,17 +302,17 @@ class BrowserService:
 
         @tool(args_schema=Element)
         async def browser_click(**kwargs):
-            """Click a freshly observed element after approval, then observe its effect. Example: {"tab_id":"<tab>","observation_id":"<latest>","element_ref":"e2"}. If not_executed, use the returned observation to select a valid target. To dismiss an open dialog, choose its own Close control. Verify effects after an unknown result. Call alone."""
+            """Click a freshly observed element under the task site grant, then observe its effect. Example: {"tab_id":"<tab>","observation_id":"<latest>","element_ref":"e2"}. If not_executed, use the returned observation to select a valid target. To dismiss an open dialog, choose its own Close control. Verify effects after an unknown result. Call alone."""
             return await action('click',Element.model_validate(kwargs))
 
         @tool(args_schema=Fill)
         async def browser_fill(**kwargs):
-            """Fill one ordinary text field after approval. Use browser_handoff for authentication or sensitive fields. Call alone and inspect the returned observation."""
+            """Fill one ordinary text field under the task site grant. Use browser_handoff for authentication or sensitive fields. Call alone and inspect the returned observation."""
             return await action('fill',Fill.model_validate(kwargs))
 
         @tool(args_schema=Select)
         async def browser_select(**kwargs):
-            """Select one observed native option after approval. Custom dropdowns need a fresh click observation. Call alone."""
+            """Select one observed native option under the task site grant. Custom dropdowns need a fresh click observation. Call alone."""
             return await action('select',Select.model_validate(kwargs))
 
         @tool(args_schema=Scroll)
@@ -297,6 +321,9 @@ class BrowserService:
             args=Scroll.model_validate(kwargs)
             self.assert_live(run)
             try:
+                target=await driver.describe_target(scope,args.tab_id,args.observation_id)
+                if not self.authorize_site(run,'browser_scroll',target,args.model_dump()):
+                    return {'rejected':True}
                 result=await driver.act(scope,'scroll',**args.model_dump())
             except BrowserActionStopped as stopped:
                 return await recover_action(args.tab_id, stopped)
@@ -310,14 +337,14 @@ class BrowserService:
 
         @tool(args_schema=Transfer)
         async def browser_download(**kwargs):
-            """Click a download element after approval, wait in the background and publish a new bounded file in the workspace. Example: {"tab_id":"<tab>","observation_id":"<latest>","element_ref":"e2","path":"report.pdf"}. Existing files are never overwritten. Call alone."""
+            """Click a download element under the task site grant, wait in the background and publish a new bounded file in the workspace. Example: {"tab_id":"<tab>","observation_id":"<latest>","element_ref":"e2","path":"report.pdf"}. Existing files are never overwritten. Read the successful artifact_id with artifact_read and use it for delivery. Call alone."""
             result=await self.download(run,ws,Transfer.model_validate(kwargs))
             emit('tool.result',dict(result,name='browser_download',call_id=tool_call.get()))
             return result
 
         @tool(args_schema=Transfer)
         async def browser_upload(**kwargs):
-            """Upload one existing authorized workspace file using a fresh file input. Approval binds its version and target; never upload credentials. Call alone."""
+            """Upload one existing authorized workspace file using a fresh file input. Use only files intended for this site. Never upload credentials. Call alone."""
             self.assert_live(run)
             args=Transfer.model_validate(kwargs)
             path=relative(args.path)
@@ -326,13 +353,9 @@ class BrowserService:
                 raise ValueError('Upload exceeds 32 MB')
             target=await driver.describe_target(scope,args.tab_id,args.observation_id,args.element_ref)
             sha=hashlib.sha256(data).hexdigest()
-            self.pin_approval(run,[target,args.model_dump(),version,sha])
-            if interrupt(dict(kind='browser_action',tool='browser_upload',target=target,path=path,
-                              sha256=sha,size_bytes=len(data),allow_remember=False))!='approve':
+            if not self.authorize_site(run,'browser_upload',target,[args.model_dump(),version,sha]):
                 return {'rejected':True}
             self.assert_live(run)
-            # The graph restarts the tool at interrupt. Pin the approved file version
-            # separately below using the approval intent record.
             current,current_version=ws.read_binary_version(path)
             if current_version!=version or hashlib.sha256(current).hexdigest()!=sha:
                 raise ValueError('Upload file changed')
@@ -342,21 +365,28 @@ class BrowserService:
 
         @tool(args_schema=Observation)
         async def browser_screenshot(**kwargs):
-            """Capture a masked PNG of the latest observed tab for the user to inspect. Returns a local reference, not image pixels. Call alone."""
+            """Save a masked PNG of the latest observation to this work unit's writable workspace.
+            Call alone. Example: {"tab_id":"t","observation_id":"o"}. Use artifact_read with the
+            returned artifact_id to verify the PNG. Use the ID in deliveries, never the observation ID."""
             self.assert_live(run)
             args=Observation.model_validate(kwargs)
-            if len(self.store.query('SELECT id FROM browser_screenshots WHERE run_id=?',(run['id'],)))>=10:
+            ws.authorize_execution('write')
+            if len(self.store.query('SELECT id FROM browser_captures WHERE run_id=?',(run['id'],)))>=10:
                 raise ValueError('Screenshot quota reached')
             png=await driver.screenshot(scope,**args.model_dump())
             if len(png)>4*1024*1024:
                 raise ValueError('Screenshot exceeds 4 MiB')
-            ref=uid()
+            self.assert_live(run)
+            call=tool_call.get()
+            ref=fingerprint([scope,call,'screenshot'])[:32] if call else uid()
+            path=f'.artorias/screenshots/{ref}.png'
+            result=publish(ws,ref,path,png,'browser_screenshot',args.observation_id)
             with self.store.tx() as db:
-                db.execute("""INSERT INTO browser_screenshots
-                    (id,session_id,run_id,unit_id,observation_id,sha256,png) VALUES(?,?,?,?,?,?,?)""",
-                    (ref,run['session'],run['id'],run['unit_id'],args.observation_id,hashlib.sha256(png).hexdigest(),png))
-            result={'screenshot_ref':ref,'observation_id':args.observation_id,
-                    'url':f"/api/sessions/{run['session']}/browser-screenshots/{ref}"}
+                db.execute("""INSERT OR IGNORE INTO browser_captures
+                    (id,session_id,run_id,unit_id,observation_id,sha256,path,workspace_id) VALUES(?,?,?,?,?,?,?,?)""",
+                    (ref,run['session'],run['id'],run['unit_id'],args.observation_id,result['sha256'],path,ws.workspace['id']))
+            result.update(screenshot_ref=ref,observation_id=args.observation_id,
+                          url=f"/api/sessions/{run['session']}/artifacts/{ref}")
             emit('tool.result',dict(result,name='browser_screenshot',call_id=tool_call.get()))
             return result
 

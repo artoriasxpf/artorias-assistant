@@ -7,12 +7,13 @@ import re
 import secrets
 import shutil
 import tempfile
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit, urljoin
 
-from artorias_shared.browser import BrowserActionStopped, BrowserError
+from artorias_shared.browser import BrowserActionStopped, BrowserError, origin
 
 from .access_policy import Mode, check_public, classify, decide
 from .network_guard import TunnelGuard, check_proxy_target
@@ -54,19 +55,6 @@ ELEMENT = """e => {
  form_method:e.getAttribute('formmethod')||e.form?.method||'',name_attr:e.getAttribute('name')||'',
  position:[Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)], checked:!!e.checked, options:tag==='select'?Array.from(e.options).slice(0,30).map(o=>({label:o.label.slice(0,120),value:o.value.slice(0,120)})):[]};
 }"""
-
-
-def origin(url):
-    p = urlsplit(url)
-    if p.scheme not in ('http', 'https') or not p.hostname or p.username is not None or p.password is not None or '\\' in p.netloc:
-        raise ValueError('Only HTTP(S) URLs without credentials are allowed')
-    if p.scheme == 'http' and p.hostname not in ('localhost', '127.0.0.1', '::1'):
-        raise ValueError('Plain HTTP is only supported on loopback')
-    host = '['+p.hostname+']' if ':' in p.hostname else p.hostname
-    port = p.port
-    if port is not None and port != (443 if p.scheme == 'https' else 80):
-        host += ':'+str(port)
-    return p.scheme+'://'+host
 
 
 def wildcard_origin(value):
@@ -173,6 +161,7 @@ class Session:
     grants: set = field(default_factory=set)
     guard: TunnelGuard | None = None
     system_proxy: dict | None = None
+    site_allowed: Callable[[str], bool] | None = None
 
 
 class BrowserDriver:
@@ -317,6 +306,14 @@ class BrowserDriver:
                     navigation_issue(request, 'invalid_browser_url')
                     return await route.abort()
                 authorized = self.allows_origin(site) or site in session.grants
+                if kind == 'navigation' and session.site_allowed:
+                    # Recheck task grants for links, popups and already-open tabs.
+                    if not session.site_allowed(site):
+                        navigation_issue(request, 'navigation_approval_required; use browser_open for '+safe_url(request.url))
+                        return await route.abort()
+                    if self.mode == Mode.BALANCED:
+                        session.grants.add(site)
+                        authorized = True
                 trusted = False
                 if kind != 'navigation':
                     with suppress(Exception):
@@ -427,11 +424,13 @@ class BrowserDriver:
         if not tab or tab.page.is_closed():
             raise BrowserError('tab_unavailable; use browser_tabs to list current tab IDs')
         self.check(tab.page.url, tab.grants)
+        if session.site_allowed and not session.site_allowed(origin(tab.page.url)):
+            raise BrowserError('navigation_approval_required; use browser_open')
         if session.handoff:
             raise BrowserError('browser_handoff_active; wait for the user to resume')
         return tab
 
-    async def open(self, scope, url, *, approved_origin=None):
+    async def open(self, scope, url, *, approved_origin=None, site_allowed=None):
         pending = await self.navigation_approval(scope, url)
         if pending and approved_origin != pending:
             raise BrowserError('navigation_approval_required')
@@ -439,6 +438,8 @@ class BrowserDriver:
         async with session.lock:
             if session.handoff:
                 raise BrowserError('browser_handoff_active')
+            if site_allowed is not None:
+                session.site_allowed = site_allowed
             if pending:
                 session.grants.add(pending)
             self.check(url, session.grants)

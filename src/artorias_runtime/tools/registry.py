@@ -204,18 +204,20 @@ def build_tools(ws, emit, *, execution_service=None):
 
     @tool(args_schema=RunPythonArguments)
     async def run_python(**kwargs) -> dict:
-        """Run Python in a workspace sandbox after approval. Call alone in a work unit. Use for data processing or repeated computation. Example: {"code":"print(2+2)"}. A common error is passing both path and code."""
+        """Run Python in a workspace sandbox after approval. Call alone in a work unit. Use for data processing or repeated computation. Example: {"code":"print(2+2)"}. Do not pass both path and code. For deliverables use workspace_rw and artifact_paths, e.g. {"path":"report.py","mode":"workspace_rw","artifact_paths":["report.csv"]}. Check published and publication_errors."""
         return await run_bound(RunPythonArguments.model_validate(kwargs), 'run_python')
 
     @tool(args_schema=CommandArguments)
     async def run_command(**kwargs) -> dict:
-        """Run Bash in a supported workspace sandbox after approval. Call alone in a work unit. Use for project commands and pipes. Example: {"command":"pwd"}. A write command such as touch is blocked in workspace_ro."""
+        """Run Bash in a supported workspace sandbox after approval. Call alone in a work unit. Use for project commands and pipes. Example: {"command":"pwd"}. For file output use workspace_rw and artifact_paths, e.g. {"command":"pwd > dir.txt","mode":"workspace_rw","artifact_paths":["dir.txt"]}. Check published before delivery."""
         return await run_bound(CommandArguments.model_validate(kwargs), 'run_command')
 
     tools = [project_inventory, project_search, project_search_file, project_read_many,
              project_tree, project_list, project_read, project_write, project_edit,
              project_delete, project_move, project_mkdir, project_change_plan,
              project_change_apply, project_authorize, run_python]
+    from .artifacts import artifact_tool
+    tools.append(artifact_tool(ws))
     from .workspace_execution import runner_for
     if execution_service is not None:
         bound = runner_for(execution_service,ws)

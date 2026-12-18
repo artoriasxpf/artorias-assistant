@@ -277,6 +277,12 @@ class DeviceWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, WorkspaceA
             return None
         return FilesystemBlobStore(self.blobs,self._atomic).put(data).sha256
 
+    def change_content(self, change_id, version):
+        row = self.journal.committed(change_id, self.session, str(self.root))
+        if not row or not version or version not in (row["before_hash"], row["after_hash"]):
+            raise KeyError(change_id)
+        return self._blob(version)
+
     def _blob(self, h):
         if h is None:
             return None

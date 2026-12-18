@@ -187,6 +187,12 @@ def test_runtime_registration_and_observation_receipt(tmp_path):
                 break
             await scheduler.execute(job)
     asyncio.run(run())
+    import json
+    approval,=store.query("SELECT seq,payload FROM events WHERE kind='approval.requested'")
+    item,=json.loads(approval['payload'])['requests']
+    assert item['tool']=='browser_open' and item['approve_scope']=='task'
+    store.decide(rid,{item['request_id']:'approve'},approval['seq'])
+    asyncio.run(run())
     assert store.query('SELECT status FROM runs')[0]['status']=='completed',store.query("SELECT payload FROM events WHERE kind='run.failed'")
     receipt,=store.query('SELECT * FROM browser_observations')
     assert receipt['session_id']==sid and receipt['run_id']==rid
@@ -280,7 +286,7 @@ def test_browser_action_requires_runtime_approval(tmp_path,decision):
     rid=store.submit(store.session(),'click','req')['id']
     model=Model(disable_streaming=True,messages=iter([
         call('browser_open',{'url':'https://example.com/'},'open'),
-        call('browser_click',{'tab_id':'tab','observation_id':'obs','element_ref':'e1'},'click'),
+        *([call('browser_click',{'tab_id':'tab','observation_id':'obs','element_ref':'e1'},'click')] if decision=='approve' else []),
         finish_message('done')]))
     driver=Driver()
     service=BrowserService(store,driver)
@@ -354,7 +360,7 @@ def test_scheduler_parks_and_resumes_approved_download(tmp_path):
         await drive()
         approval,=store.query("SELECT seq,payload FROM events WHERE kind='approval.requested'")
         item,=json.loads(approval['payload'])['requests']
-        assert item['tool']=='browser_download' and driver.starts==0
+        assert item['tool']=='browser_open' and driver.starts==0
         store.decide(rid,{item['request_id']:'approve'},approval['seq'])
         await drive()
         assert driver.starts==1
@@ -370,3 +376,114 @@ def test_scheduler_parks_and_resumes_approved_download(tmp_path):
     assert receipt['effect_status']=='verified_file'
     assert receipt['size_bytes']==len(b'approved report')
     assert store.query('SELECT status FROM runs')[0]['status']=='completed'
+
+
+def test_task_site_grant_reuse_isolation_and_revocation(tmp_path, monkeypatch):
+    from artorias_runtime.permissions import Permissions, tool_call
+    from artorias_runtime.storage.sqlite import Store
+    from artorias_runtime.tools import browser
+
+    store = Store(tmp_path/'app.sqlite')
+    permissions = Permissions(store)
+    prompts = []
+    monkeypatch.setattr(browser.BrowserService, 'assert_live', lambda *_: None)
+    monkeypatch.setattr(browser, 'interrupt', lambda req: prompts.append(req) or 'approve')
+    run = dict(session='s', task_id='task', id='r', unit_id='u')
+    service = browser.BrowserService(store, None)
+
+    def check(i, context, url):
+        token = tool_call.set(str(i))
+        try:
+            assert service.authorize_site(context, 'browser_click', {'url':url}, {'element_ref':f'e{i}'})
+        finally:
+            tool_call.reset(token)
+
+    check(1, run, 'https://site.test/start')
+    service = browser.BrowserService(store, None)
+    other = dict(run, id='r2', unit_id='u2')
+    for i in range(2, 32):
+        check(i, other, f'https://site.test:443/{i}')
+    assert len(prompts) == 1
+    assert prompts[0]['approve_scope'] == 'task'
+    grant, = permissions.active_grants('s')
+    assert not permissions.revoke('other', grant['id'])['revoked']
+    assert permissions.revoke('s', grant['id'])['revoked']
+    assert not service.has_site('s','task','https://site.test')
+    check(32, other, 'https://site.test/path')
+    check(33, other, 'https://site.test:444/')
+    check(34, other, 'https://sub.site.test/')
+    check(35, dict(other,task_id='other'), 'https://site.test/')
+    check(36, dict(other,session='other'), 'https://site.test/')
+    assert len(prompts) == 6
+
+
+def test_real_site_grant_and_revoke(tmp_path, website, monkeypatch):
+    from artorias_runtime.permissions import Permissions, tool_call
+    from artorias_runtime.storage.sqlite import Store
+    from artorias_runtime.tools import browser as tools
+
+    url, other, hits = website
+    driver = browser(tmp_path, url)
+    driver.origins = set(driver.origins) | {other}
+    store = Store(tmp_path/'app.sqlite')
+    permissions = Permissions(store)
+    service = tools.BrowserService(store, driver)
+    monkeypatch.setattr(service, 'assert_live', lambda _: None)
+    prompts = []
+    monkeypatch.setattr(tools, 'interrupt', lambda req: prompts.append(req) or 'approve')
+    run = dict(session='s',task_id='task',task_step_id='step',id='r',unit_id='u')
+    actions = {t.name:t for t in service.tools(run, None, None)}
+
+    async def invoke(name, call_id, **args):
+        token = tool_call.set(call_id)
+        try:
+            return await actions[name].ainvoke(args)
+        finally:
+            tool_call.reset(token)
+
+    async def exercise():
+        try:
+            obs = await invoke('browser_open','open',url=url)
+            tab = obs['tab_id']
+            click = await invoke('browser_click','click',tab_id=tab,
+                                 observation_id=obs['observation_id'],element_ref='e1')
+            assert 'changed' in click['observation']['text']
+            assert len(prompts) == 1
+            scope = service.scope(run)
+            page = driver.sessions[scope].tabs[tab].page
+            from playwright.async_api import Error
+            with pytest.raises(Error):
+                await page.goto(other+'/unauthorized')
+            assert '/unauthorized' not in hits
+            obs = await invoke('browser_open','again',url=url)
+            assert len(prompts) == 1
+            grant, = permissions.active_grants('s')
+            assert permissions.revoke('s',grant['id'])['revoked']
+            with pytest.raises(BrowserError,match='approval_required'):
+                await driver.observe(scope,obs['tab_id'])
+            await invoke('browser_open','reapprove',url=url)
+            assert len(prompts) == 2
+        finally:
+            await driver.close()
+
+    asyncio.run(exercise())
+
+
+def test_completed_task_drops_site_grants(tmp_path):
+    from test_task_memory import review_run
+    from artorias_runtime.tasks.reviews import Decision, decide
+    from artorias_runtime.tools.browser import BrowserService
+
+    store, scheduler, run, _, _ = review_run(tmp_path)
+    service = BrowserService(store, None)
+    review, = store.query("""SELECT r.id,a.task_id,a.criterion_version,a.evidence_version
+        FROM task_review_requests r JOIN task_criterion_assessments a ON a.id=r.assessment_id
+        JOIN tasks t ON t.id=a.task_id WHERE t.goal='其他工作'""")
+    key = (run['session'],review['task_id'],'https://example.com')
+    with store.tx() as db:
+        db.execute("INSERT INTO browser_site_grants(id,session_id,task_id,origin) VALUES('g',?,?,?)",key)
+    assert service.has_site(*key)
+    decide(store, scheduler.runtime.repo.search, run['session'], review['id'],
+           Decision(decision='accept',decision_key='test',criterion_version=review['criterion_version'],
+                    evidence_version=review['evidence_version']))
+    assert not service.has_site(*key)

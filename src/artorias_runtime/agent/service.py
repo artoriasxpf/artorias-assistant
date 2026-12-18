@@ -146,7 +146,7 @@ class DeepAgentRuntime:
             def check_submission(submission):
                 step=self.store.query('SELECT * FROM task_steps WHERE run=? AND key=?',
                                       (run['id'],run['task_step_id']))[0]
-                resolve(self.store,run,step,submission)
+                resolve(self.store,run,step,submission,registry=getattr(ws,'registry',None))
 
             @tool(args_schema=FinishStep, return_direct=True, response_format="content_and_artifact")
             def finish_step(**kwargs):
@@ -155,7 +155,7 @@ class DeepAgentRuntime:
                 Report only work that satisfies this step's goal. Treat earlier deliveries as inputs
                 and leave other steps' work out of deliveries, milestones, and delivery_summary.
                 File delivery example: deliveries=[{"artifact_id":"<change_id>","role":"order_report"}].
-                Do not substitute a path or call ID. For a text-only delivery, omit deliveries.
+                Use artifact_read to inspect file IDs, including screenshot_ref and download_id. Do not substitute a path or call ID. For a text-only delivery, omit deliveries.
                 """
                 submission = FinishStep.model_validate(kwargs, strict=True)
                 check_submission(submission)
