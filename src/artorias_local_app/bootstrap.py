@@ -62,7 +62,8 @@ def create_engine(data, store, **kwargs):
         service.runners.setdefault(('device_fs',catalog.device_id),runner)
         service.runners.setdefault(('cloud_storage','cloud-default'),runner)
         kwargs['execution_service'] = service
-    if 'browser_service' not in kwargs and os.getenv('ARTORIAS_BROWSER_ENABLED') == '1':
+    cur_enabled = os.getenv('ARTORIAS_CUR_ENABLED') == '1'
+    if 'browser_service' not in kwargs and (os.getenv('ARTORIAS_BROWSER_ENABLED') == '1' or cur_enabled):
         from artorias_device.browser.driver import BrowserDriver
         from artorias_runtime.tools.browser import BrowserService
         origins = [item.strip() for item in os.getenv('ARTORIAS_BROWSER_ORIGINS','').split(',') if item.strip()]
@@ -71,6 +72,22 @@ def create_engine(data, store, **kwargs):
                                headless=os.getenv('ARTORIAS_BROWSER_HEADLESS','1')!='0',
                                executable_path=os.getenv('ARTORIAS_BROWSER_EXECUTABLE') or None)
         kwargs['browser_service'] = BrowserService(store,driver)
+    if cur_enabled and 'cur_service' not in kwargs:
+        from artorias_shared.cur.model import ModelConfig, OpenAICompatibleCurModel
+        from artorias_device.cur.queue import DeviceQueue
+        from artorias_device.cur.worker import CurWorker
+        from artorias_runtime.cur.service import CurService
+        from artorias_local_app.cur_browser import BrowserCurAuthorization, BrowserCurDriver
+        config = ModelConfig.from_env()
+        browser = kwargs['browser_service']
+        factory = kwargs['workspace_factory']
+        queue = DeviceQueue(Path(data)/'cur.sqlite')
+        auth = BrowserCurAuthorization(browser,factory,config)
+        service = CurService(store,queue,WorkspaceCatalog(store).device_id,auth,auth.live)
+        adapter = BrowserCurDriver(browser,factory,config.media_enabled)
+        adapter.live = service.live
+        service.worker = CurWorker(queue,OpenAICompatibleCurModel(config),adapter,service.live)
+        kwargs['cur_service'] = service
     return DeepAgentRuntime(Path(data), store, **kwargs)
 
 
@@ -83,6 +100,7 @@ def create_app(data=None, runtime_factory=None):
     registry = build_registry(store)
     execution_service = None
     browser_service = None
+    cur_service = None
     search_sync = None
     search_client = None
     if runtime_factory is None:
@@ -90,6 +108,7 @@ def create_app(data=None, runtime_factory=None):
         engine = create_engine(data, store)
         execution_service = engine.execution_service
         browser_service = engine.browser_service
+        cur_service = engine.cur_service
         runtime_factory = lambda data, store: TaskRuntime(data, store, engine=engine)
     runtime = runtime_factory(data, store)
     if hasattr(runtime, 'repo') and getattr(runtime.repo.search.index, 'remote', False):
@@ -117,18 +136,20 @@ def create_app(data=None, runtime_factory=None):
             automation_worker = asyncio.create_task(automations.loop())
             process_worker = asyncio.create_task(execution_service.supervise()) if execution_service else None
             browser_worker = asyncio.create_task(browser_service.supervise()) if browser_service else None
+            cur_bridge = asyncio.create_task(cur_service.loop()) if cur_service else None
+            cur_worker = asyncio.create_task(cur_service.worker.loop()) if cur_service else None
             sync_worker = asyncio.create_task(search_sync.run()) if search_sync else None
             memory_relay = asyncio.create_task(memory.relay()) if memory else None
             named = {'scheduler': worker, 'automations': automation_worker,
                      'processes': process_worker, 'browser': browser_worker,
-                     'search': sync_worker, 'memory': memory_relay}
+                     'search': sync_worker, 'memory': memory_relay, 'cur_bridge': cur_bridge, 'cur_device': cur_worker}
             app.state.resident_workers = {name: task for name, task in named.items() if task is not None}
             try:
                 cloud_device.restore()
                 yield
             finally:
                 await cloud_device.close()
-                workers = [task for task in (worker, automation_worker, memory_relay, sync_worker, process_worker, browser_worker) if task]
+                workers = [task for task in (worker, automation_worker, memory_relay, sync_worker, process_worker, browser_worker, cur_bridge, cur_worker) if task]
                 for task in workers:
                     task.cancel()
                 results = await asyncio.gather(*workers, return_exceptions=True)

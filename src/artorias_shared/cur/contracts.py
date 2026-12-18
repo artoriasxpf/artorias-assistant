@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 VERSION = 1
-ActionType = Literal['open','list_surfaces','observe','click','type_text','select','scroll','wait','close','download','upload']
+ActionType = Literal['open','list_surfaces','observe','click','type_text','select','scroll','wait','close','download','upload','capture']
 Mode = Literal['dom','hybrid','visual','temporal']
 
 
@@ -29,18 +29,19 @@ class DelegateRequest(Strict):
     goal: str = Field(min_length=1,max_length=4000,description='Required bounded business goal for this single surface. No arbitrary scripts.')
     success_criteria: list[Annotated[str,Field(min_length=1,max_length=500)]] = Field(min_length=1,max_length=8,description='Required observable success conditions.')
     allowed_actions: list[ActionType] = Field(default_factory=lambda:['open','list_surfaces','observe','scroll','wait'],
-        min_length=1,max_length=10,description='Allowed actions for this delegation; default read-only navigation and observation. Select only necessary actions.')
+        min_length=1,max_length=11,description='Allowed actions for this delegation; default read-only navigation and observation. Select only necessary actions.')
     upload_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Exact authorized workspace-relative existing upload files; empty disallows upload.')
     download_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Exact authorized workspace-relative new download paths; empty disallows download.')
+    capture_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Exact approved output paths for explicit screenshot publication.')
     @model_validator(mode='after')
     def check(self):
         if len(set(self.allowed_actions)) != len(self.allowed_actions):
             raise ValueError('Duplicate action')
-        for paths,action in ((self.upload_paths,'upload'),(self.download_paths,'download')):
+        for paths,action in ((self.upload_paths,'upload'),(self.download_paths,'download'),(self.capture_paths,'capture')):
             if bool(paths) != (action in self.allowed_actions):
                 raise ValueError(f'{action} requires exact file paths and action permission')
             for path in paths:
-                if path.startswith('/') or '\\' in path or '\x00' in path or '..' in path.split('/') or path in ('.',''):
+                if ':' in path or path.startswith('/') or '\\' in path or '\x00' in path or '..' in path.split('/') or path in ('.',''):
                     raise ValueError('Use workspace-relative file paths')
         return self
 
@@ -66,6 +67,8 @@ class Delegation(Strict):
     expires_at: int
     request: DelegateRequest
     limits: Limits = Field(default_factory=Limits)
+    upload_hashes: dict[str,str] = Field(default_factory=dict)
+    authorization_ref: str = ''
 
 
 class ElementTarget(Strict):
@@ -98,7 +101,7 @@ class Action(Strict):
                    'click':{'surface_id','observation_id','target'},'type_text':{'surface_id','observation_id','target','value'},
                    'select':{'surface_id','observation_id','target','value'},'scroll':{'surface_id','observation_id','amount'},
                    'wait':{'surface_id','value'},'close':{'surface_id'},
-                   'upload':{'surface_id','observation_id','target','path'},'download':{'surface_id','observation_id','target','path'}}[self.type]
+                   'capture':{'surface_id','observation_id','path'},'upload':{'surface_id','observation_id','target','path'},'download':{'surface_id','observation_id','target','path'}}[self.type]
         supplied = {k for k,v in self.model_dump().items() if k!='type' and v is not None}
         if not (allowed-{'mode'} <= supplied <= allowed):
             raise ValueError('Unexpected or missing action fields')
@@ -128,6 +131,7 @@ class Observation(Strict):
     text: str = ''
     elements: list[dict] = Field(default_factory=list,max_length=100)
     media_refs: list[str] = Field(default_factory=list,max_length=4)
+    media_timestamps_ms: list[int] = Field(default_factory=list,max_length=4)
 
 
 class Receipt(Strict):

@@ -1,0 +1,185 @@
+"""Local composition adapter: browser policies and workspace capabilities stay enforced."""
+import asyncio
+import hashlib
+import json
+import time
+from pathlib import PurePosixPath
+from langgraph.types import interrupt
+from artorias_runtime.workspace.artifacts import publish
+from artorias_runtime.permissions import fingerprint
+from artorias_shared.browser import origin,BrowserActionStopped
+from artorias_shared.ids import uid
+from artorias_shared.cur.contracts import BrowserSurface,Capabilities,Observation,Receipt,ElementTarget
+from artorias_device.cur.worker import Outcome
+
+def as_run(job):
+    return {'session':job.session_id,'id':job.run_id,'unit_id':job.unit_id,
+            'task_id':job.task_id,'task_step_id':job.step_key}
+
+class BrowserCurAuthorization:
+    def __init__(self,browser,workspace_factory,model_config):
+        self.browser,self.workspace_factory,self.config=browser,workspace_factory,model_config
+    def __call__(self,run,ws,request):
+        if not isinstance(request.surface,BrowserSurface):
+            raise ValueError('Local CUR supports browser only')
+        site=origin(request.surface.url)
+        if not run.get('task_id'):
+            raise ValueError('Browser delegation requires a business task')
+        hashes={}
+        for path in request.upload_paths:
+            data,_=ws.read_binary_version(path)
+            if len(data)>32_000_000:
+                raise ValueError('Upload exceeds 32 MB')
+            hashes[path]=hashlib.sha256(data).hexdigest()
+        for path in request.download_paths+request.capture_paths:
+            ws.authorize_execution('write')
+            ws.check_access(path,'write')
+            if ws.head(path) is not None: raise ValueError('Download destination exists')
+        target={'origin':site,'goal':request.goal,'allowed_actions':request.allowed_actions,
+                'upload_paths':request.upload_paths,'download_paths':request.download_paths,
+                'capture_paths':request.capture_paths,'media_enabled':self.config.media_enabled,'provider':self.config.base_url,'model':self.config.model}
+        self.browser.pin_approval(run,['cur-v1',request.model_dump(),ws.workspace['id'],hashes,target])
+        self.browser.assert_live(run)
+        decision=interrupt({'kind':'browser_action','tool':'delegate_computer_use','target':target,
+                            'allow_remember':False,'approve_scope':'task',
+                            'notice':'允许 CUR 执行此站点目标及所列动作？可见网页文本将发送到配置的模型服务；若已启用媒体，遮罩后的截图也将发送，仍可能含私密内容。文件仅限列出的路径；可撤销站点授权。'})
+        if decision!='approve':
+            return None
+        self.browser.assert_live(run)
+        with self.browser.store.tx() as db:
+            db.execute('INSERT OR IGNORE INTO browser_site_grants(id,session_id,task_id,origin) VALUES(?,?,?,?)',
+                       (uid(),run['session'],run['task_id'],site))
+            grant=db.execute('SELECT id FROM browser_site_grants WHERE session_id=? AND task_id=? AND origin=?',
+                             (run['session'],run['task_id'],site)).fetchone()[0]
+        return {'upload_hashes':hashes,'authorization_ref':self._ref(grant)}
+
+    def _ref(self,grant):
+        return fingerprint([grant,self.config.base_url,self.config.model,self.config.media_enabled])
+
+    def live(self,job):
+        rows=self.browser.store.query('SELECT id FROM browser_site_grants WHERE session_id=? AND task_id=? AND origin=?',
+                                      (job.session_id,job.task_id,origin(job.request.surface.url)))
+        if not rows or self._ref(rows[0]['id'])!=job.authorization_ref:
+            return False
+        try:
+            ws=self.workspace_factory(as_run(job))
+            return (ws.owner or 'local')==job.owner and ws.workspace['id']==job.workspace_id
+        except (ValueError,KeyError,PermissionError):
+            return False
+
+class BrowserCurDriver:
+    def __init__(self,browser,workspace_factory,media_enabled=False):
+        self.browser,self.driver,self.workspace_factory=browser,browser.driver,workspace_factory
+        self.media_enabled=media_enabled
+        self.capabilities=Capabilities(surfaces=['browser'],actions=['open','list_surfaces','observe','click','type_text','select','scroll','wait','close','download','upload','capture'],
+                                       modes=['dom','hybrid','temporal'] if media_enabled else ['dom'])
+        self.live=lambda _:False
+    def scope(self,job):
+        return (job.session_id,job.run_id,job.unit_id)
+    def ok(self,job):
+        return self.live(job) and int(time.time()*1000)<job.expires_at
+    async def close(self,job):
+        await self.driver.close_scope(self.scope(job))
+    async def execute(self,job,epoch,seq,action):
+        id=f'{job.delegation_id}-{seq}'
+        def rejected(reason):
+            return Outcome(Receipt(action_id=id,execution='not_executed',detail=reason))
+        if not self.ok(job): return rejected('Authorization expired or revoked')
+        scope=self.scope(job)
+        site=origin(job.request.surface.url)
+        def allowed(value):
+            return value==site and self.ok(job)
+        if action.type=='open' and origin(action.url)!=site:
+            return rejected('Cross-origin navigation is outside delegated scope')
+        if action.target and not isinstance(action.target,ElementTarget):
+            return rejected('Coordinate inputs disabled pending model grounding evaluation')
+        ref=action.target.element_ref if action.target else None
+        images=[]
+        timestamps=[]
+        artifacts=[]
+        try:
+            if action.type=='open':
+                pending=await self.driver.navigation_approval(scope,action.url)
+                if not self.ok(job): return rejected('Revoked before navigation')
+                output=await self.driver.open(scope,action.url,approved_origin=pending,site_allowed=allowed)
+            elif action.type=='observe':
+                output=await self.driver.observe(scope,action.surface_id)
+                if action.mode in ('hybrid','visual','temporal'):
+                    if not self.media_enabled: return rejected('Media disabled')
+                    if not self.ok(job): return rejected('Revoked before capture')
+                    images.append(await self.driver.screenshot(scope,action.surface_id,output['observation_id']))
+                    timestamps.append(int(time.time()*1000))
+                    if action.mode=='temporal':
+                        await asyncio.sleep(.3)
+                        if not self.ok(job): return rejected('Revoked before capture')
+                        output=await self.driver.observe(scope,action.surface_id)
+                        images.append(await self.driver.screenshot(scope,action.surface_id,output['observation_id']))
+                        timestamps.append(int(time.time()*1000))
+            elif action.type=='list_surfaces':
+                return Outcome(Receipt(action_id=id,execution='returned',detail=json.dumps(await self.driver.tabs(scope))))
+            elif action.type=='close':
+                await self.driver.close_tab(scope,action.surface_id)
+                return Outcome(Receipt(action_id=id,execution='returned',detail='Tab closed'))
+            elif action.type=='wait':
+                await asyncio.sleep(.25)
+                output=await self.driver.wait(scope,action.surface_id,action.value)
+            elif action.type in ('download','upload','capture'):
+                ws=self.workspace_factory(as_run(job))
+                ws.unit=job.unit_id
+                if (ws.owner or 'local')!=job.owner or ws.workspace['id']!=job.workspace_id:
+                    return rejected('Workspace binding changed')
+                if action.type=='upload':
+                    data,_=ws.read_binary_version(action.path)
+                    if len(data)>32_000_000 or hashlib.sha256(data).hexdigest()!=job.upload_hashes.get(action.path):
+                        return rejected('Upload file changed after approval')
+                    if not self.ok(job): return rejected('Revoked before upload')
+                    output=await self.driver.act(scope,'upload',action.surface_id,action.observation_id,ref,
+                                file={'name':PurePosixPath(action.path).name,'mimeType':'application/octet-stream','buffer':data})
+                elif action.type=='capture':
+                    ws.authorize_execution('write')
+                    ws.check_access(action.path,'write')
+                    if ws.head(action.path) is not None: return rejected('Capture destination exists')
+                    image=await self.driver.screenshot(scope,action.surface_id,action.observation_id)
+                    if len(image)>4*1024*1024 or not self.ok(job): return rejected('Capture exceeds limit or authorization revoked')
+                    result=publish(ws,id,action.path,image,'cur_screenshot',action.observation_id)
+                    artifacts.append(result['artifact_id'])
+                    output=await self.driver.observe(scope,action.surface_id)
+                else:
+                    ws.authorize_execution('write')
+                    ws.check_access(action.path,'write')
+                    if ws.head(action.path) is not None: return rejected('Download destination exists')
+                    if not self.ok(job): return rejected('Revoked before download')
+                    await self.driver.start_download(scope,id,action.surface_id,action.observation_id,ref)
+                    for _ in range(100):
+                        state,payload=self.driver.download_status(scope,id)
+                        if state!='running': break
+                        if not self.ok(job): break
+                        await asyncio.sleep(.2)
+                    if state!='succeeded' or not self.ok(job):
+                        return Outcome(Receipt(action_id=id,execution='unknown',effect='unknown'))
+                    data,name=payload
+                    ws.authorize_execution('write')
+                    ws.check_access(action.path,'write')
+                    result=publish(ws,id,action.path,data,'cur_download',id)
+                    artifacts.append(result['artifact_id'])
+                    self.driver.forget_download(scope,id)
+                    output=await self.driver.observe(scope,action.surface_id)
+            else:
+                if not self.ok(job): return rejected('Revoked before input')
+                output=await self.driver.act(scope,'fill' if action.type=='type_text' else action.type,
+                    action.surface_id,action.observation_id,ref,value=action.value,amount=action.amount)
+        except BrowserActionStopped as exc:
+            return Outcome(Receipt(action_id=id,execution='unknown' if exc.execution_status=='unknown' else 'not_executed',
+                                   effect='unknown' if exc.execution_status=='unknown' else 'pending',detail=exc.reason))
+        if output.get('execution_status')=='unknown' or output.get('navigation_issue'):
+            return Outcome(Receipt(action_id=id,execution='unknown',effect='unknown',artifact_ids=artifacts))
+        if not self.ok(job):
+            return Outcome(Receipt(action_id=id,execution='unknown',effect='unknown',artifact_ids=artifacts))
+        self.browser.observation(as_run(job),output)
+        obs=output.get('observation',output)
+        observed=Observation(observation_id=obs['observation_id'],surface_id=obs['tab_id'],epoch=epoch,
+            url=obs['url'],title=obs['title'],text=obs['text'],elements=obs['elements'],
+            media_refs=[hashlib.sha256(img).hexdigest() for img in images],media_timestamps_ms=timestamps)
+        return Outcome(Receipt(action_id=id,execution='returned',observation=observed,
+                       effect='verified' if artifacts else 'pending',artifact_ids=artifacts,
+                       detail='condition_met='+str(output['condition_met']) if 'condition_met' in output else ''),tuple(images))

@@ -12,6 +12,9 @@ class DeviceQueue:
                 id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
                 epoch INTEGER NOT NULL DEFAULT 0, decisions INTEGER NOT NULL DEFAULT 0,
                 actions INTEGER NOT NULL DEFAULT 0, media_bytes INTEGER NOT NULL DEFAULT 0, result TEXT);
+            CREATE TABLE IF NOT EXISTS cur_model_calls(
+                job TEXT NOT NULL, seq INTEGER NOT NULL, latency_ms INTEGER NOT NULL,
+                input_tokens INTEGER, output_tokens INTEGER, PRIMARY KEY(job,seq));
             CREATE TABLE IF NOT EXISTS cur_actions(
                 job TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
                 receipt TEXT, PRIMARY KEY(job,seq));
@@ -62,13 +65,20 @@ class DeviceQueue:
                 if row['decisions']>=job.limits.decisions or row['media_bytes']+media>job.limits.media_bytes:
                     raise ValueError('Decision or media budget exhausted')
                 db.execute('UPDATE cur_jobs SET decisions=decisions+1,media_bytes=media_bytes+? WHERE id=?',(media,job.delegation_id))
-                return None
+                return row['decisions']+1
             if row['actions']>=job.limits.actions:
                 raise ValueError('Action budget exhausted')
             seq=row['actions']+1
             db.execute('UPDATE cur_jobs SET actions=? WHERE id=?',(seq,job.delegation_id))
             db.execute("INSERT INTO cur_actions(job,seq,kind,status) VALUES(?,?,?,'executing')",(job.delegation_id,seq,action))
             return seq
+
+    def record_model(self,job,epoch,seq,reply):
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM cur_jobs WHERE id=? AND status='active' AND epoch=?",(job.delegation_id,epoch)).fetchone():
+                raise ValueError('Lost device lease')
+            db.execute('INSERT INTO cur_model_calls(job,seq,latency_ms,input_tokens,output_tokens) VALUES(?,?,?,?,?)',
+                       (job.delegation_id,seq,reply.latency_ms,reply.input_tokens,reply.output_tokens))
 
     def record(self,job,epoch,seq,receipt):
         with self.tx() as db:
@@ -85,6 +95,7 @@ class DeviceQueue:
                 self._finish(db,row,result)
 
     def _finish(self,db,row,result):
+        db.execute("UPDATE cur_actions SET status='unknown' WHERE job=? AND status='executing'",(row['id'],))
         result=result.model_copy(update={k:row[k] for k in ('decisions','actions','media_bytes')})
         db.execute("UPDATE cur_jobs SET status='terminal',result=? WHERE id=?",(result.model_dump_json(),row['id']))
 

@@ -57,7 +57,7 @@ class OpenAICompatibleCurModel:
             'goal':context.request.goal, 'success_criteria':context.request.success_criteria,
             'allowed_actions':context.request.allowed_actions,
             'surface':context.request.surface.model_dump(),
-            'upload_paths':context.request.upload_paths,'download_paths':context.request.download_paths,
+            'upload_paths':context.request.upload_paths,'download_paths':context.request.download_paths,'capture_paths':context.request.capture_paths,
             'capabilities':context.capabilities.model_dump(),
             'observation':context.observation.model_dump() if context.observation else None,
             'recent_receipts':[r.model_dump(exclude={'observation'}) for r in context.receipts[-4:]],

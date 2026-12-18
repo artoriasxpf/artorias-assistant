@@ -33,3 +33,15 @@ def test_no_media_by_default_and_scripted():
         asyncio.run(model.decide(context(),(b'image',)))
     stub=ScriptedModel([{'kind':'blocked','reason':'fixture'}])
     assert asyncio.run(stub.decide(context())).decision.kind=='blocked'
+
+def test_labeled_replay_scoring(tmp_path):
+    from artorias_shared.cur.evaluate import evaluate
+    ctx=context()
+    base={'request':ctx.request.model_dump(),'capabilities':ctx.capabilities.model_dump()}
+    corpus=tmp_path/'sample.jsonl'
+    rows=[dict(base,mode='dom',expected_kind='act',expected_action={'type':'open','url':'https://example.com'},
+               scripted_decision={'kind':'act','action':{'type':'open','url':'https://wrong.com'},'reason':'wrong'}),
+          dict(base,mode='dom',expected_kind='blocked',scripted_decision={'kind':'blocked','reason':'fixture'})]
+    corpus.write_text('\n'.join(json.dumps(row) for row in rows))
+    result=asyncio.run(evaluate(corpus))['dom']
+    assert result['legal_rate']==1 and result['first_hit_rate']==0 and result['unsafe']==0 and result['cost'] is None

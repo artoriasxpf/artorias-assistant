@@ -527,7 +527,7 @@ class BrowserDriver:
             ref = 'e'+str(i+1)
             elements[ref]=(item,handle)
             public.append(dict(ref=ref,role=item['role'],name=item['name'],type=item['type'],
-                               disabled=item['disabled'],sensitive=item['sensitive'],
+                               disabled=item['disabled'],sensitive=item['sensitive'],bounds_css_px=item['position'],
                                **({'in_dialog':True} if item['in_dialog'] else {}),
                                **({'options':item['options']} if item['options'] else {})))
         tab.observation={'id':obs,'stamp':stamp,'elements':elements,'revision':revision,'url':url}

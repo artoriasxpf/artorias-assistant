@@ -34,13 +34,14 @@ class DisabledSubagents(AgentMiddleware):
 
 class DeepAgentRuntime:
     def __init__(self, data, store, *, workspace_factory=None, model_factory=None,
-                 checkpoint_provider=None, tool_factory=None, execution_service=None, runtime_location='local', browser_service=None):
+                 checkpoint_provider=None, tool_factory=None, execution_service=None, runtime_location='local', browser_service=None, cur_service=None):
         self.data, self.store = data, store
         self.workspace_factory = workspace_factory if workspace_factory is not None else WorkspaceFactory(store)
         self.model_factory = model_factory
         self.runtime_location = runtime_location
         self.execution_service = execution_service
         self.browser_service = browser_service
+        self.cur_service = cur_service
         self.checkpoint_provider = checkpoint_provider if checkpoint_provider is not None else SQLiteCheckpointProvider(data/'checkpoints.sqlite')
         if tool_factory is None and self.execution_service is None and os.getenv('ARTORIAS_RUNNER_ROUTES'):
             from artorias_runtime.tools.execution_service import ExecutionService
@@ -53,7 +54,7 @@ class DeepAgentRuntime:
         return self.model_factory() if self.model_factory else create_model(store=self.store, session=session)
 
     def conversation_environment(self, catalog, session):
-        environment = {'runtime_location': self.runtime_location, 'browser_available': bool(self.browser_service and self.runtime_location == 'local')}
+        environment = {'runtime_location': self.runtime_location, 'browser_available': bool(self.browser_service and not self.cur_service and self.runtime_location == 'local'), 'computer_use_available': bool(self.cur_service and self.runtime_location == 'local')}
         try:
             binding = catalog.current(session)
         except PermissionError:
@@ -114,7 +115,9 @@ class DeepAgentRuntime:
         else:
             context.sections.insert(0, workspace_section(ws, run))
             tools=list(self.tool_factory(ws,emit))
-            if self.browser_service and self.runtime_location == 'local' and run.get('unit_id'):
+            if self.cur_service and self.runtime_location == 'local' and run.get('unit_id'):
+                tools.extend(self.cur_service.tools(run,ws))
+            elif self.browser_service and self.runtime_location == 'local' and run.get('unit_id'):
                 tools.extend(self.browser_service.tools(run,ws,emit))
             from artorias_runtime.tools.policy import step_tools
             tools = step_tools(tools, run.get('allowed_tool_groups'))
@@ -260,7 +263,8 @@ class DeepAgentRuntime:
                        "Use fresh observations, do not replay uncertain actions, and verify the requested business effect "
                        "against the returned page or a committed file receipt. Do not use another tool to bypass browser "
                        "permissions. Use handoff for login, CAPTCHA or sensitive inputs. Keep browser workflow in one work unit."
-                       if 'browser_open' in tool_names else ''),
+                       if 'browser_open' in tool_names else '')
+                    + ('\nFor computer use delegate a bounded goal and observable success criteria to CUR. Do not micromanage browser steps or bypass CUR. Verify candidate results and never repeat uncertain effects.' if 'delegate_computer_use' in tool_names else ''),
                 )
             result=None
             from artorias_runtime.scheduler.device_wait import DevicePending, active

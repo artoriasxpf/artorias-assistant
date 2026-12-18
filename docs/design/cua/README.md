@@ -326,3 +326,5 @@ python -m pytest -q -rs tests/test_cloud_isolation_leases.py tests/test_device_g
 - [连续执行与恢复](01-runtime.md) · [浏览器与站点授权](02-browser.md) · [常驻和自动化](03-resident.md)
 - [桌面接管](04-desktop.md) · [多模态上下文](05-vision.md) · [经历和记忆](06-memory.md)
 - [失效测试](07-reliability.md) · [Workspace 产物与交付](09-workspace-artifacts.md)
+
+本地 CUR A/B/D/E 首版的配置、实现边界与验收记录见 [本地 CUR 实现](10-local-cur-implementation.md)。
