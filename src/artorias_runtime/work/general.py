@@ -9,7 +9,7 @@ from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.tools import tool
 from langchain_core.messages import AIMessage, ToolMessage
 
-from artorias_runtime.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS, BROWSER_TOOLS, BROWSER_EFFECT_TOOLS
+from artorias_runtime.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS, BROWSER_TOOLS, BROWSER_EFFECT_TOOLS, CUR_TOOLS
 
 from artorias_runtime.tools.schemas.work import FinishWorkUnit, WorkProposal
 from artorias_runtime.agent.budget import ModelBudgetBoundary
@@ -105,11 +105,11 @@ class Execution(AgentMiddleware):
 
     async def awrap_tool_call(self, request, handler):
         name = request.tool_call['name']
-        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step', 'wait_for_retry'} or (self.guard and name in EXECUTION_TOOLS | BROWSER_TOOLS):
+        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step', 'wait_for_retry'} or name in CUR_TOOLS or (self.guard and name in EXECUTION_TOOLS | BROWSER_TOOLS):
             message = next((item for item in reversed(request.state['messages']) if isinstance(item, AIMessage)), None)
             if message and len(message.tool_calls) + len(message.invalid_tool_calls) > 1:
                 raise ValueError(f'{name} 必须单独调用，请先核对其他工具的结果')
-        effects = name in WRITE_TOOLS | EXECUTION_TOOLS | BROWSER_EFFECT_TOOLS
+        effects = name in WRITE_TOOLS | EXECUTION_TOOLS | BROWSER_EFFECT_TOOLS | CUR_TOOLS
         if not self.guard:
             if effects:
                 begin_side_effect(self.store, self.run)
@@ -122,7 +122,7 @@ class Execution(AgentMiddleware):
         try:
             self.guard.before(call)
             if effects:
-                journal.prepare(self.store, self.run, call, resumable=name in EXECUTION_TOOLS or name=='browser_download')
+                journal.prepare(self.store, self.run, call, resumable=name in EXECUTION_TOOLS | CUR_TOOLS or name=='browser_download')
                 begin_side_effect(self.store, self.run)
             try:
                 result = await handler(request)
@@ -141,7 +141,7 @@ class Execution(AgentMiddleware):
                 except (ValueError, TypeError):
                     receipt = {}
                 uncertain = getattr(result,'status',None) == 'error' or (
-                    isinstance(receipt, dict) and receipt.get('execution_status') == 'unknown')
+                    isinstance(receipt, dict) and (receipt.get('execution_status') == 'unknown' or receipt.get('status') == 'needs_reconciliation'))
                 journal.record(self.store, self.run, call,
                                'unknown' if uncertain else 'returned', str(content))
             self.guard.after(call, result)
