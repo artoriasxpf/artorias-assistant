@@ -108,7 +108,7 @@ class DraftStep(SchemaObject):
         description="Required. Input locations established in the conversation. Use [] if none are established.",
     )
     output_target: LocationIntent | None = Field(default=None, description="Known output location. Omit when unspecified.")
-    allowed_tool_groups: list[Literal["project_read", "project_write", "execution", "browser"]] | None = Field(
+    allowed_tool_groups: list[Literal["project_read", "project_write", "execution", "browser", "computer_use"]] | None = Field(
         default=None, description="Restrict the step to the listed tool groups. Omit to use the default policy. Use project_read for read-only work.",
     )
 

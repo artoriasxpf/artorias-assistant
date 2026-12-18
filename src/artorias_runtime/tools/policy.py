@@ -9,6 +9,7 @@ BROWSER_READ_TOOLS = frozenset({'browser_tabs','browser_observe','browser_wait'}
 BROWSER_EFFECT_TOOLS = frozenset({'browser_screenshot','browser_open','browser_click','browser_fill','browser_select',
                                   'browser_scroll','browser_download','browser_upload','browser_handoff','browser_close'})
 BROWSER_TOOLS = BROWSER_READ_TOOLS | BROWSER_EFFECT_TOOLS
+CUR_TOOLS = frozenset({"delegate_computer_use"})
 
 
 def step_tools(tools, groups):
@@ -24,6 +25,8 @@ def step_tools(tools, groups):
         allowed.update(EXECUTION_TOOLS)
     if 'browser' in groups:
         allowed.update(BROWSER_TOOLS)
-    if groups & {'browser','execution','project_write','project_read'}:
+    if groups & {'computer_use','browser'}:
+        allowed.update(CUR_TOOLS)
+    if groups & {'computer_use','browser','execution','project_write','project_read'}:
         allowed.add('artifact_read')
     return [item for item in tools if item.name in allowed]

@@ -27,7 +27,7 @@ def _add_unit(db, step_id, name, goal, groups=None):
     unit_id = uid()
     db.execute('INSERT INTO execution_units(id,step_id,name,goal,dependencies) VALUES(?,?,?,?,?)',
                (unit_id, step_id, name, goal, '[]'))
-    exclusive = bool(set(groups or ()) & {'project_write', 'execution', 'browser'})
+    exclusive = bool(set(groups or ()) & {'project_write', 'execution', 'browser', 'computer_use'})
     db.execute('INSERT INTO unit_jobs(unit_id,tool_groups,exclusive) VALUES(?,?,?)',
                (unit_id, json.dumps(groups), exclusive))
     return unit_id
