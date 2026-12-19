@@ -105,6 +105,12 @@ def claim(db):
     if row['repair_pending']:
         saved = db.execute('SELECT state FROM unit_submission_repair WHERE unit_id=?', (row['unit_id'],)).fetchone()
         result['repair_state'] = json.loads(saved[0]) if saved else {}
+    plan = db.execute('SELECT proposal FROM execution_plans WHERE step_id=?',(row['step_id'],)).fetchone()
+    if plan:
+        name = db.execute('SELECT name FROM execution_units WHERE id=?',(row['unit_id'],)).fetchone()[0]
+        spec = next((item for item in json.loads(plan[0])['units'] if item['key']==name), None)
+        if spec and spec.get('executor_type')=='computer_use':
+            result['computer_unit'] = spec
     result['attempt_id'] = attempt
     result['decision'] = json.loads(row['decision']) if row['decision'] else None
     result['unit_tool_groups'] = json.loads(row['tool_groups'])
@@ -172,6 +178,30 @@ def finish(db, run, action, payload=None):
         install(db, run['step_id'], unit['id'], WorkProposal.model_validate(payload))
         resume = 0
         progress = ('work.plan.created', {'units': [item['key'] for item in payload['units']]})
+    elif action == 'add_cur_dependency':
+        from .models import WorkProposal
+        # Install the child and the parent edge in the same transaction as parking.
+        spec, = WorkProposal.model_validate(payload).units
+        if unit['name']=='root' or spec.executor_type!='computer_use' or spec.depends_on:
+            raise ValueError('Invalid CUR dependency')
+        plan=json.loads(db.execute('SELECT proposal FROM execution_plans WHERE step_id=?',(run['step_id'],)).fetchone()[0])
+        parent=next(item for item in plan['units'] if item['key']==unit['name'])
+        names=json.loads(unit['dependencies'])
+        if any(item['key'] in names and item.get('executor_type')=='computer_use' for item in plan['units']):
+            raise ValueError('This unit already has a CUR dependency')
+        spec.key='cur_'+unit['id'][:32]
+        spec.depends_on=names.copy()
+        parent['depends_on']=[*names,spec.key]
+        plan['units'].append(spec.model_dump())
+        WorkProposal.model_validate(plan)
+        child=_add_unit(db,run['step_id'],spec.key,spec.goal,spec.tool_groups)
+        units={r['name']:r['id'] for r in db.execute('SELECT id,name FROM execution_units WHERE step_id=?',(run['step_id'],)).fetchall()}
+        _dependencies(db,child,names,units)
+        db.execute('INSERT INTO unit_dependencies(unit_id,prerequisite_id) VALUES(?,?)',(unit['id'],child))
+        db.execute('UPDATE execution_units SET dependencies=? WHERE id=?',(json.dumps(parent['depends_on']),unit['id']))
+        db.execute('UPDATE execution_plans SET proposal=? WHERE step_id=?',(json.dumps(plan,ensure_ascii=False),run['step_id']))
+        resume=0
+        progress=('work.plan.created',{'units':[spec.key]})
     elif action == 'complete':
         state, resume = 'done', 0
         db.execute('UPDATE execution_units SET result=? WHERE id=?', (payload['result'], unit['id']))
@@ -181,6 +211,8 @@ def finish(db, run, action, payload=None):
         ) if payload.get(key)}
         if outcome != 'completed':
             details['outcome'] = outcome
+            if run.get('computer_unit') or payload.get('cur_blocked'):
+                details['cur_blocked'] = True
         if details:
             db.execute('INSERT INTO unit_result_details(unit_id,details) VALUES(?,?)',
                        (unit['id'], json.dumps(details, ensure_ascii=False)))

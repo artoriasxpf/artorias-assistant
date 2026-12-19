@@ -3,11 +3,29 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from artorias_shared.browser import origin
+from artorias_shared.cur.contracts import ComputerScope
 from .common import SchemaObject
 from .issues import field_issue
 
 
 class UnitSpec(SchemaObject):
+    executor_type: Literal['main_agent','computer_use'] = Field(default='main_agent',description='Optional executor. Use computer_use for one complete interactive UI goal. Default main_agent handles files, scripts, analysis, and synthesis.')
+    computer_use: ComputerScope | None = Field(default=None,description='Required only for computer_use. Provide the starting surface and exact file transfers. The unit goal and output define the outcome and success check.')
+
+    @model_validator(mode='after')
+    def executor_scope(self):
+        if self.executor_type == 'computer_use':
+            if self.computer_use is None or self.computer_use.surface.kind != 'browser':
+                raise ValueError('computer_use requires a browser surface')
+            origin(self.computer_use.surface.url)
+            if self.tool_groups is not None and self.tool_groups != ['computer_use']:
+                raise ValueError('Keep non-browser work in a separate main_agent unit')
+            self.tool_groups = ['computer_use']
+        elif self.computer_use is not None or 'computer_use' in (self.tool_groups or ()):
+            raise ValueError('Set executor_type=computer_use and provide computer_use.surface')
+        return self
+
     key: str = Field(min_length=1, max_length=64, description='Required unique key within this plan. root is reserved.')
     goal: str = Field(min_length=1, max_length=2000, description='Required independent goal. Specify known inputs, scope, and constraints.')
     output: str = Field(min_length=1, max_length=1000, description='Required verifiable result or artifact for downstream work.')
@@ -19,7 +37,7 @@ class UnitSpec(SchemaObject):
 
 class WorkProposal(SchemaObject):
     units: list[UnitSpec] = Field(
-        min_length=2, max_length=16, description='Required independent work units. Dependencies, not array order, determine scheduling.',
+        min_length=1, max_length=16, description='Required work units. A single unit is allowed for a computer-use workflow. Dependencies, not array order, determine scheduling.',
     )
     combine: str = Field(
         min_length=1, max_length=2000, description='Required root synthesis goal. Describe how to use child results, resolve conflicts or gaps, and deliver the final result.',
@@ -27,6 +45,8 @@ class WorkProposal(SchemaObject):
 
     @model_validator(mode="after")
     def validate_dependencies(self):
+        if len(self.units)==1 and self.units[0].executor_type!='computer_use':
+            raise ValueError('Only computer_use may be a single child')
         graph = {unit.key: unit.depends_on for unit in self.units}
         errors = []
         seen = set()

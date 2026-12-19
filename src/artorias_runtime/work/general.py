@@ -180,11 +180,22 @@ class Execution(AgentMiddleware):
         @tool(args_schema=WorkProposal, description=(
             'Submit a work plan for the current root unit. Explore until the input scope is known. '
             'Call on its own when splitting permits independent delivery or retries. '
-            'Keep simple sequential work in one unit.'
+            'Keep simple sequential work in one unit. When CUR is available delegate one whole UI workflow, '
+            'including its verification, as a computer_use unit. Example: '
+            '{"units":[{"key":"inspect","executor_type":"computer_use","goal":"Inspect the visible title",'
+            '"output":"Observed title","computer_use":{"surface":{"kind":"browser","url":"https://example.com/"}}}],'
+            '"combine":"Report the observed title"}. Do not split navigation and clicks into units.'
         ))
         def propose_work_plan(**kwargs):
             proposal = WorkProposal.model_validate(kwargs, strict=True)
-            save_submission(self.store, self.run, 'plan', proposal.model_dump())
+            if any(u.executor_type=='computer_use' for u in proposal.units) and not self.run.get('cur_planning'):
+                raise ValueError('Computer use unavailable for this step')
+            if self.unit['name'] != 'root':
+                if len(proposal.units)!=1 or proposal.units[0].executor_type!='computer_use':
+                    raise ValueError('A child may request only one newly discovered computer_use dependency.')
+                save_submission(self.store,self.run,'add_cur_dependency',proposal.model_dump())
+            else:
+                save_submission(self.store, self.run, 'plan', proposal.model_dump())
             return '工作计划已保存'
 
         @tool(args_schema=FinishWorkUnit)
@@ -196,5 +207,18 @@ class Execution(AgentMiddleware):
 
         controls = [read_work_unit_result] if self.results else []
         if self.unit['name'] != 'root':
+            if self.run.get('cur_planning'):
+                row=self.store.query('SELECT proposal FROM execution_plans WHERE step_id=?',(self.unit['step_id'],))
+                if row:
+                    specs=json.loads(row[0]['proposal'])['units']
+                    if len(specs)<16 and not any(s['key'] in self.results and s.get('executor_type')=='computer_use' for s in specs):
+                        propose_work_plan.description = (
+                            'Request one newly discovered browser dependency for this child, then resume from its result. '
+                            'Provide exactly one computer_use unit, with no depends_on. Use combine for the continuation goal. '
+                            'Do not repeat previously delegated actions. Example: '
+                            '{"units":[{"key":"read","executor_type":"computer_use","goal":"Find the title",'
+                            '"output":"Page title","computer_use":{"surface":{"kind":"browser","url":"https://example.com/"}}}],'
+                            '"combine":"Continue with the title"}')
+                        controls.append(propose_work_plan)
             return [*controls, finish_work_unit]
         return [propose_work_plan] if self.can_propose() else controls

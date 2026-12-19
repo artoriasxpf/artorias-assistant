@@ -70,6 +70,7 @@ def test_invalid_worker_decision_records_safe_diagnostic(tmp_path):
     driver.close = close
     queue = DeviceQueue(tmp_path / 'cur.sqlite')
     delegation = job()
+    delegation.limits.decisions=2
     queue.submit(delegation)
     def invalid_retry(context):
         assert 'action: Field required' in context.correction
@@ -188,12 +189,15 @@ def test_browser_error_reaches_result_with_correct_execution_state(tmp_path, kin
     action = dict(type='observe', surface_id='tab') if kind == 'observe' else dict(type='open', url='https://example.com')
     q = DeviceQueue(tmp_path/'cur.sqlite')
     q.submit(job())
-    asyncio.run(CurWorker(q, ScriptedModel([dict(kind='act', reason='test', action=action)]),
+    def reconsider(context):
+        assert context.recovery['error_type']=='browser_session_not_created'
+        return dict(kind='blocked',reason=reason)
+    asyncio.run(CurWorker(q, ScriptedModel([dict(kind='act', reason='test', action=action), reconsider]),
                          adapter, adapter.live).execute(*q.claim()))
     terminal, events = q.snapshot('d', 0)
     result = CurResult.model_validate_json(terminal)
     assert (result.status, result.reason) == (status, reason)
-    receipt = json.loads(events[-1]['payload'])
+    receipt = json.loads(next(e['payload'] for e in events if e['kind']=='cur.action.finished'))
     assert (receipt['status'], receipt['error']) == (execution, reason)
 
 

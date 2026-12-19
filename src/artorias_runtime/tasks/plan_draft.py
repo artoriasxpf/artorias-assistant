@@ -6,7 +6,7 @@ from pydantic import Field, field_validator
 
 from artorias_runtime.tools.schemas.common import SchemaObject, Text
 
-from .models import GroupedPlan, LocationIntent, Plan
+from .models import GroupedPlan, LocationIntent, Plan, WorkProposal
 
 
 class DraftVerification(SchemaObject):
@@ -99,6 +99,7 @@ class DraftStepSpec(SchemaObject):
 
 
 class DraftStep(SchemaObject):
+    work_proposal: WorkProposal | None = Field(default=None, description='Optional execution DAG. For known UI work include one computer_use unit per independent browser workflow and separate main_agent units for data processing. Omit for simple non-UI tasks.')
     key: Text = Field(description="Required. Unique step key across this plan, used in dependency references.")
     step_spec: DraftStepSpec = Field(description="Required. Goal, constraints, and acceptance conditions for this step.")
     depends_on: list[str] = Field(

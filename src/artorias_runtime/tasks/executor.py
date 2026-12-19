@@ -269,11 +269,31 @@ class TaskRuntime:
                              'unit_id': run['unit_id']})
         unit = self.store.query('SELECT name,dependencies FROM execution_units WHERE id=?', (run['unit_id'],))[0]
         if unit['name'] != 'root':
+            # A blocked UI prerequisite cannot authorize follow-up work. The root still
+            # receives the blocker and can report partial results from independent units.
+            dependencies = self.store.query('''SELECT p.name,x.details FROM unit_dependencies d
+                JOIN execution_units p ON p.id=d.prerequisite_id
+                JOIN unit_result_details x ON x.unit_id=p.id WHERE d.unit_id=?''', (run['unit_id'],))
+            for upstream in dependencies:
+                details = json.loads(upstream['details'])
+                if details.get('outcome') == 'blocked' and (run.get('computer_unit') or details.get('cur_blocked')):
+                    reason = f"Prerequisite {upstream['name']} was blocked. No action taken."
+                    return self._settle_unit(run, step, {'action':'complete','payload':{
+                        'outcome':'blocked', 'result':reason, 'blockers':[reason], 'cur_blocked':True}})
             groups = scoped['allowed_tool_groups']
+            scoped['can_request_cur_dependency'] = groups is None or 'computer_use' in groups
             requested = run['unit_tool_groups']
             if requested is None:
                 requested = ['project_read']
             scoped['allowed_tool_groups'] = [name for name in requested if groups is None or name in groups]
+        if run.get('computer_unit'):
+            service = getattr(self.engine,'cur_service',None)
+            if not service or self.engine.runtime_location!='local' or 'computer_use' not in scoped['allowed_tool_groups']:
+                raise ValueError('Computer use is unavailable or outside the step scope')
+            ws = self.engine.workspace_factory(scoped)
+            ws.unit = run['unit_id']
+            final = service.execute_unit(scoped, ws, run['computer_unit'])
+            return self._settle_unit(run, step, final)
         final = None
         async with aclosing(self.engine.execute(scoped)) as events:
             async for kind, payload in events:

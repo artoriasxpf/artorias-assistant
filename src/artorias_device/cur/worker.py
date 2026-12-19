@@ -1,37 +1,25 @@
-"""A dedicated CUR loop, separate from the general task scheduler."""
+"""One CUR job owns the decision loop, including repair and observation refresh."""
 import asyncio
+import json
 import time
 from dataclasses import dataclass
 from pydantic import ValidationError
-from .queue import CurBudgetExceeded
-from artorias_shared.cur.contracts import Action, Decision, CurResult, PointTarget, Receipt
-from artorias_shared.cur.model import DecisionContext
+from artorias_shared.cur.contracts import CurResult, PointTarget, Receipt
+from artorias_shared.cur.model import DecisionContext, InvalidModelOutput
 from artorias_shared.cur.history import History, ContextTooLarge
+from .queue import CurBudgetExceeded
+from .recovery import REFRESH, diagnostic, transient, backoff
+
 
 class CurDriverError(RuntimeError):
-    """A driver failure with a user-safe reason and an explicit execution outcome."""
+    """A driver failure with a safe reason and an explicit execution outcome."""
 
     def __init__(self, reason: str, *, outcome_unknown: bool = False):
         super().__init__(reason)
         self.outcome_unknown = outcome_unknown
 
 
-# These operations do not submit an input or publish an artifact.
 READ_ONLY_ACTIONS = frozenset({'observe', 'list_surfaces', 'wait'})
-
-
-def validation_issues(exc: ValidationError):
-    issues = []
-    for error in exc.errors(include_input=False, include_url=False, include_context=False)[:12]:
-        # Unknown keys originate in model output and may contain page or input text.
-        location = error['loc']
-        if error['type'] == 'extra_forbidden' and error.get('msg') == 'Extra inputs are not permitted':
-            known = Action.model_fields if location[:1] == ('action',) else Decision.model_fields
-            if location and location[-1] not in known:
-                location = (*location[:-1], '<unexpected field>')
-        path = '.'.join(map(str, location)) or 'decision'
-        issues.append({'path': path, 'message': error['msg'], 'type': error['type']})
-    return issues
 
 
 @dataclass
@@ -39,158 +27,289 @@ class Outcome:
     receipt: Receipt
     images: tuple[bytes,...] = ()
 
+
 class CurWorker:
     def __init__(self,queue,model,driver,live):
         self.queue,self.model,self.driver,self.live=queue,model,driver,live
 
     def valid(self,job):
-        return time.time()*1000<job.expires_at and self.live(job)
+        return (job.expires_at is None or time.time()*1000<job.expires_at) and self.live(job)
+
+    async def run_action(self,job,epoch,seq,action):
+        try:
+            outcome = await self.driver.execute(job,epoch,seq,action)
+            if not isinstance(outcome,Outcome) or not isinstance(outcome.receipt,Receipt):
+                raise ValueError('Malformed driver receipt')
+            return outcome
+        except Exception as exc:
+            if isinstance(exc, CurDriverError):
+                reason, unknown = str(exc), exc.outcome_unknown
+            else:
+                reason = f'Unexpected driver error while executing {action.type}.'
+                unknown = action.type not in READ_ONLY_ACTIONS
+                if not unknown and (transient(exc) or isinstance(exc,ValueError)):
+                    reason = 'browser_observation_failed'
+            return Outcome(Receipt(
+                action_id=f'{job.delegation_id}:{seq}',detail=reason,
+                execution='unknown' if unknown else 'not_executed',
+                effect='unknown' if unknown else 'pending'))
 
     async def execute(self,job,epoch):
-        latest=None
-        available_actions = job.request.available_actions(self.driver.capabilities.actions)
+        key=job.delegation_id
+        valid=lambda: self.valid(job)
+        available=job.request.available_actions(self.driver.capabilities.actions)
+        saved=self.queue.checkpoint(key)
+        progress=saved.get('progress',[])
+        evidence=saved.get('evidence',[])
+        artifacts=saved.get('artifacts',[])
         history=History()
-        correction=None
+        latest=None
         images=()
-        evidence=[]
-        artifacts=[]
-        result=None
+        correction=None
+        recovery=saved.get('recovery')
+        require_check=bool(saved.get('require_check'))
+        restored_pending=saved.get('pending_action_id')
+        verify_input=any(item['action_id']==restored_pending and item['type'] in
+                         ('click','type_text','select','upload','download','capture') for item in progress)
+        failures=0
+        unchanged=0
         pending=False
+        paused=False
+        result=None
+
+        def checkpoint():
+            return dict(progress=progress[-32:],evidence=evidence[-100:],artifacts=artifacts,
+                        pending_action_id=history.pending_id or (restored_pending if verify_input else None),
+                        recovery=recovery,require_check=require_check)
+
+        async def handoff_to_user(reason):
+            handoff=getattr(self.driver,'handoff',None)
+            interactive=bool(handoff and await handoff(job))
+            notice='请在专用浏览器中完成人工操作。' if interactive else '当前无法直接接管窗口，请先解决阻塞。'
+            pause('handoff',notice+reason+' 完成后允许继续，或拒绝以停止。')
+
+        def pause(reason,notice):
+            nonlocal paused
+            self.queue.pause(job,epoch,reason,notice,checkpoint())
+            paused=True
+
         try:
-            resume = getattr(self.driver, 'resume', None)
-            if resume is not None and self.valid(job):
-                latest = await resume(job, epoch)
+            resume=getattr(self.driver,'resume',None)
+            if resume and valid():
+                try:
+                    latest=await resume(job,epoch)
+                except CurDriverError as exc:
+                    if exc.outcome_unknown or str(exc).split(';')[0] not in REFRESH:
+                        raise
+                    self.queue.recovering(job,epoch,'resume_observation')
                 if latest:
                     evidence.append(latest.observation_id)
-            while self.valid(job):
-                decision_seq=self.queue.reserve(job,epoch,media=sum(map(len,images)))
+            if saved:
+                if latest and not require_check:
+                    recovery=None
+                correction=('Resuming this same job. Inspect fresh state and verify prior effects before proceeding. '
+                            'Old element references are invalid. Do not repeat a prior write.')
+                if not latest and job.request.surface.kind=='browser':
+                    correction+=' No live tab was restored. Reopen the approved starting page if needed.'
+                if require_check:
+                    correction+=' A prior effect is uncertain. Only inspect or wait, then report verified facts or a blocker. Never repeat that input.'
+                if saved.get('pending_action_id'):
+                    correction+=' Verify the last pending action from restored_progress.'
+            while valid():
+                number=self.queue.reserve(job,epoch,media=sum(map(len,images)))
+                if latest:
+                    verify_input=False
+                if require_check or verify_input:
+                    recovery=dict(recovery or {},read_only=True)
+                context=DecisionContext(job.request,self.driver.capabilities,latest,tuple(history.turns),
+                                        history.pending_id,correction,recovery,tuple(progress) if saved else (),
+                                        tuple(job.dependencies))
                 try:
-                    context=DecisionContext(job.request,self.driver.capabilities,latest,
-                                            tuple(history.turns),history.pending_id,correction)
                     reply=await self.model.decide(context,images)
-                    try:
-                        assessment = history.assess(reply.decision)
-                    except ValueError as exc:
-                        self.queue.model_failed(job,epoch,decision_seq,'InvalidAssessment',[],
-                                                issues=[{'path': 'assessment', 'message': str(exc)}])
-                        if correction:
-                            result=CurResult(status='blocked',reason=str(exc))
-                            break
-                        correction=f'{exc}. Provide a brief assessment of the pending action. No action was executed.'
-                        continue
-                    correction=None
-                except ValidationError as exc:
-                    issues = validation_issues(exc)
-                    types = sorted({error['type'] for error in exc.errors(include_input=False)})
-                    self.queue.model_failed(job, epoch, decision_seq, 'ValidationError', types, issues=issues)
-                    details = '; '.join(f"{issue['path']}: {issue['message']}" for issue in issues)
-                    if 'missing' in types and not correction:
-                        correction = f'Invalid decision: {details}. Return a corrected decision. No action was executed.'
-                        continue
-                    result = CurResult(status='failed', reason=f'Invalid CUR decision: {details}')
-                    break
+                except (ValidationError,InvalidModelOutput,json.JSONDecodeError) as exc:
+                    recovery=diagnostic(exc) if isinstance(exc,ValidationError) else dict(
+                        error_type='INVALID_DECISION',execution_status='not_executed',
+                        errors=[dict(path='decision',type='invalid_json',message='Return one JSON decision')])
+                    issues=recovery['errors']
+                    self.queue.model_failed(job,epoch,number,type(exc).__name__,
+                                            sorted({i['type'] for i in issues}),issues=issues)
+                    correction='; '.join(f"{i['path']}: {i['message']}" for i in issues)
+                    correction+='. Correct the decision. No action was executed.'
+                    failures+=1
+                    if failures>=3:
+                        correction+=' Choose a simpler valid action or a different strategy.'
+                    continue
                 except Exception as exc:
-                    self.queue.model_failed(job, epoch, decision_seq, type(exc).__name__, [])
-                    raise
-                self.queue.record_model(job,epoch,decision_seq,reply,assessment=assessment)
-                if not self.valid(job):
+                    self.queue.model_failed(job,epoch,number,type(exc).__name__,[])
+                    if not transient(exc):
+                        raise
+                    failures+=1
+                    self.queue.recovering(job,epoch,'provider_backoff')
+                    await backoff(failures,valid)
+                    continue
+                if not valid():
                     break
                 decision=reply.decision
+                action=decision.action
+                if decision.kind=='done' and saved and not latest:
+                    correction='Get a fresh observation after resuming before claiming success. If impossible, report blocked.'
+                    self.queue.model_failed(job,epoch,number,'MissingFreshEvidence',[],issues=[dict(path='kind',message=correction)])
+                    continue
+                if action:
+                    path=getattr(action,'path',None)
+                    if action.type not in available or (path is not None and path not in getattr(job.request,action.type+'_paths')):
+                        result=CurResult(status='blocked',reason='Action outside authorized scope')
+                        break
+                    obs_id=getattr(action,'observation_id',None)
+                    target=getattr(action,'target',None)
+                    issue=None
+                    if obs_id and (not latest or obs_id!=latest.observation_id or action.surface_id!=latest.surface_id):
+                        if not available or not set(available)&READ_ONLY_ACTIONS:
+                            result=CurResult(status='blocked',reason='Stale observation without observation capability')
+                            break
+                        issue='Use the latest surface and observation IDs or observe again.'
+                    elif isinstance(target,PointTarget) and (not self.driver.capabilities.coordinate_click or
+                            not images or not latest or not latest.media_refs):
+                        issue='Choose a current element or observe in an available visual mode before a point click.'
+                    elif getattr(action,'mode',None) and action.mode not in self.driver.capabilities.modes:
+                        issue='Choose an available observation mode.'
+                    elif recovery and recovery.get('read_only') and action.type not in READ_ONLY_ACTIONS:
+                        issue='Inspect current state before any other action.'
+                    if issue:
+                        self.queue.model_failed(job,epoch,number,'ActionPrecondition',[],issues=[dict(path='action',message=issue)])
+                        correction=issue+' No action was executed.'
+                        continue
+                try:
+                    assessment=history.assess(decision)
+                except ValueError as exc:
+                    self.queue.model_failed(job,epoch,number,'InvalidAssessment',[],
+                                            issues=[dict(path='assessment',message=str(exc))])
+                    correction=f'{exc}. Assess the pending action. No action was executed.'
+                    continue
+                self.queue.record_model(job,epoch,number,reply,assessment=assessment)
+                if assessment:
+                    for item in reversed(progress):
+                        if item['action_id']==assessment.action_id:
+                            item['assessment']=assessment.status
+                            item['conclusion']=assessment.conclusion
+                            break
+                correction=recovery=None
+                if decision.kind=='handoff' and job.dispatch!='execution_unit':
+                    result=CurResult(status='blocked',reason=decision.reason)
+                    break
+                if decision.kind=='handoff':
+                    await handoff_to_user(decision.reason)
+                    break
                 if decision.kind!='act':
                     result=CurResult(status='candidate_done' if decision.kind=='done' and evidence else 'blocked',
-                        reason=decision.reason if decision.kind!='done' or evidence else 'Completion lacks observation evidence',facts=decision.facts)
+                        reason=decision.reason if decision.kind!='done' or evidence else 'Completion lacks observation evidence',
+                        facts=decision.facts)
                     break
-                action=decision.action
-                if (action.type not in available_actions
-                    or (action.mode and action.mode not in self.driver.capabilities.modes)
-                    or (action.type=='upload' and action.path not in job.request.upload_paths)
-                    or (action.type=='download' and action.path not in job.request.download_paths)
-                    or (action.type=='capture' and action.path not in job.request.capture_paths)
-                    or (action.observation_id and (not latest or action.observation_id!=latest.observation_id or action.surface_id!=latest.surface_id))):
-                    result=CurResult(status='blocked',reason='Action outside delegation capability or stale observation')
-                    break
-                if isinstance(action.target, PointTarget) and (
-                    not self.driver.capabilities.coordinate_click or not images
-                    or not latest or not latest.media_refs
-                ):
-                    result = CurResult(status='blocked', reason=(
-                        'Point clicks require driver coordinate support and a current viewport screenshot. '
-                        'Observe in hybrid mode before using a point target.'
-                    ))
-                    break
-                target_ref = getattr(action.target, 'element_ref', None)
-                summary = {
-                    key: value for key, value in
-                    (('element_ref', target_ref), ('mode', action.mode), ('amount', action.amount))
-                    if value is not None
-                }
+                summary={k:v for k,v in (('element_ref',getattr(target,'element_ref',None)),
+                        ('mode',getattr(action,'mode',None)),('amount',getattr(action,'amount',None))) if v is not None}
                 if action.type=='wait':
-                    summary['duration_ms']=action.duration_ms or 250
-                    summary['waiting_for']=history.pending_id
+                    summary.update(duration_ms=action.duration_ms or 250, waiting_for=history.pending_id)
                 seq=self.queue.reserve(job,epoch,action=action.type,summary=summary)
                 if action.type=='wait':
-                    # All drivers sample after the same bounded delay.
                     deadline=time.monotonic()+summary['duration_ms']/1000
-                    while self.valid(job) and (remaining:=deadline-time.monotonic())>0:
+                    while valid() and (remaining:=deadline-time.monotonic())>0:
                         await asyncio.sleep(min(.2,remaining))
-                if not self.valid(job):
-                    self.queue.record(job,epoch,seq,Receipt(action_id=f'{job.delegation_id}:{seq}',execution='not_executed'))
+                if not valid():
+                    self.queue.record(job,epoch,seq,Receipt(action_id=f'{key}:{seq}',execution='not_executed'))
                     break
                 pending=True
-                try:
-                    outcome=await self.driver.execute(job,epoch,seq,action)
-                except Exception as exc:
-                    if isinstance(exc, CurDriverError):
-                        reason, unknown = str(exc), exc.outcome_unknown
-                    else:
-                        reason = f'Unexpected driver error while executing {action.type}.'
-                        unknown = action.type not in READ_ONLY_ACTIONS
-                    outcome = Outcome(Receipt(
-                        action_id=f'{job.delegation_id}:{seq}', detail=reason,
-                        execution='unknown' if unknown else 'not_executed',
-                        effect='unknown' if unknown else 'pending',
-                    ))
+                outcome=await self.run_action(job,epoch,seq,action)
                 receipt=outcome.receipt
-                self.queue.record(job,epoch,seq,receipt)
-                pending=False
                 artifacts.extend(receipt.artifact_ids)
+                if receipt.execution=='returned':
+                    current=receipt.observation
+                    if current and latest and (current.url,current.text,current.elements,current.media_refs)==(
+                            latest.url,latest.text,latest.elements,latest.media_refs):
+                        unchanged+=1
+                    else:
+                        unchanged=0
+                    if unchanged>=3:
+                        correction='No visible progress. Check whether the goal is already met, change observation mode or strategy. Do not repeat a write.'
+                    history.append(decision,receipt)
+                    latest=receipt.observation
+                    images=outcome.images
+                    if len(images)>4 or sum(map(len,images))>8_000_000:
+                        images=()
+                        correction='Image too large. Use the text observation or observe in DOM mode.'
+                    if latest:
+                        evidence.append(latest.observation_id)
+                    progress.append(dict(action_id=receipt.action_id,type=action.type,effect=receipt.effect,
+                                         intent=decision.reason[:160],
+                                         artifact_ids=receipt.artifact_ids))
+                    failures=0
+                self.queue.record(job,epoch,seq,receipt,checkpoint=checkpoint())
+                pending=False
                 if receipt.execution=='unknown':
-                    result=CurResult(status='needs_reconciliation',reason=receipt.detail or 'Driver input outcome unknown')
+                    pending=True
+                    # Never replay an uncertain input. Collect fresh evidence when possible.
+                    if 'observe' in available and valid() and getattr(action,'surface_id',None):
+                        from artorias_shared.cur.contracts import Observe
+                        inspect=Observe(type='observe',surface_id=action.surface_id)
+                        n=self.queue.reserve(job,epoch,action='observe')
+                        check=await self.run_action(job,epoch,n,inspect)
+                        self.queue.record(job,epoch,n,check.receipt)
+                        if check.receipt.observation:
+                            evidence.append(check.receipt.observation.observation_id)
+                    if job.dispatch=='execution_unit' and valid():
+                        require_check=True
+                        progress.append(dict(action_id=receipt.action_id,type=action.type,effect='unknown'))
+                        pause('reconcile','上一操作的效果无法确认。请核对实际页面，允许后 CUR 只读检查，拒绝则停止。')
+                    else:
+                        result=CurResult(status='needs_reconciliation',reason=receipt.detail or 'Driver input outcome unknown')
                     break
                 if receipt.execution=='not_executed':
-                    result=CurResult(status='blocked',reason=receipt.detail or 'Driver rejected action')
-                    break
-                history.append(decision,receipt)
-                latest=receipt.observation
-                images=outcome.images
-                if latest: evidence.append(latest.observation_id)
-            if result is None:
+                    code=receipt.detail.split(';')[0]
+                    if code=='sensitive_element' and job.dispatch=='execution_unit' and valid():
+                        await handoff_to_user('敏感字段需要本人填写。')
+                        break
+                    if code not in REFRESH or not valid():
+                        result=CurResult(status='blocked' if valid() else 'cancelled',
+                                         reason=receipt.detail or 'Action rejected')
+                        break
+                    latest=None
+                    images=()
+                    failures+=1
+                    recovery=dict(error_type=code,execution_status='not_executed',
+                                  surface_id=getattr(action,'surface_id',None))
+                    correction=('No input was dispatched. Obtain a fresh observation, inspect overlays or wait. '
+                                'If the session is gone, open the approved URL. Change strategy if stuck.')
+                    self.queue.recovering(job,epoch,code)
+                    if failures>1:
+                        await backoff(failures,valid)
+            if result is None and not paused:
                 result=CurResult(status='cancelled',reason='Delegation expired, revoked or cancelled')
         except asyncio.CancelledError:
-            # Keep durable executing state for startup reconciliation.
             raise
-        except (CurBudgetExceeded,ContextTooLarge) as exc:
+        except CurBudgetExceeded as exc:
+            if str(exc)=='CUR step budget reached' and job.dispatch=='execution_unit':
+                pause('budget',f'已用完本轮 {job.limits.decisions} 次 CUR 决策。允许继续同一任务并追加相同步数？')
+            else:
+                result=CurResult(status='needs_reconciliation' if pending else 'failed',reason=str(exc))
+        except ContextTooLarge as exc:
             result=CurResult(status='failed',reason=str(exc))
         except Exception as exc:
             result=CurResult(status='needs_reconciliation' if pending else 'failed',
-                             reason=str(exc) if isinstance(exc, CurDriverError) else 'Unexpected CUR error interrupted the delegation.')
+                             reason=str(exc) if isinstance(exc,CurDriverError) else 'Unexpected CUR error interrupted the delegation.')
         finally:
             try:
-                release = getattr(self.driver, 'release', None)
+                release=getattr(self.driver,'release',None)
                 if release is None:
                     await self.driver.close(job)
                 else:
-                    await release(job, retain=result is not None and result.status not in (
-                        'cancelled', 'needs_reconciliation',
-                    ) and not pending)
+                    await release(job,retain=paused or (result is not None and result.status not in
+                                  ('cancelled','needs_reconciliation') and not pending))
             except Exception as exc:
-                reason = str(exc) if isinstance(exc, CurDriverError) else 'Unexpected driver error during cleanup.'
-                prior = f'{result.reason} ' if result else ''
-                result=CurResult(status='needs_reconciliation',reason=f'{prior}Could not release driver scope: {reason}')
-            finally:
-                if result is not None:
-                    result=result.model_copy(update={'evidence_refs':list(dict.fromkeys(evidence)),'artifact_ids':list(dict.fromkeys(artifacts))})
-                    self.queue.finish(job.delegation_id,epoch,result)
+                reason=str(exc) if isinstance(exc,CurDriverError) else 'Unexpected driver error during cleanup.'
+                result=CurResult(status='needs_reconciliation',reason=f'Could not release driver scope: {reason}')
+            if result is not None:
+                result=result.model_copy(update={'evidence_refs':list(dict.fromkeys(evidence)),
+                                                 'artifact_ids':list(dict.fromkeys(artifacts))})
+                self.queue.finish(key,epoch,result)
 
     async def loop(self):
         self.queue.recover()

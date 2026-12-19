@@ -121,36 +121,16 @@ sequenceDiagram
 3. 已授权下载、长时转写和翻译由通用工具或 Runner 完成，等待期间释放 Worker。只有文件发布成功才产生交付 ID。大视频不能依赖现有浏览器小文件传输路径。
 4. 若要求桌面预览，再委派“用指定编辑器打开此版本字幕，核对首句并另存副本”。CUR 仅接收指定文件引用、目标窗口与允许的输出位置。主 Agent 检查 SRT 时间轴、原文件摘要、副本版本后结束。无预览需求则跳过桌面环节。
 
-同一 Work Unit 可先后委派，但同一界面同时只有一个写入者。浏览器句柄由 CUR 维护，主 Agent 不持有页面句柄或动作工具。跨单元只传业务 ID 和稳定链接，禁止复制 Cookie 或重用旧元素。
+每个 CUR Work Unit 对应一次持久委派，但同一界面同时只有一个写入者。浏览器句柄由 CUR 维护，主 Agent 不持有页面句柄或动作工具。跨单元只传业务 ID 和稳定链接，禁止复制 Cookie 或重用旧元素。
 
 ## 5. 委派、操作与恢复协议
 
 ### 5.1 主 Agent 可见的边界
 
-新增 `computer_use` 工具组，只在执行阶段按设备能力和 Work Plan 授权注册 `delegate_computer_use`。模型填写 goal、surface、success_criteria、资源引用与允许的业务操作；Runtime 根据当前上下文解析身份、授权、设备、工作区、时限和预算。禁止模型自填用户身份或提升范围。请求采用 Pydantic，英文说明遵循仓库 AGENTS.md。下例为 Runtime 补齐后的内部委派示例。
+本地实现详见 [10-local-cur-implementation.md](10-local-cur-implementation.md)。主 Agent 通过 work_proposal 指定执行单元，按任务目标划分连续工作流。主流程仅做调度、授权衔接和最终验收。新任务不注册 `delegate_computer_use`。以下为可直接放入 units 数组的单元。运行时填充身份、工作区、授权和预算。默认 256 次模型决策，额度耗尽可在原任务续跑。
 
 ```json
-{
-  "version": 1,
-  "delegation_id": "d7",
-  "authority": "cloud",
-  "owner_id": "u1",
-  "session_id": "s3",
-  "task_id": "t9",
-  "step_id": "st2",
-  "unit_id": "w4",
-  "call_id": "c5",
-  "device_id": "mac1",
-  "workspace_id": "ws2",
-  "surface": {"kind": "browser", "origin": "https://www.youtube.com"},
-  "goal": "在指定频道找最新一期 ZR1 修复视频",
-  "success_criteria": ["频道匹配", "返回视频 ID、链接、发布日期与排序依据"],
-  "allowed_actions": ["observe", "scroll", "open_link"],
-  "grant_ref": "g8",
-  "policy_version": 3,
-  "deadline": "2026-12-18T05:00:00Z",
-  "limits": {"decisions": 24, "actions": 20, "media_bytes": 16000000}
-}
+{"key":"find","executor_type":"computer_use","goal":"在指定频道找最新一期 ZR1 修复视频","output":"返回视频 ID、链接、发布日期和排序依据","computer_use":{"surface":{"kind":"browser","url":"https://www.youtube.com"}}}
 ```
 
 `CurPort` 提供 submit、status、cancel、resume。云端扩展版本化 `cur.submit/status/cancel/resume`，按设备握手协商协议、媒体、输入和驱动能力。老设备未声明则不投递。submit 的接收确认只说明已入队，终态另有结果回执。首版通过有界 status 长轮询复用设备等待，后续可接推送。
@@ -158,7 +138,7 @@ sequenceDiagram
 | 对象 | 最小字段与规则 |
 |---|---|
 | Observation | observation_id、surface_id、device_id、epoch、时间、有效期、源站或应用实例、目标指纹、可选 elements、媒体引用与坐标变换。仅当前观察可用于输入 |
-| Decision | act、observe、wait、done、handoff、blocked 六选一。act 仅含一个允许的动作和预期效果，目标为 element_ref 或 point 二选一。禁止数组、脚本、自由工具名 |
+| Decision | act、done、handoff、blocked 四选一。act 只含一个动作，observe 和 wait 也是动作。仅需要目标的动作可带 target。禁止数组、脚本、自由工具名 |
 | Action | 控制器分配 action_id、序号、delegation_id、observation_id、epoch、目标、参数摘要与截止时间。驱动从可信上下文取权限 |
 | Receipt | execution 为 not_executed、dispatched、returned 或 unknown。effect 为 pending、verified、no_effect、unexpected 或 unknown。附新观察和可核对对象 |
 | CurResult | status、progress、facts、evidence_refs、artifact_ids、pending_effects、usage、resume_reason。候选完成必须逐项映射 success_criteria 与证据 |
@@ -166,11 +146,11 @@ sequenceDiagram
 示例模型输出与回执，两个对象属于不同消息。
 
 ```json
-{"kind":"act","observation_id":"o8","action":{"type":"click","target":{"element_ref":"e12"}},"expected_effect":"视频详情出现目标视频 ID"}
+{"kind":"act","reason":"打开视频详情核对 ID","action":{"type":"click","surface_id":"tab1","observation_id":"o8","target":{"kind":"element","element_ref":"e12"}}}
 ```
 
 ```json
-{"action_id":"a9","execution":"returned","effect":"pending","observation_id":"o9","evidence_refs":[]}
+{"action_id":"a9","execution":"returned","effect":"pending","observation":{"observation_id":"o9","surface_id":"tab1","epoch":1,"url":"https://www.youtube.com/"}}
 ```
 
 模型下一轮同时判断上一步结果和下一步动作。可确定的 URL、文件版本、窗口身份、媒体时间推进由程序验证。仅有点击回执或模型声称成功时不能通过业务验收。对于只能视觉判断的结果，保存获准的局部证据并注明不确定性，达不到验收要求时交还主 Agent。
@@ -181,14 +161,14 @@ sequenceDiagram
 |---|---|---|
 | 主库 SQLite / PostgreSQL | 新增 cur_delegations，唯一键为主体、来源、unit_id、稳定 call_id；保存请求摘要、任务关联、设备、状态、revision、期限、预算与结果引用 | 重放同一调用沿用 delegation_id，参数摘要冲突拒绝。attempt 只做审计 |
 | 主库 | 本地持久发件箱或云端 gateway_commands，命令 ID 含委派、操作与版本；状态查询另带轮询序号 | 同一发送重试复用原 ID，状态查询不能一直读到旧回执 |
-| 设备 SQLite | cur_sessions 按来源、主体、委派去重；cur_actions 按委派与序号唯一，action_id 唯一，保存 prepared、executing、回执和效果 | 设备进程重启可查原动作；主库 action_journal 关联摘要，不记录键入原文 |
+| 设备 SQLite | cur_jobs 按委派去重，cur_checkpoints 保存恢复进度；cur_actions 按委派与序号唯一，action_id 唯一，保存 prepared、executing、回执和效果 | 设备进程重启可查原动作；主库 action_journal 关联摘要，不记录键入原文 |
 | 设备 | 输入资源键为 device_id 加 login_session，浏览器另按 scope 和 tab 互斥；持久递增 epoch | 新持有者接管后拒绝旧请求。Runtime Worker 租约不能代替输入租约 |
 
 1. **提交。** 在原单元事务中登记委派、等待关联和发送意图。不能跨库原子提交时，先提交发件箱，再由投递器发送。挂起后重查早到回执，唤醒按版本比较更新。空闲期间不占主 Worker。
 2. **执行。** 设备核对身份、授权交集、期限、余量和租约。先记 prepared，派发前落 executing。每个动作后持久化回执。短 UI 等待有界且可取消；长等待保存进度、释放输入、到期重新观察。旧输入尚未停止时禁止转租。
 3. **暂停。** waiting_user、waiting_device、waiting_resource 各有原因、期限和唤醒键。进入等待后停止产生动作。用户接管、锁屏、撤权、取消或租约失效使旧 epoch 失效。用户交还后重验授权、重取观察、核对未决操作。网络恢复本身不能替代用户交还。
 4. **断线。** 云端委派采用短期可续执行许可。断连被检测或许可到期后停止新输入。本地记录在途效果，重连先交换最后确认序号与取消版本。取消请求在设备确认前显示“取消中”，不承诺撤销已派发动作。迟到回执仅补审计，不能复活终态。
-5. **恢复。** pending/active 的原委派先查状态。已落 executing 却无回执的外部写入进入 needs_reconciliation，按远端对象 ID、文件摘要等只读核对。不能确认则人工处理，禁止重放提交。浏览器进程消失后只用稳定业务引用重建现场，必要时重新登录。
+5. **恢复。** pending/active 的原委派先查状态。已落 executing 却无回执的外部写入暂停并请求核对，旧版委派进入 needs_reconciliation，按远端对象 ID、文件摘要等只读核对。不能确认则人工处理，禁止重放提交。浏览器进程消失后只用稳定业务引用重建现场，必要时重新登录。
 6. **结束。** candidate_done、blocked、failed、cancelled 返回原图；主 Agent 核验后调用既有 finish_work_unit / finish_step 或调整计划。设备不写业务终态。重领不得重置费用、动作数或总期限。
 
 ### 5.3 常驻与主动任务
@@ -203,7 +183,7 @@ Main Agent 的事件监听、规则匹配、持久化与入队属于公共 Runti
 
 候选首发模型为 `qwen3.8-flash`。参考[阿里云模型说明](https://help.aliyun.com/zh/model-studio/qwen3-8-flash)和[视觉理解文档](https://help.aliyun.com/zh/model-studio/text-generation-model)。图片、视频理解和准确操作 GUI 分开验收。可替换模型实现 `CurModel.decide(context) -> Decision`，供应商协议转换集中在适配器中。
 
-按 owner、用途 cur、模型版本、端点记录支持的图像、多图、视频、结构化输出、最大像素、字节、时长、坐标约定及实测时间。缺省禁用未验证能力。上线前分别探测图文加单动作、多图排序、短视频时间判断、结构化参数与定位。若端点无法组合媒体和工具调用，尝试经测试的严格 JSON 方案；解析不通过时不操作，限次纠正后交还。供应商变更须重新检查外发授权。
+按 owner、用途 cur、模型版本、端点记录支持的图像、多图、视频、结构化输出、最大像素、字节、时长、坐标约定及实测时间。缺省禁用未验证能力。上线前分别探测图文加单动作、多图排序、短视频时间判断、结构化参数与定位。若端点无法组合媒体和工具调用，尝试经测试的严格 JSON 方案；解析不通过时不操作，在同一 CUR 内修正并计入总步数。供应商变更须重新检查外发授权。
 
 | 场景 | 模型输入 | 行为 |
 |---|---|---|
@@ -219,7 +199,7 @@ Main Agent 的事件监听、规则匹配、持久化与入队属于公共 Runti
 
 每轮构造目标、约束、成功条件、授权后的可选动作、剩余预算、已验证进展、未决效果、最近动作与回执、最新观察。默认最近 4 步和当前 1 张图，需要对比才带前帧。旧截图不可定位。例子是页面仍显示“提交”时，历史中的未知提交决定必须先查订单。仅看当前截图可能造成重复操作。
 
-沿用六级压缩，先删旧媒体和可选经验，再折叠已验证的动作。权限、目标、未决效果和当前定位信息保留，超限时缩小观察范围或停止。外层一次工具调用之内单独扣减模型轮次、动作、视觉字节、时长和费用，取主任务剩余额度与委派上限的较小值。每次请求前预留，返回后用实际 usage 结算；超时按保守值保留。连续两轮相同动作无进展时强制换观察方式，第三次阻塞并交还。
+沿用六级压缩，先删旧媒体和可选经验，再折叠已验证的动作。权限、目标、未决效果和当前定位信息保留，超限时缩小观察范围或停止。每个新 CUR 单元只按模型决策请求计步，默认 256 次，请求前预留。动作、媒体字节和实际 usage 用于统计。连续三次观察无变化时提示更换策略。额度耗尽时暂停，获准后追加同等额度并恢复原单元。
 
 | 数据 | 保存与读取 |
 |---|---|

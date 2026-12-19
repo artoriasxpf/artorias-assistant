@@ -1,6 +1,7 @@
 """Device-owned durable serial queue. Interrupted inputs never replay automatically."""
 import json
 import sqlite3
+from uuid import uuid4
 from contextlib import contextmanager
 from artorias_shared.cur.contracts import Delegation, CurResult
 
@@ -17,6 +18,9 @@ class DeviceQueue:
                 id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
                 epoch INTEGER NOT NULL DEFAULT 0, decisions INTEGER NOT NULL DEFAULT 0,
                 actions INTEGER NOT NULL DEFAULT 0, media_bytes INTEGER NOT NULL DEFAULT 0, result TEXT);
+            CREATE TABLE IF NOT EXISTS cur_checkpoints(
+                job TEXT PRIMARY KEY, data TEXT NOT NULL DEFAULT '{}',
+                pause TEXT, extension INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS cur_progress(
                 seq INTEGER PRIMARY KEY, job TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS cur_progress_job_seq ON cur_progress(job,seq);
@@ -46,7 +50,8 @@ class DeviceQueue:
         payload=job.model_dump_json()
         with self.tx() as db:
             db.execute('INSERT OR IGNORE INTO cur_jobs(id,payload) VALUES(?,?)',(job.delegation_id,payload))
-            if db.execute('SELECT payload FROM cur_jobs WHERE id=?',(job.delegation_id,)).fetchone()[0]!=payload:
+            stored = db.execute('SELECT payload FROM cur_jobs WHERE id=?',(job.delegation_id,)).fetchone()[0]
+            if stored != payload and Delegation.model_validate_json(stored) != job:
                 raise ValueError('Delegation identity reused with changed payload')
 
     def get(self,id):
@@ -91,12 +96,15 @@ class DeviceQueue:
             if not row:
                 raise ValueError('Lost device lease')
             if action is None:
-                if row['decisions']>=job.limits.decisions or row['media_bytes']+media>job.limits.media_bytes:
+                extra=db.execute('SELECT extension FROM cur_checkpoints WHERE job=?',(job.delegation_id,)).fetchone()
+                if row['decisions'] >= job.limits.decisions + (extra[0] if extra else 0):
+                    raise CurBudgetExceeded('CUR step budget reached')
+                if job.limits.media_bytes is not None and row['media_bytes']+media>job.limits.media_bytes:
                     raise CurBudgetExceeded('CUR decision or media budget exhausted')
                 db.execute('UPDATE cur_jobs SET decisions=decisions+1,media_bytes=media_bytes+? WHERE id=?',(media,job.delegation_id))
                 self._progress(db, job.delegation_id, 'cur.model.started', decision=row['decisions']+1)
                 return row['decisions']+1
-            if row['actions']>=job.limits.actions:
+            if job.limits.actions is not None and row['actions']>=job.limits.actions:
                 raise CurBudgetExceeded(f'CUR action budget exhausted ({row["actions"]}/{job.limits.actions})')
             seq=row['actions']+1
             db.execute('UPDATE cur_jobs SET actions=? WHERE id=?',(seq,job.delegation_id))
@@ -118,7 +126,7 @@ class DeviceQueue:
                            input_tokens=reply.input_tokens, output_tokens=reply.output_tokens,
                            reason=reason if len(reason) <= 160 else reason[:159] + '…')
 
-    def record(self,job,epoch,seq,receipt):
+    def record(self,job,epoch,seq,receipt,*,checkpoint=None):
         with self.tx() as db:
             if not db.execute("SELECT 1 FROM cur_jobs WHERE id=? AND status='active' AND epoch=?",(job.delegation_id,epoch)).fetchone():
                 raise ValueError('Lost device lease')
@@ -126,6 +134,8 @@ class DeviceQueue:
             changed = db.execute("UPDATE cur_actions SET status=?,receipt=? WHERE job=? AND seq=? AND status='executing'",
                        (receipt.execution,receipt.model_dump_json(exclude={'observation','detail'}),job.delegation_id,seq))
             if changed.rowcount:
+                if checkpoint is not None:
+                    self._save(db,job.delegation_id,checkpoint)
                 action = db.execute('SELECT kind FROM cur_actions WHERE job=? AND seq=?',
                                     (job.delegation_id, seq)).fetchone()[0]
                 self._progress(db, job.delegation_id, 'cur.action.finished', action=action, step=seq,
@@ -149,7 +159,79 @@ class DeviceQueue:
         result=result.model_copy(update={k:row[k] for k in ('decisions','actions','media_bytes')})
         db.execute("UPDATE cur_jobs SET status='terminal',result=? WHERE id=?",(result.model_dump_json(),row['id']))
 
+    @staticmethod
+    def _save(db, job_id, data):
+        db.execute("""INSERT INTO cur_checkpoints(job,data) VALUES(?,?)
+                      ON CONFLICT(job) DO UPDATE SET data=excluded.data""",
+                   (job_id,json.dumps(data,ensure_ascii=False)))
+
+    def checkpoint(self, job_id):
+        with self.tx() as db:
+            row=db.execute('SELECT data FROM cur_checkpoints WHERE job=?',(job_id,)).fetchone()
+            return json.loads(row[0]) if row else {}
+
+    def paused(self, job_id):
+        with self.tx() as db:
+            row=db.execute("""SELECT pause FROM cur_checkpoints c JOIN cur_jobs j ON j.id=c.job
+                              WHERE c.job=? AND j.status='paused'""",(job_id,)).fetchone()
+            return json.loads(row[0]) if row and row[0] else None
+
+    def pause(self,job,epoch,reason,notice,data):
+        with self.tx() as db:
+            changed=db.execute("UPDATE cur_jobs SET status='paused' WHERE id=? AND epoch=? AND status='active'",
+                               (job.delegation_id,epoch))
+            if changed.rowcount:
+                self._save(db,job.delegation_id,data)
+                info=dict(reason=reason,notice=notice,request_id=uuid4().hex)
+                db.execute('UPDATE cur_checkpoints SET pause=? WHERE job=?',
+                           (json.dumps(info,ensure_ascii=False),job.delegation_id))
+                self._progress(db,job.delegation_id,'cur.paused',reason=reason)
+
+    def respond(self, job_id, request_id, approved):
+        with self.tx() as db:
+            row=db.execute("""SELECT j.*,c.pause FROM cur_jobs j JOIN cur_checkpoints c ON c.job=j.id
+                              WHERE j.id=? AND j.status='paused'""",(job_id,)).fetchone()
+            if not row or json.loads(row['pause'])['request_id']!=request_id:
+                raise ValueError('Stale CUR resume decision')
+            info=json.loads(row['pause'])
+            job=Delegation.model_validate_json(row['payload'])
+            if approved:
+                extension=job.limits.decisions if info['reason']=='budget' else 0
+                db.execute('UPDATE cur_checkpoints SET pause=NULL,extension=extension+? WHERE job=?',(extension,job_id))
+                db.execute("UPDATE cur_jobs SET status='queued' WHERE id=?",(job_id,))
+                self._progress(db,job_id,'cur.resumed',reason=info['reason'])
+            else:
+                self._finish(db,row,CurResult(status='cancelled',reason='User declined continuation'))
+
+    def recovering(self,job,epoch,code):
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM cur_jobs WHERE id=? AND epoch=? AND status='active'",
+                          (job.delegation_id,epoch)).fetchone():
+                self._progress(db,job.delegation_id,'cur.recovering',reason=code)
+
     def recover(self):
         with self.tx() as db:
             for row in db.execute("SELECT * FROM cur_jobs WHERE status='active'").fetchall():
-                self._finish(db,row,CurResult(status='needs_reconciliation',reason='Device restarted during active delegation; inspect prior effects before retrying.'))
+                uncertain=db.execute("""SELECT 1 FROM cur_actions WHERE job=? AND
+                    (status='unknown' OR (status='executing' AND kind NOT IN ('observe','wait','list_surfaces')))""",
+                    (row['id'],)).fetchone()
+                old=db.execute("SELECT 1 FROM cur_checkpoints WHERE job=?",(row['id'],)).fetchone()
+                if uncertain or (row['actions'] and not old):
+                    job=Delegation.model_validate_json(row['payload'])
+                    if job.dispatch=='execution_unit':
+                        cp=db.execute('SELECT data FROM cur_checkpoints WHERE job=?',(row['id'],)).fetchone()
+                        data=json.loads(cp[0]) if cp else {}
+                        data['require_check']=True
+                        self._save(db,row['id'],data)
+                        info=dict(reason='reconcile',notice='设备重启时存在未确认的操作。请核对实际结果，允许后仅进行只读检查。',request_id=uuid4().hex)
+                        db.execute("UPDATE cur_jobs SET status='paused' WHERE id=?",(row['id'],))
+                        db.execute("UPDATE cur_actions SET status='unknown' WHERE job=? AND status='executing'",(row['id'],))
+                        db.execute("UPDATE cur_checkpoints SET pause=? WHERE job=?",(json.dumps(info),row['id']))
+                        self._progress(db,row['id'],'cur.paused',reason='reconcile')
+                        continue
+                    self._finish(db,row,CurResult(status='needs_reconciliation',
+                        reason='Interrupted input or missing checkpoint. Verify effects before continuing.'))
+                    continue
+                db.execute("UPDATE cur_actions SET status='not_executed' WHERE job=? AND status='executing'",(row['id'],))
+                db.execute("UPDATE cur_jobs SET status='queued' WHERE id=?",(row['id'],))
+                self._progress(db,row['id'],'cur.recovering',reason='restart')

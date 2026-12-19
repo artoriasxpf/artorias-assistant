@@ -1,12 +1,17 @@
 """Main Agent durable outbox and local CUR port; no device loop in a tool call."""
 import asyncio
 import json
-import time
+import os
 from langchain_core.tools import tool
 from artorias_runtime.permissions import fingerprint,tool_call
 from artorias_runtime.scheduler.waits import ConditionPending
 from artorias_runtime.work.repository import owned,event
-from artorias_shared.cur.contracts import DelegateRequest,Delegation,CurResult
+from artorias_shared.cur.contracts import DelegateRequest,Delegation,CurResult,Limits
+
+class ApprovalNeeded(Exception):
+    def __init__(self, item):
+        self.item = item
+
 
 class CurService:
     def __init__(self,store,queue,device_id,authorize,live_authorization):
@@ -26,7 +31,46 @@ class CurService:
         return {'delegation_id': job.delegation_id, 'unit_id': job.unit_id,
                 'task_id': job.task_id, 'call_id': job.call_id}
 
-    def delegate(self,run,ws,request,call):
+    def legacy_call(self, run):
+        return bool(self.store.query("""SELECT 1 FROM action_journal
+            WHERE unit_id=? AND operation='delegate_computer_use' AND status IN ('waiting','started')""",
+            (run['unit_id'],)))
+
+    def execute_unit(self, run, ws, spec):
+        """Run only the deterministic dispatch/resume protocol; never start a Main model."""
+        call = 'unit-' + run['unit_id']
+        key = fingerprint([run['session'], run['unit_id'], call])
+        def ask(item, request_id=key):
+            choice = run.get('decision')
+            if isinstance(choice, dict):
+                choice = choice.get(request_id)
+            if choice in ('approve','reject'):
+                return choice
+            raise ApprovalNeeded(dict(item,request_id=request_id,key=item['kind']))
+
+        request = DelegateRequest(**spec['computer_use'],goal=spec['goal'],success_criteria=[spec['output']])
+        token = tool_call.set(call)
+        try:
+            paused = self.queue.paused(key)
+            if paused:
+                choice = ask(dict(kind='browser_handoff',tool='computer_use',allow_remember=False,
+                                  notice=paused['notice']), paused['request_id'])
+                self.queue.respond(key, paused['request_id'], choice == 'approve')
+            result = self.delegate(run,ws,request,call,ask=ask)
+        except ApprovalNeeded as pending:
+            return {'action':'approval','payload':{'task_id':run['task_id'],'requests':[pending.item]}}
+        except ConditionPending as wait:
+            return {'action':'condition_wait','payload':wait.wait}
+        finally:
+            tool_call.reset(token)
+        completed = result['status']=='candidate_done'
+        return {'action':'complete','payload':{
+            'outcome':'completed' if completed else 'blocked',
+            'result':json.dumps(result,ensure_ascii=False),
+            'evidence':[{'kind':'artifact','ref':ref} for ref in result['artifact_ids']],
+            'blockers':[] if completed else [result['reason']]}}
+
+    def delegate(self,run,ws,request,call,*,ask=None):
         if not call:
             raise ValueError('Missing CUR call ID')
         id=fingerprint([run['session'],run['unit_id'],call])
@@ -42,14 +86,22 @@ class CurService:
                     return CurResult.model_validate_json(row['result']).model_dump()
                 raise ConditionPending('cur',id)
             previous=db.execute('SELECT result FROM cur_delegations WHERE unit_id=?',(run['unit_id'],)).fetchall()
-            if any(item['result'] is None or json.loads(item['result'])['status']=='needs_reconciliation' for item in previous):
+            if previous:
                 return CurResult(status='blocked',reason='Earlier delegation is outstanding or needs manual reconciliation; do not repeat effects').model_dump()
-        authorization = self.authorize(run,ws,request)
+        if ask is None:
+            return CurResult(status='blocked',reason='Legacy delegation can only resume an existing job. Replan as a computer_use unit.').model_dump()
+        dependencies = self.store.query("""SELECT p.name,p.result FROM unit_dependencies d
+            JOIN execution_units p ON p.id=d.prerequisite_id WHERE d.unit_id=? AND p.status='done'
+            ORDER BY p.name""", (run['unit_id'],))
+        inputs = [dict(name=r['name'],result=r['result'][:4000]) for r in dependencies]
+        authorization = self.authorize(dict(run,cur_inputs=inputs),ws,request,ask=ask)
         if authorization is None or authorization is False:
             return CurResult(status='blocked',reason='Delegation authorization denied').model_dump()
-        job=Delegation(delegation_id=id,owner=ws.owner or "local",session_id=run['session'],run_id=run['id'],
+        job=Delegation(dispatch='execution_unit',delegation_id=id,owner=ws.owner or "local",session_id=run['session'],run_id=run['id'],
             task_id=run['task_id'],unit_id=run['unit_id'],step_key=run['task_step_id'],call_id=call,
-            device_id=self.device_id,workspace_id=ws.workspace['id'],expires_at=int(time.time()*1000)+600_000,request=request,
+            device_id=self.device_id,workspace_id=ws.workspace['id'],expires_at=None,request=request,
+            limits=Limits(decisions=int(os.getenv('ARTORIAS_CUR_STEPS','256'))),
+            dependencies=inputs,
             upload_hashes=authorization.get("upload_hashes",{}) if isinstance(authorization,dict) else {},
             authorization_ref=authorization.get("authorization_ref","") if isinstance(authorization,dict) else "")
         with self.store.tx() as db:
@@ -64,19 +116,7 @@ class CurService:
     def tools(self,run,ws):
         @tool(args_schema=DelegateRequest)
         def delegate_computer_use(**kwargs):
-            """Delegate a complete browser goal to local CUR when it needs to observe and act independently.
-            Call alone. Prefer one delegation for the complete browser workflow, including verification
-            and requested captures. Describe the goal and constraints. CUR selects actions supported
-            by its driver. In the same work unit, a later approved delegation can resume
-            the existing same-origin browser context. Use a fresh observation of the retained tab.
-            Verify the returned candidate completion against its evidence.
-            Example with screenshot delivery:
-            {"surface":{"kind":"browser","url":"https://example.com/"},"goal":"Inspect and save the page",
-            "success_criteria":["Page inspected","Screenshot published"],
-            "capture_paths":["frame.png"]}.
-            Common mistakes: a fresh browser needs open, even if surface.url is set. To inspect pixels
-            without publishing a file, request visual observation in the goal and omit capture_paths.
-            """
+            """Resume an existing legacy delegation only. Never issue new calls."""
             return self.delegate(run,ws,DelegateRequest.model_validate(kwargs),tool_call.get())
         def explain_validation(error):
             return 'Invalid CUR delegation: ' + '; '.join(
@@ -95,7 +135,7 @@ class CurService:
           JOIN cur_delegations d ON d.unit_id=u.id JOIN execution_limits l ON l.step_id=s.id
           WHERE u.id=? AND r.id=? AND r.session=? AND d.id=? AND d.result IS NULL""",
           (job.unit_id,job.run_id,job.session_id,job.delegation_id))
-        return bool(rows and rows[0]['status'] in ('running','ready','timer_waiting')
+        return bool(rows and rows[0]['status'] in ('running','ready','timer_waiting','waiting')
                     and not rows[0]['paused'] and rows[0]['run_status'] not in ('cancelled','failed','interrupted','completed')
                     and self.live_authorization(job))
 
@@ -107,6 +147,14 @@ class CurService:
                                        (job.delegation_id,))
             after = offsets[0]['seq'] if offsets else 0
             terminal, progress = self.queue.snapshot(job.delegation_id, after)
+            pause=self.queue.paused(job.delegation_id)
+            if pause and not self.live(job):
+                self.queue.respond(job.delegation_id,pause['request_id'],False)
+                continue
+            if pause:
+                with self.store.tx() as db:
+                    db.execute("UPDATE wait_conditions SET due_ms=0 WHERE kind='cur' AND correlation_id=? AND due_ms<>0",
+                               (job.delegation_id,))
             if not progress and not terminal:
                 continue
             run = {'session': job.session_id, 'id': job.run_id}

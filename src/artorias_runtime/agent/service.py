@@ -116,7 +116,11 @@ class DeepAgentRuntime:
             context.sections.insert(0, workspace_section(ws, run))
             tools=list(self.tool_factory(ws,emit))
             if self.cur_service and self.runtime_location == 'local' and run.get('unit_id'):
-                tools.extend(self.cur_service.tools(run,ws))
+                # Only old interrupted graphs need to replay their original tool call.
+                if self.cur_service.legacy_call(run):
+                    tools.extend(self.cur_service.tools(run,ws))
+                run = dict(run, cur_planning=run.get('can_request_cur_dependency') or run.get('allowed_tool_groups') is None or
+                           'computer_use' in run['allowed_tool_groups'])
             elif self.browser_service and self.runtime_location == 'local' and run.get('unit_id'):
                 tools.extend(self.browser_service.tools(run,ws,emit))
             from artorias_runtime.tools.policy import step_tools
@@ -264,7 +268,8 @@ class DeepAgentRuntime:
                        "against the returned page or a committed file receipt. Do not use another tool to bypass browser "
                        "permissions. Use handoff for login, CAPTCHA or sensitive inputs. Keep browser workflow in one work unit."
                        if 'browser_open' in tool_names else '')
-                    + ('\nFor computer use delegate a bounded goal and observable success criteria to CUR. Do not micromanage browser steps or bypass CUR. Verify candidate results and never repeat uncertain effects.' if 'delegate_computer_use' in tool_names else ''),
+                    + ('\nFor computer use delegate a bounded goal and observable success criteria to CUR. Do not micromanage browser steps or bypass CUR. Verify candidate results and never repeat uncertain effects.' if 'delegate_computer_use' in tool_names else '')
+                    + ('\nFor a newly discovered interactive browser goal use propose_work_plan once. Give one computer_use unit the entire workflow including verification. Never issue individual page actions. Keep analysis, scripts and file processing in main_agent units. After handoff use dependency evidence to finish, never replay the UI workflow.' if run.get('cur_planning') and 'propose_work_plan' in {t.name for t in controls} else ''),
                 )
             result=None
             from artorias_runtime.scheduler.device_wait import DevicePending, active

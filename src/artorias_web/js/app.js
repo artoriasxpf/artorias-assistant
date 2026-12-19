@@ -40,6 +40,7 @@ const TURN_STATES = {
   'message.accepted': '已排队',
   'execution.pause': '等待继续', 'execution.resumed': '已排队',
   'run.started': '处理中',
+  'cur.recovering': 'CUR 正在恢复', 'cur.paused': 'CUR 已暂停', 'cur.resumed': 'CUR 已继续',
   'cur.accepted': 'CUR 已受理', 'cur.waiting': 'CUR 排队中', 'cur.started': 'CUR 开始执行',
   'cur.model.started': 'CUR 正在决策', 'cur.model.finished': 'CUR 决策完成', 'cur.model.failed': 'CUR 决策失败',
   'cur.action.started': 'CUR 开始操作', 'cur.action.finished': 'CUR 操作回执',

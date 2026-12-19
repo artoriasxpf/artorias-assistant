@@ -20,7 +20,7 @@ class BrowserCurAuthorization:
     def __init__(self,browser,workspace_factory,model_config,capabilities):
         self.browser,self.workspace_factory,self.config=browser,workspace_factory,model_config
         self.capabilities = capabilities
-    def __call__(self,run,ws,request):
+    def __call__(self,run,ws,request, *, ask=interrupt):
         if not isinstance(request.surface,BrowserSurface):
             raise ValueError('Local CUR supports browser only')
         site=origin(request.surface.url)
@@ -36,14 +36,17 @@ class BrowserCurAuthorization:
             ws.authorize_execution('write')
             ws.check_access(path,'write')
             if ws.head(path) is not None: raise ValueError('Download destination exists')
-        target={'origin':site,'goal':request.goal,'allowed_actions':request.available_actions(self.capabilities.actions),
+        target={'origin':site,'goal':request.goal,'success_criteria':request.success_criteria,'allowed_actions':request.available_actions(self.capabilities.actions),
                 'upload_paths':request.upload_paths,'download_paths':request.download_paths,
                 'capture_paths':request.capture_paths,'media_enabled':self.config.media_enabled,'provider':self.config.base_url,'model':self.config.model}
+        if run.get('cur_inputs'):
+            target['dependency_names'] = [item['name'] for item in run['cur_inputs']]
+            target['dependency_digest'] = fingerprint(run['cur_inputs'])
         self.browser.pin_approval(run,['cur-v1',request.model_dump(),ws.workspace['id'],hashes,target])
         self.browser.assert_live(run)
-        decision=interrupt({'kind':'browser_action','tool':'delegate_computer_use','target':target,
+        decision=ask({'kind':'browser_action','tool':'computer_use','target':target,
                             'allow_remember':False,'approve_scope':'task',
-                            'notice':'允许 CUR 执行此站点目标及所列动作？可见网页文本将发送到配置的模型服务；若已启用媒体，遮罩后的截图也将发送，仍可能含私密内容。文件仅限列出的路径；可撤销站点授权。'})
+                            'notice':'允许 CUR 执行此站点目标及所列动作？可见网页文本和直接依赖的结果（每项前 4000 字符）将发送到配置的模型服务；若已启用媒体，遮罩后的截图也将发送，仍可能含私密内容。文件仅限列出的路径；可撤销站点授权。'})
         if decision!='approve':
             return None
         self.browser.assert_live(run)
@@ -82,8 +85,17 @@ class BrowserCurDriver:
     def scope(self,job):
         return (job.session_id,job.run_id,job.unit_id)
     def ok(self,job):
-        return self.live(job) and int(time.time()*1000)<job.expires_at
+        return self.live(job) and (job.expires_at is None or int(time.time()*1000)<job.expires_at)
+    async def handoff(self,job):
+        if not self.ok(job) or getattr(self.driver,'headless',True):
+            return False
+        await self.driver.handoff(self.scope(job),True)
+        return True
+
     async def resume(self, job, epoch):
+        session = getattr(self.driver,'sessions',{}).get(self.scope(job))
+        if session and session.handoff and self.ok(job):
+            await self.driver.handoff(self.scope(job),False)
         site = origin(job.request.surface.url)
         try:
             output = await self.driver.resume_cur(
@@ -98,7 +110,9 @@ class BrowserCurDriver:
 
     async def release(self, job, *, retain):
         if retain and self.ok(job):
-            await self.driver.park_cur(self.scope(job))
+            session=getattr(self.driver,'sessions',{}).get(self.scope(job))
+            if not session or not session.handoff:
+                await self.driver.park_cur(self.scope(job))
         else:
             await self.close(job)
 
@@ -127,15 +141,16 @@ class BrowserCurDriver:
             try:
                 requested_origin = origin(action.url)
             except ValueError:
-                return rejected('Invalid browser URL. Use a full URL on the approved origin.')
+                return rejected('invalid_browser_url; use a full URL on the approved origin.')
             if requested_origin != site:
                 return rejected('Cross-origin navigation is outside delegated scope')
         point = None
-        if isinstance(action.target, PointTarget):
+        target = getattr(action, 'target', None)
+        if isinstance(target, PointTarget):
             if not self.capabilities.coordinate_click:
                 return rejected('Coordinate clicks require visual observations to be enabled.')
-            point = (action.target.x, action.target.y)
-        ref = action.target.element_ref if isinstance(action.target, ElementTarget) else None
+            point = (target.x, target.y)
+        ref = target.element_ref if isinstance(target, ElementTarget) else None
         images=[]
         timestamps=[]
         artifacts=[]
@@ -212,12 +227,18 @@ class BrowserCurDriver:
             else:
                 if not self.ok(job): return rejected('Revoked before input')
                 output=await self.driver.act(scope,'fill' if action.type=='type_text' else action.type,
-                    action.surface_id,action.observation_id,ref,value=action.value,amount=action.amount,
+                    action.surface_id,action.observation_id,ref,value=getattr(action,'value',None),amount=getattr(action,'amount',None),
                     **({'point': point} if point is not None else {}))
         except BrowserActionStopped as exc:
             return Outcome(Receipt(action_id=id,execution='unknown' if exc.execution_status=='unknown' else 'not_executed',
                                    effect='unknown' if exc.execution_status=='unknown' else 'pending',detail=str(exc)))
         except BrowserError as exc:
+            # Only these driver checks precede dispatch. Post-dispatch timeouts stay unknown.
+            code = str(exc).split(';')[0]
+            if code in {'not a text input','unsupported input type','not a native select','not a file input'}:
+                return rejected('incompatible_control; '+code)
+            if code in {'sensitive_element','browser_capacity','browser_session_not_created','tab_unavailable'} and not artifacts:
+                return rejected(str(exc))
             raise CurDriverError(str(exc), outcome_unknown=action.type not in READ_ONLY_ACTIONS) from exc
         if output.get('execution_status')=='unknown' or output.get('navigation_issue'):
             return Outcome(Receipt(action_id=id,execution='unknown',effect='unknown',artifact_ids=artifacts,

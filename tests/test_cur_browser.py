@@ -28,11 +28,23 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
     args={'surface':{'kind':'browser','url':url},'goal':'Change fixture state','success_criteria':['changed']}
     if publish_capture:
         args['capture_paths']=['fixture.png']
-    invalid = dict(args, capture_paths=['../fixture.png'])
-    main=Model(disable_streaming=True,messages=iter([
-        call('delegate_computer_use', invalid, 'invalid-cur'),
-        call('delegate_computer_use',args,'cur'),finish_message('done'),
-    ]))
+    scope_args={k:v for k,v in args.items() if k not in ('goal','success_criteria')}
+    proposal=dict(units=[dict(key='browse',executor_type='computer_use',computer_use=scope_args,
+                             goal=args['goal'],output='changed')],combine='Report the result')
+    replies=[]
+    if not publish_capture and not real:
+        proposal['units'].append(dict(key='analyze',goal='Analyze the observed result',output='Summary',
+                                      depends_on=['browse'],tool_groups=['project_read']))
+        replies.append(call('finish_work_unit',dict(result='Summary based on changed state'),'analysis'))
+    if publish_capture:
+        # Discover the need at execution time and hand off once through the plan.
+        replies.append(call('propose_work_plan',proposal,'expand'))
+    bound=[]
+    class Main(Model):
+        def bind_tools(self,tools,**kwargs):
+            bound.append([t.name if hasattr(t,'name') else str(t) for t in tools])
+            return self
+    main=Main(disable_streaming=True,messages=iter([*replies,finish_message('done')]))
     registry=build_registry(store)
     factory=WorkspaceFactory(store,registry)
     class FakeDriver:
@@ -73,14 +85,14 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
         progress = store.query("SELECT kind,payload FROM events WHERE kind LIKE 'cur.%' ORDER BY seq")
         assert [row['kind'] for row in progress[-2:]] == ['cur.action.finished', 'cur.model.started']
         assert json.loads(progress[-2]['payload'])['action'] == 'observe'
-        assert json.loads(progress[-2]['payload'])['call_id'] == 'cur'
+        assert json.loads(progress[-2]['payload'])['call_id'].startswith('unit-')
         cur.tick()
         assert len(store.query("SELECT seq FROM events WHERE kind LIKE 'cur.%'")) == len(progress)
         assert ctx.observation.media_refs and len(ctx.observation.media_refs)==2
         if real:
             # The real browser test exercises screenshot-based clicks through the CUR adapter.
             x, y, width, height = ctx.observation.elements[0]['bounds_css_px']
-            page = driver.sessions[(sid,rid,store.query('SELECT id FROM execution_units')[0]['id'])].tabs[ctx.observation.surface_id].page
+            page = driver.sessions[(sid,rid,store.query("SELECT id FROM execution_units WHERE name='browse'")[0]['id'])].tabs[ctx.observation.surface_id].page
             viewport = page.viewport_size
             target = {'kind':'point', 'x':round((x+width/2)*1000/viewport['width']),
                       'y':round((y+height/2)*1000/viewport['height'])}
@@ -106,7 +118,7 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
     stub=ScriptedModel([*decisions,done])
     worker=CurWorker(queue,stub,adapter,cur.live)
     async def planner(_):
-        return Plan(kind='tasks',items=[plan_item('a','Change fixture',allowed_tool_groups=['computer_use'])])
+        return Plan(kind='tasks',items=[plan_item('a','Change fixture',allowed_tool_groups=['computer_use'],work_proposal=None if publish_capture else proposal)])
     engine=create_engine(tmp_path,store,model_factory=lambda:main,browser_service=service,workspace_factory=factory,cur_service=cur)
     scheduler=Scheduler(store,TaskRuntime(tmp_path,store,engine,planner))
     async def drive():
@@ -119,23 +131,23 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
             await drive()
             approval,=store.query("SELECT seq,payload FROM events WHERE kind='approval.requested'")
             item,=json.loads(approval['payload'])['requests']
-            assert item['tool']=='delegate_computer_use'
+            assert item['tool']=='computer_use'
             assert 'list_surfaces' in item['target']['allowed_actions']
             assert ('capture' in item['target']['allowed_actions']) == publish_capture
             assert 'upload' not in item['target']['allowed_actions']
             assert not store.query('SELECT * FROM cur_delegations')
-            errors = [json.loads(row['payload']) for row in store.query("SELECT payload FROM events WHERE kind='tool.result'")]
-            assert any(p.get('call_id') == 'invalid-cur' and 'Use workspace-relative file paths' in p['content'] for p in errors)
+            assert not any('delegate_computer_use' in tools for tools in bound)
+            assert len(bound)==int(publish_capture)
             store.decide(rid,{item['request_id']:'approve'},approval['seq'])
             await drive()
             assert store.query('SELECT kind FROM wait_conditions')[0]['kind']=='cur'
-            assert store.query('SELECT status FROM execution_units')[0]['status']=='timer_waiting'
+            assert store.query("SELECT status FROM execution_units WHERE name='browse'")[0]['status']=='timer_waiting'
             from artorias_runtime.scheduler.waits import now_ms, park_condition, wake_conditions
 
             waiting, = store.query('SELECT * FROM wait_conditions')
             with store.tx() as db:
                 wake_conditions(db, now_ms() + 60_000)
-            assert store.query('SELECT status FROM execution_units')[0]['status'] == 'timer_waiting'
+            assert store.query("SELECT status FROM execution_units WHERE name='browse'")[0]['status'] == 'timer_waiting'
             assert not store.query("SELECT seq FROM events WHERE kind='condition.resumed'")
             assert len(store.query("SELECT seq FROM events WHERE kind='condition.waiting'")) == 1
             cur.tick()
@@ -188,6 +200,12 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
             assert len(store.query('SELECT * FROM cur_delegations'))==1
             assert len(store.query("SELECT seq FROM events WHERE kind='condition.resumed'")) == 1
             assert not store.query('SELECT * FROM browser_captures')
+            if not real and not publish_capture:
+                units={r['name']:r for r in store.query('SELECT * FROM execution_units')}
+                assert json.loads(units['analyze']['dependencies'])==['browse']
+                assert units['analyze']['result']=='Summary based on changed state'
+            assert not any('delegate_computer_use' in tools for tools in bound)
+            assert not store.query("SELECT * FROM execution_runs WHERE unit_id=? AND calls>0",(claim[0].unit_id,))
             if real:
                 supervisor = asyncio.create_task(service.supervise())
                 try:
@@ -201,4 +219,69 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
                     await asyncio.gather(supervisor, return_exceptions=True)
         finally:
             await driver.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('decline',[False,True])
+def test_child_discovers_browser_and_resumes_after_budget_pause(tmp_path,monkeypatch,decline):
+    monkeypatch.delenv('ARTORIAS_CUR_ENABLED',raising=False)
+    monkeypatch.setenv('ARTORIAS_CUR_STEPS','2')
+    from test_cur_recovery import Driver, OPEN, OBS, DONE, assessed
+    store=Store(tmp_path/'app.sqlite')
+    rid=store.submit(store.session(),'Prepare and analyze','mixed')['id']
+    proposal=dict(units=[
+        dict(key='prepare',goal='Locate source',output='Source'),
+        dict(key='analyze',goal='Analyze source',output='Findings',depends_on=['prepare'])],
+        combine='Summarize findings')
+    addition=dict(units=[dict(key='read',goal='Inspect page',output='Page title',executor_type='computer_use',
+                  computer_use={'surface':dict(kind='browser',url='https://example.com')})],combine='Continue analysis')
+    model=Model(disable_streaming=True,messages=iter([
+        call('finish_work_unit',dict(result='Source A'),'a'),
+        call('propose_work_plan',addition,'discover'),
+        *([] if decline else [call('finish_work_unit',dict(result='Report from CUR'),'report')]),
+        finish_message('blocked' if decline else 'done')]))
+    async def planner(_):
+        return Plan(kind='tasks',items=[plan_item('s','Prepare and analyze',work_proposal=proposal,
+                                                  allowed_tool_groups=['project_read','computer_use'])])
+    def auth(run,ws,request,*,ask):
+        return ask(dict(kind='browser_action',tool='computer_use',notice='authorize',allow_remember=False))=='approve'
+    queue=DeviceQueue(tmp_path/'cur.sqlite')
+    service=CurService(store,queue,'device',auth,lambda _:True)
+    engine=create_engine(tmp_path,store,model_factory=lambda:model,cur_service=service)
+    scheduler=Scheduler(store,TaskRuntime(tmp_path,store,engine,planner))
+    driver=Driver()
+    stub=ScriptedModel([OPEN,assessed(OBS),OBS,DONE])
+    worker=CurWorker(queue,stub,driver,service.live)
+    async def drive():
+        for _ in range(20):
+            claimed=store.claim()
+            if not claimed: return
+            await scheduler.execute(claimed)
+        raise AssertionError('Scheduler did not park')
+    async def run():
+        await drive()
+        for index,kind in enumerate(['browser_action','browser_handoff']):
+            approvals=store.query("SELECT seq,payload FROM events WHERE kind='approval.requested' ORDER BY seq")
+            assert len(approvals)==index+1,store.query("SELECT payload FROM events WHERE kind='work.unit.failed'")
+            item,=json.loads(approvals[-1]['payload'])['requests']
+            assert item['kind']==kind
+            if decline:
+                store.decide(rid,{item['request_id']:'reject'},approvals[-1]['seq'])
+                await drive()
+                assert not store.query('SELECT * FROM cur_delegations')
+                assert 'No action taken' in store.query("SELECT result FROM execution_units WHERE name='analyze'")[0]['result']
+                assert not driver.calls
+                return
+            store.decide(rid,{item['request_id']:'approve'},approvals[-1]['seq'])
+            await drive()
+            service.tick()
+            claim=queue.claim()
+            assert claim and claim[0].dependencies==[dict(name='prepare',result='Source A')]
+            await worker.execute(*claim)
+            service.tick()
+            await drive()
+        assert store.query('SELECT status FROM runs')[0]['status']=='completed'
+        assert len(store.query('SELECT * FROM cur_delegations'))==1
+        assert store.query("SELECT result FROM execution_units WHERE name='analyze'")[0]['result']=='Report from CUR'
+        assert driver.calls==['open','observe','observe']
     asyncio.run(run())

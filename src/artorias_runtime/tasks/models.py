@@ -118,6 +118,13 @@ class StepSpec(PlanObject):
 
 
 class PlannedStep(PlanObject):
+    @model_validator(mode="after")
+    def check_executor_access(self):
+        if self.work_proposal and any(u.executor_type=='computer_use' for u in self.work_proposal.units):
+            if self.allowed_tool_groups is not None and 'computer_use' not in self.allowed_tool_groups:
+                raise ValueError('A computer_use unit requires computer_use in the step permissions')
+        return self
+
     work_proposal: WorkProposal | None = Field(default=None, description="已能明确拆分本步骤的执行单元时填写。需要探索后才能拆分时省略。")
     key: Text = Field(description="本计划内唯一的步骤键，供依赖字段引用。")
     step_spec: StepSpec = Field(description="本步骤的目标、临时约束与验收规则。")

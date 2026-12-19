@@ -2,7 +2,7 @@
 import json
 from dataclasses import dataclass, replace
 from artorias_shared.token_budget import estimate_tokens, token_limits
-from .contracts import Action, BoundAssessment, Decision, Receipt
+from .contracts import ActionSpec, BoundAssessment, Decision, Receipt
 
 
 class ContextTooLarge(ValueError):
@@ -11,7 +11,7 @@ class ContextTooLarge(ValueError):
 
 @dataclass(frozen=True)
 class Turn:
-    action: Action
+    action: ActionSpec
     intent: str
     receipt: Receipt
     assessment: BoundAssessment | None = None

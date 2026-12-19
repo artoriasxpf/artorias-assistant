@@ -1,6 +1,6 @@
 """Versioned CUR wire contracts. The decision model never supplies authority."""
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 VERSION = 1
 ActionType = Literal['open','list_surfaces','observe','click','type_text','select','scroll','wait','close','download','upload','capture']
@@ -24,10 +24,8 @@ class DesktopSurface(Strict):
 Surface = Annotated[BrowserSurface | DesktopSurface, Field(discriminator='kind')]
 
 
-class DelegateRequest(Strict):
+class ComputerScope(Strict):
     surface: Surface = Field(description='Required surface and starting resource. Use a browser surface with the current local CUR.')
-    goal: str = Field(min_length=1,max_length=4000,description='Required goal for this surface. State the outcome CUR should achieve and any limits on the task.')
-    success_criteria: list[Annotated[str,Field(min_length=1,max_length=500)]] = Field(min_length=1,max_length=8,description='Required list of observable checks CUR should report before claiming candidate completion.')
     upload_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative paths to existing input files. Required to let CUR upload files.')
     download_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative destinations for new files. Required to let CUR download files.')
     capture_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative destinations for new screenshots. Required to publish screenshots. Visual observation needs no path.')
@@ -45,6 +43,11 @@ class DelegateRequest(Strict):
         return self
 
 
+class DelegateRequest(ComputerScope):
+    goal: str = Field(min_length=1,max_length=4000,description='Required goal for this surface. State the outcome CUR should achieve and any limits on the task.')
+    success_criteria: list[Annotated[str,Field(min_length=1,max_length=1000)]] = Field(min_length=1,max_length=8,description='Required list of observable checks CUR should report before claiming candidate completion.')
+
+
 class LegacyDelegateRequest(DelegateRequest):
     """Preserve the scope of jobs already approved and stored before this change."""
 
@@ -55,13 +58,15 @@ class LegacyDelegateRequest(DelegateRequest):
 
 
 class Limits(Strict):
-    decisions: int = Field(default=16,ge=1,le=40)
-    actions: int = Field(default=12,ge=1,le=30)
-    media_bytes: int = Field(default=8_000_000,ge=0,le=32_000_000)
+    decisions: int = Field(default=256,ge=1)
+    # Optional caps only for pre-upgrade, already approved jobs.
+    actions: int | None = Field(default=None,ge=1)
+    media_bytes: int | None = Field(default=None,ge=0)
 
 
 class Delegation(Strict):
     version: Literal[1] = VERSION
+    dispatch: Literal['legacy_tool','execution_unit'] = 'legacy_tool'
     delegation_id: str
     owner: str
     session_id: str
@@ -72,11 +77,12 @@ class Delegation(Strict):
     call_id: str
     device_id: str
     workspace_id: str
-    expires_at: int
+    expires_at: int | None
     request: DelegateRequest | LegacyDelegateRequest
     limits: Limits = Field(default_factory=Limits)
     upload_hashes: dict[str,str] = Field(default_factory=dict)
     authorization_ref: str = ''
+    dependencies: list[dict] = Field(default_factory=list)
 
 
 class ElementTarget(Strict):
@@ -93,40 +99,79 @@ class PointTarget(Strict):
 Target = Annotated[ElementTarget | PointTarget, Field(discriminator='kind')]
 
 
-class Action(Strict):
-    type: ActionType = Field(description='Required action name. Choose one action listed in the available_actions provided by CUR.')
-    surface_id: str | None = Field(default=None,max_length=80,description='Current tab/window ID; required except open and list_surfaces.')
-    observation_id: str | None = Field(default=None,max_length=80,description='Required for click, type_text, select, scroll, capture, upload and download. Copy the latest observation_id from this surface.')
-    target: Target | None = Field(default=None,description='Required for click, type_text, select, download or upload. Use an element from the latest observation. Point targets are supported only for click when the driver advertises coordinate_click.')
-    url: str | None = Field(default=None,max_length=2048,description='Required only for open, same approved origin.')
-    value: str | None = Field(default=None,max_length=8000,description='Required input for type_text or exact option for select. Optional visible text to check once after wait.')
-    duration_ms: int | None = Field(default=None,strict=True,ge=100,le=10000,description='Optional for wait only. Delay in milliseconds before observing again. Defaults to 250.')
-    amount: int | None = Field(default=None,ge=-1200,le=1200,description='Required only for scroll. Signed vertical pixels, positive down and negative up.')
-    path: str | None = Field(default=None,max_length=512,description='Required for upload, download or capture. Copy one exact path from the matching delegation path list.')
-    mode: Mode | None = Field(default=None,description='Optional for observe only. Omit for DOM observation. Choose a visual mode only when advertised by the driver.')
-    @model_validator(mode='after')
-    def shape(self):
-        allowed = {'open':{'url'},'list_surfaces':set(),'observe':{'surface_id','mode'},
-                   'click':{'surface_id','observation_id','target'},'type_text':{'surface_id','observation_id','target','value'},
-                   'select':{'surface_id','observation_id','target','value'},'scroll':{'surface_id','observation_id','amount'},
-                   'wait':{'surface_id','value','duration_ms'},'close':{'surface_id'},
-                   'capture':{'surface_id','observation_id','path'},'upload':{'surface_id','observation_id','target','path'},'download':{'surface_id','observation_id','target','path'}}[self.type]
-        supplied = {k for k,v in self.model_dump().items() if k!='type' and v is not None}
-        optional = {'value','duration_ms'} if self.type=='wait' else {'mode'}
-        issues = [
-            {'type': 'missing', 'loc': (field,), 'input': None}
-            for field in sorted(allowed - optional - supplied)
-        ]
-        issues.extend(
-            {'type': 'extra_forbidden', 'loc': (field,), 'input': None}
-            for field in sorted(supplied - allowed)
-        )
-        if isinstance(self.target, PointTarget) and self.type != 'click' and 'target' in allowed:
-            issues.append({'type': 'value_error', 'loc': ('target',), 'input': None,
-                           'ctx': {'error': ValueError('Only click supports visual coordinates')}})
-        if issues:
-            raise ValidationError.from_exception_data('Action', issues)
-        return self
+class SurfaceAction(Strict):
+    surface_id: str = Field(min_length=1,max_length=80,description='Required current tab or window ID from observation or list_surfaces.')
+
+
+class ObservedAction(SurfaceAction):
+    observation_id: str = Field(min_length=1,max_length=80,description='Required latest observation ID for this surface. Never reuse an older ID.')
+
+
+class Open(Strict):
+    type: Literal['open'] = Field(description='Required. Open a page and observe it.')
+    url: str = Field(min_length=1,max_length=2048,description='Required full URL on the approved origin. Start with surface.url.')
+
+
+class ListSurfaces(Strict):
+    type: Literal['list_surfaces'] = Field(description='Required. List available tabs or windows to find their IDs.')
+
+
+class Observe(SurfaceAction):
+    type: Literal['observe'] = Field(description='Required. Get a fresh snapshot before choosing a target.')
+    mode: Mode | None = Field(default=None,description='Optional observation mode from capabilities.modes. Omit for the default observation.')
+
+
+class Close(SurfaceAction):
+    type: Literal['close'] = Field(description='Required. Close the chosen surface.')
+
+
+class Wait(SurfaceAction):
+    type: Literal['wait'] = Field(description='Required. Wait and sample again without replacing the pending action.')
+    duration_ms: int | None = Field(default=None,strict=True,ge=100,le=10000,description='Optional delay in milliseconds before sampling. Defaults to 250.')
+    value: str | None = Field(default=None,max_length=8000,description='Optional visible text to check after the delay.')
+
+
+class Scroll(ObservedAction):
+    type: Literal['scroll'] = Field(description='Required. Scroll the observed surface vertically.')
+    amount: int = Field(ge=-1200,le=1200,strict=True,description='Required signed distance in pixels. Positive scrolls down.')
+
+
+class Click(ObservedAction):
+    type: Literal['click'] = Field(description='Required. Click one current target.')
+    target: Target = Field(description='Required observed element or a point on the latest screenshot when coordinate clicks are available.')
+
+
+class ElementAction(ObservedAction):
+    target: ElementTarget = Field(description='Required element reference from the latest observation on this surface.')
+
+
+class InputAction(ElementAction):
+    type: Literal['type_text','select'] = Field(description='Required. Fill a text field or choose a native select option.')
+    value: str = Field(max_length=8000,description='Required ordinary text for type_text or exact observed option value for select.')
+
+
+class Transfer(ElementAction):
+    type: Literal['upload','download'] = Field(description='Required. Use a file input to upload or a download link to save a file.')
+    path: str = Field(min_length=1,max_length=512,description='Required exact path from upload_paths for upload or download_paths for download.')
+
+
+class Capture(ObservedAction):
+    type: Literal['capture'] = Field(description='Required. Publish an explicit screenshot of the observed surface.')
+    path: str = Field(min_length=1,max_length=512,description='Required new workspace file from capture_paths.')
+
+
+ActionSpec = Annotated[Open | ListSurfaces | Observe | Close | Wait | Scroll | Click |
+                       InputAction | Transfer | Capture, Field(discriminator='type')]
+_action_adapter = TypeAdapter(ActionSpec)
+
+
+class Action:
+    """Compatibility constructor for callers using Action(**fields) or model_validate."""
+    def __new__(cls, **fields):
+        return _action_adapter.validate_python(fields)
+
+    model_validate = staticmethod(_action_adapter.validate_python)
+    model_json_schema = staticmethod(_action_adapter.json_schema)
 
 
 class Assessment(Strict):
@@ -141,7 +186,7 @@ class BoundAssessment(Assessment):
 class Decision(Strict):
     assessment: Assessment | None = Field(default=None,description='Required before a non-wait action or final decision when pending_action_id is present. Give status and conclusion. CUR binds the action ID. Omit while waiting for more evidence or when nothing is pending.')
     kind: Literal['act','done','blocked','handoff'] = Field(description='Required decision kind. Act once, report candidate completion, explain a block or request handoff.')
-    action: Action | None = Field(default=None,description='Required for kind=act. Omit for done, blocked or handoff.')
+    action: ActionSpec | None = Field(default=None,description='Required for kind=act. Omit for done, blocked or handoff.')
     reason: str = Field(min_length=1,max_length=1000,description='Required short user-facing summary of the intended action and target, e.g. Click the search box. For control decisions, summarize the outcome or blocker. Omit entered values, secrets and verbatim page text.')
     facts: list[Annotated[str,Field(max_length=500)]] = Field(default_factory=list,max_length=12,description='Optional observed facts supporting kind=done. Omit when there are no facts to report.')
     @model_validator(mode='after')
@@ -195,3 +240,35 @@ class Capabilities(Strict):
     actions: list[ActionType]
     modes: list[Mode]
     coordinate_click: bool = Field(default=False, description='Optional driver capability. True enables point clicks on the latest visual observation.')
+
+
+def decision_schema(actions, modes, *, points=False):
+    """Project the same discriminated validators onto the current driver's capabilities."""
+    schema = Decision.model_json_schema()
+    defs = schema['$defs']
+    union = schema['properties']['action']['anyOf'][0]
+    mapping = union['discriminator']['mapping']
+    enabled = {key: ref for key, ref in mapping.items() if key in actions}
+    union['discriminator']['mapping'] = enabled
+    union['oneOf'] = [item for item in union['oneOf'] if item['$ref'] in enabled.values()]
+    for ref in set(mapping.values()):
+        name = ref.split('/')[-1]
+        if ref not in enabled.values():
+            del defs[name]
+            continue
+        props = defs[name]['properties']
+        if 'enum' in props['type']:
+            props['type']['enum'] = [tag for tag in props['type']['enum'] if tag in enabled]
+        if name == 'Observe':
+            if modes:
+                props['mode']['anyOf'][0]['enum'] = list(modes)
+            else:
+                del props['mode']
+        if name == 'Click' and not points:
+            props['target'] = {'$ref':'#/$defs/ElementTarget', 'description':'Required current element.'}
+    if not points or 'click' not in enabled:
+        defs.pop('PointTarget', None)
+    if not enabled:
+        schema['properties'].pop('action')
+        schema['properties']['kind']['enum'].remove('act')
+    return schema
