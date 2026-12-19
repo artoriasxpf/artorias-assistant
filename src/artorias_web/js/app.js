@@ -34,12 +34,16 @@ const reviews = new Map();
 const toolCards = new Map();
 const workProgress = new Map();
 const TERMINAL = new Set(['run.completed', 'run.failed', 'run.cancelled', 'run.interrupted']);
-const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace|device|timer|condition)\./;
+const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace|device|timer|condition|cur)\./;
 const EVENT_CARD_TERMINAL = new Set(['run.failed', 'run.cancelled', 'run.interrupted']);
 const TURN_STATES = {
   'message.accepted': '已排队',
   'execution.pause': '等待继续', 'execution.resumed': '已排队',
   'run.started': '处理中',
+  'cur.accepted': 'CUR 已受理', 'cur.waiting': 'CUR 排队中', 'cur.started': 'CUR 开始执行',
+  'cur.model.started': 'CUR 正在决策', 'cur.model.finished': 'CUR 决策完成', 'cur.model.failed': 'CUR 决策失败',
+  'cur.action.started': 'CUR 开始操作', 'cur.action.finished': 'CUR 操作回执',
+  'cur.result': 'CUR 委派结果', 'cur.reconcile': 'CUR 结果待核对',
   'tool.call': '执行工具',
   'execution.started': '执行工具',
   'assistant.final': '正在收尾',
@@ -301,6 +305,7 @@ const STEP_STATUSES = {
   failed: '失败', error: '失败', timed_out: '超时', cancelled: '已取消',
   interrupted: '已中断', rejected: '已拒绝', partial: '部分完成',
   waiting: '等待继续', device_waiting: '等待设备', timer_waiting: '等待重试', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
+  candidate_done: '待主模型核验', needs_reconciliation: '待核对', returned: '已返回', not_executed: '未执行',
   blocked: '受阻', running: '进行中', pending: '待执行', suspended: '已暂停', unknown: '结果未知',
 };
 const EVENT_STATUSES = {
@@ -309,6 +314,8 @@ const EVENT_STATUSES = {
   'task.awaiting_review': '等待验收', 'device.waiting': '等待设备', 'device.resumed': '设备已响应', 'execution.pause': '等待继续',
   'work.unit.started': '进行中', 'work.unit.completed': '已完成', 'work.unit.suspended': '已暂停',
   'run.failed': '失败', 'run.cancelled': '已取消', 'run.interrupted': '已中断',
+  'cur.accepted': '已受理', 'cur.waiting': '排队中', 'cur.started': '进行中',
+  'cur.model.started': '进行中', 'cur.model.finished': '已完成', 'cur.action.started': '进行中',
 };
 
 function setStepStatus(node, status, tone = '') {
@@ -328,6 +335,7 @@ function setStepNote(node, text, error = false) {
 
 function eventCategory(kind) {
   if (kind.startsWith('tool.')) return 'tool';
+  if (kind.startsWith('cur.')) return 'execution';
   if (kind.startsWith('approval.')) return 'approval';
   if (kind.startsWith('run.')) return 'run';
   if (kind.startsWith('task.')) return 'task';
@@ -712,9 +720,34 @@ function addExecutionResume(article, event) {
   article.append(button);
 }
 
+function curEventNote(kind, payload) {
+  if (kind === 'cur.model.started') return `第 ${payload.decision} 次决策`;
+  if (kind === 'cur.model.finished') {
+    const decision = {act: '执行动作', done: '提交候选结果', blocked: '受阻', handoff: '请求接管'};
+    return [`第 ${payload.decision} 次决策`, decision[payload.decision_kind],
+      Number.isFinite(payload.latency_ms) ? `${(payload.latency_ms / 1000).toFixed(1)} 秒` : '', payload.reason]
+      .filter(Boolean).join(' · ');
+  }
+  if (kind === 'cur.action.started') {
+    return [Number.isFinite(payload.duration_ms) && `等待 ${payload.duration_ms} ms`,
+      payload.element_ref && `控件 ${payload.element_ref}`, payload.mode && `观察模式 ${payload.mode}`,
+      Number.isFinite(payload.amount) ? `滚动 ${payload.amount} px` : ''].filter(Boolean).join(' · ');
+  }
+  if (kind === 'cur.action.finished') {
+    return [payload.observation_id && '已更新页面观察', payload.artifact_ids?.length && `产物 ${payload.artifact_ids.length} 件`,
+      payload.effect === 'unknown' && '操作影响待核对'].filter(Boolean).join(' · ');
+  }
+  if ((kind === 'cur.result' || kind === 'cur.reconcile') && Number.isFinite(payload.actions)) {
+    return `${payload.decisions} 次决策 · ${payload.actions} 步操作 · ${payload.artifact_ids?.length || 0} 件产物`;
+  }
+  return '';
+}
+
 function eventCard(event, container, labelOverride) {
   const { kind, run, payload } = event;
-  const label = labelOverride || EVENT_LABELS[kind] || kind;
+  const title = EVENT_LABELS[kind] || kind;
+  const label = labelOverride || (kind.startsWith('cur.action.') && payload.action ?
+    `${title} · 第 ${payload.step} 步 · ${payload.action}` : title);
   const entry = bubble('event', label, kind, run, undefined, container);
   entry.article.classList.add('entry-event-' + eventCategory(kind));
   if (run) entry.article.dataset.run = run;
@@ -727,8 +760,10 @@ function eventCard(event, container, labelOverride) {
   setStepStatus(entry.sub, payload.step_outcome || payload.status || EVENT_STATUSES[kind]);
   const fields = kind.startsWith('task.') && !payload.reason ? [] : prominentFields(kind, payload);
   const { details, note } = stepDisclosure(entry, '详情', event);
-  const problem = payload.error || (kind.endsWith('.failed') && payload.reason);
-  const reason = problem || payload.reason || payload.key;
+  const issue = kind === 'cur.model.failed' ? payload.issues?.[0] : undefined;
+  const problem = payload.error || (issue && `${issue.path} · ${issue.message}`) || (kind.endsWith('.failed') && payload.reason);
+  const reason = kind === 'cur.model.finished' ? curEventNote(kind, payload) :
+    problem || payload.reason || payload.error_type || payload.key || curEventNote(kind, payload);
   setStepNote(note, typeof reason === 'string' ? reason : '', Boolean(problem));
   if (fields.length) addFields(details, fields);
 

@@ -40,7 +40,7 @@ def test_worker_scope_budget_and_terminal(tmp_path):
     q.submit(d)
     driver=Driver()
     model=ScriptedModel([{'kind':'act','reason':'read','action':{'type':'open','url':'https://example.com'}},
-                         {'kind':'act','reason':'bad','action':{'type':'click','surface_id':'tab','observation_id':'unknown','target':{'kind':'element','element_ref':'e1'}}}])
+                         {'kind':'act','reason':'bad','assessment':dict(status='uncertain',conclusion='No snapshot'),'action':{'type':'click','surface_id':'tab','observation_id':'unknown','target':{'kind':'element','element_ref':'e1'}}}])
     worker=CurWorker(q,model,driver,lambda _:True)
     asyncio.run(worker.execute(*q.claim()))
     result=CurResult.model_validate_json(q.get('d')['result'])
@@ -59,3 +59,162 @@ def test_cancellation_while_model_decides(tmp_path):
     asyncio.run(CurWorker(q,ScriptedModel([decision]),driver,lambda _:live[0]).execute(*q.claim()))
     assert CurResult.model_validate_json(q.get('d')['result']).status=='cancelled'
     assert q.get('d')['actions']==0
+
+
+def test_invalid_worker_decision_records_safe_diagnostic(tmp_path):
+    driver = SimpleNamespace(capabilities=Capabilities(surfaces=['browser'], actions=['open'], modes=['dom']))
+
+    async def close(job):
+        pass
+
+    driver.close = close
+    queue = DeviceQueue(tmp_path / 'cur.sqlite')
+    delegation = job()
+    queue.submit(delegation)
+    def invalid_retry(context):
+        assert 'action: Field required' in context.correction
+        return {'kind': 'act', 'reason': 'PRIVATE_MODEL_TEXT'}
+    model = ScriptedModel([{'kind': 'act', 'reason': 'PRIVATE_MODEL_TEXT'}, invalid_retry])
+    asyncio.run(CurWorker(queue, model, driver, lambda _: True).execute(*queue.claim()))
+    terminal, events = queue.snapshot(delegation.delegation_id, 0)
+    assert CurResult.model_validate_json(terminal).status == 'failed'
+    assert [item['kind'] for item in events] == ['cur.started', 'cur.model.started', 'cur.model.failed', 'cur.model.started', 'cur.model.failed']
+    assert 'ValidationError' in events[-1]['payload']
+    assert '"path": "action"' in events[-1]['payload']
+    assert 'PRIVATE_MODEL_TEXT' not in events[-1]['payload']
+
+
+def test_desktop_wait_then_bind_assessment_without_replay(tmp_path):
+    from artorias_shared.cur.contracts import Observation, DelegateRequest
+
+    calls = []
+    class Driver:
+        capabilities = Capabilities(surfaces=['desktop'], actions=['observe','wait'], modes=['visual'])
+
+        async def execute(self, job, epoch, seq, action):
+            calls.append(action.type)
+            obs = Observation(observation_id=str(seq),surface_id='window',epoch=epoch,url='')
+            return Outcome(Receipt(action_id=str(seq),execution='returned',observation=obs))
+
+        async def close(self, job):
+            pass
+
+    request = DelegateRequest(surface={'kind':'desktop','app_id':'fixture'},goal='inspect',
+                              success_criteria=['ready'])
+    q = DeviceQueue(tmp_path/'desktop.sqlite')
+    q.submit(job().model_copy(update={'request':request}))
+    def finish(ctx):
+        assert ctx.pending_action_id == '1' and ctx.observation.observation_id == '2'
+        assert len(ctx.history)==2 and ctx.history[0].assessment is None
+        return dict(kind='done', reason='ready', assessment=dict(status='achieved', conclusion='ready'))
+
+    model = ScriptedModel([
+        dict(kind='act',reason='inspect',action=dict(type='observe',surface_id='window')),
+        dict(kind='act',reason='loading',action=dict(type='wait',surface_id='window',duration_ms=100)),
+        finish])
+    asyncio.run(CurWorker(q,model,Driver(),lambda _:True).execute(*q.claim()))
+    result = CurResult.model_validate_json(q.get('d')['result'])
+    assert result.status=='candidate_done' and result.decisions==3
+    assert calls == ['observe','wait']
+    _, events = q.snapshot('d', 0)
+    import json
+    assert json.loads(events[-1]['payload'])['assessment']['action_id']=='1'
+
+
+def test_missing_action_field_retries_and_runs_corrected_action_once(tmp_path):
+    used = []
+
+    class Driver:
+        capabilities = Capabilities(surfaces=['browser'], actions=['open'], modes=['dom'])
+
+        async def execute(self, job, epoch, seq, action):
+            used.append(action.type)
+            return Outcome(Receipt(action_id=str(seq), execution='returned'))
+
+        async def close(self, job):
+            pass
+
+    def repair(context):
+        assert 'action.url: Field required' in context.correction
+        assert not used
+        return dict(kind='act', reason='open', action=dict(type='open', url='https://example.com'))
+
+    q = DeviceQueue(tmp_path/'cur.sqlite')
+    q.submit(job())
+    model = ScriptedModel([
+        dict(kind='act', reason='open', action=dict(type='open')),
+        repair,
+        dict(kind='blocked', reason='stop', assessment=dict(status='uncertain', conclusion='No observation')),
+    ])
+    asyncio.run(CurWorker(q, model, Driver(), lambda _: True).execute(*q.claim()))
+    assert used == ['open']
+    assert q.get('d')['decisions'] == 3
+
+
+@pytest.mark.parametrize(('kind', 'status', 'execution'), [
+    ('observe', 'blocked', 'not_executed'),
+    ('open', 'needs_reconciliation', 'unknown'),
+])
+def test_browser_error_reaches_result_with_correct_execution_state(tmp_path, kind, status, execution):
+    from artorias_local_app.cur_browser import BrowserCurDriver
+    from artorias_shared.browser import BrowserError
+    import json
+
+    reason = 'browser_session_not_created; use browser_open with an allowed URL first'
+    if kind == 'open':
+        reason = 'browser_navigation_failed; timed out'
+
+    class BrowserDriver:
+        async def observe(self, *args):
+            raise BrowserError(reason)
+
+        async def navigation_approval(self, *args):
+            return None
+
+        async def open(self, *args, **kwargs):
+            raise BrowserError(reason)
+
+        async def close_scope(self, *args):
+            pass
+
+        async def resume_cur(self, *args, **kwargs):
+            return None
+
+        async def park_cur(self, *args):
+            pass
+
+    adapter = BrowserCurDriver(SimpleNamespace(driver=BrowserDriver()), None)
+    adapter.live = lambda _: True
+    action = dict(type='observe', surface_id='tab') if kind == 'observe' else dict(type='open', url='https://example.com')
+    q = DeviceQueue(tmp_path/'cur.sqlite')
+    q.submit(job())
+    asyncio.run(CurWorker(q, ScriptedModel([dict(kind='act', reason='test', action=action)]),
+                         adapter, adapter.live).execute(*q.claim()))
+    terminal, events = q.snapshot('d', 0)
+    result = CurResult.model_validate_json(terminal)
+    assert (result.status, result.reason) == (status, reason)
+    receipt = json.loads(events[-1]['payload'])
+    assert (receipt['status'], receipt['error']) == (execution, reason)
+
+
+def test_cur_runs_driver_action_outside_old_default_list(tmp_path):
+    calls = []
+
+    class Driver:
+        capabilities = Capabilities(surfaces=['browser'], actions=['open', 'close'], modes=['dom'])
+
+        async def execute(self, job, epoch, seq, action):
+            calls.append(action.type)
+            return Outcome(Receipt(action_id=str(seq), execution='returned'))
+
+        async def close(self, job):
+            pass
+
+    queue = DeviceQueue(tmp_path/'cur.sqlite')
+    queue.submit(job())
+    model = ScriptedModel([
+        dict(kind='act', reason='Close tab', action=dict(type='close', surface_id='tab')),
+        dict(kind='blocked', reason='Stop', assessment=dict(status='achieved', conclusion='Tab closed')),
+    ])
+    asyncio.run(CurWorker(queue, model, Driver(), lambda _: True).execute(*queue.claim()))
+    assert calls == ['close']

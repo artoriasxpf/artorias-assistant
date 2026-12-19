@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
-from artorias_shared.cur.contracts import Action, Decision, DelegateRequest
+from artorias_shared.cur.contracts import Action, Decision, DelegateRequest, LegacyDelegateRequest
 from artorias_runtime.tools.policy import step_tools
 
 
@@ -24,13 +24,18 @@ def test_decision_single_action_and_scope():
 
 def test_delegate_file_scope_and_groups():
     args=dict(surface={'kind':'browser','url':'https://example.com'},goal='read',success_criteria=['title'])
-    assert DelegateRequest(**args)
+    request = DelegateRequest(**args, capture_paths=['frame.png'])
+    driver_actions = ['list_surfaces', 'observe', 'click', 'capture', 'download']
+    assert request.available_actions(driver_actions) == ['list_surfaces', 'observe', 'click', 'capture']
+    legacy = LegacyDelegateRequest(**args, allowed_actions=['observe'])
+    assert legacy.available_actions(driver_actions) == ['observe']
+    assert 'allowed_actions' not in DelegateRequest.model_json_schema()['properties']
     with pytest.raises(ValidationError):
         DelegateRequest(**args,owner='alice')
     with pytest.raises(ValidationError):
         DelegateRequest(**args,allowed_actions=['upload'])
     with pytest.raises(ValidationError):
-        DelegateRequest(**args,allowed_actions=['download'],download_paths=['../secret'])
+        DelegateRequest(**args,download_paths=['../secret'])
     tools=[SimpleNamespace(name=n) for n in ('delegate_computer_use','browser_open','project_read')]
     assert [t.name for t in step_tools(tools,['computer_use'])]==['delegate_computer_use']
     assert [t.name for t in step_tools(tools,['project_read'])]==['project_read']

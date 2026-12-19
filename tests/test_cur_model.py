@@ -9,12 +9,16 @@ def context():
     return DecisionContext(DelegateRequest(surface={'kind':'browser','url':'https://example.com'},goal='Inspect',success_criteria=['read']),
         Capabilities(surfaces=['browser'],actions=['open','observe'],modes=['dom','hybrid']))
 
-def test_provider_payload_and_usage():
+def test_provider_payload_and_usage(monkeypatch):
+    monkeypatch.setenv('ARTORIAS_REQUEST_MAX_BYTES', '1')
     def handler(req):
         data=json.loads(req.content)
         assert req.url.path=='/compatible-mode/v1/chat/completions'
         assert req.headers['authorization']=='Bearer test'
         assert data['model']=='test-model'
+        context_data = json.loads(data['messages'][1]['content'][0]['text'])
+        assert context_data['available_actions'] == ['open','observe']
+        assert 'allowed_actions' not in context_data
         assert data['messages'][1]['content'][1]['image_url']['url'].startswith('data:image/png;base64,')
         return httpx.Response(200,json={'choices':[{'message':{'content':'{"kind":"done","reason":"observed"}'}}],'usage':{'prompt_tokens':15,'completion_tokens':8}})
     model=OpenAICompatibleCurModel(ModelConfig('https://example.com/compatible-mode/v1','test-model','test',True),transport=httpx.MockTransport(handler))

@@ -82,10 +82,17 @@ class ConditionPending(ModelBudgetBoundary):
 
 
 def park_condition(db, run, wait):
+    due_ms = wait['due_ms']
+    if wait['kind'] == 'cur':
+        # CUR signals completion by setting due_ms to zero. Recheck here
+        # in case completion was recorded before the scheduler parked.
+        ready = db.execute('SELECT 1 FROM cur_delegations WHERE id=? AND result IS NOT NULL',
+                           (wait['correlation_id'],)).fetchone()
+        due_ms = 0 if ready else 2**63 - 1
     db.execute("""INSERT INTO wait_conditions(unit_id,run_id,kind,correlation_id,due_ms)
         VALUES(?,?,?,?,?) ON CONFLICT(unit_id) DO UPDATE SET
         kind=excluded.kind,correlation_id=excluded.correlation_id,due_ms=excluded.due_ms""",
-        (run['unit_id'], run['id'], wait['kind'], wait['correlation_id'], wait['due_ms']))
+        (run['unit_id'], run['id'], wait['kind'], wait['correlation_id'], due_ms))
 
 
 def wake_conditions(db, now):

@@ -2,6 +2,8 @@
 import json
 from dataclasses import dataclass, field
 
+from artorias_shared.token_budget import token_limits
+
 
 @dataclass(frozen=True)
 class ModelMetadata:
@@ -137,9 +139,7 @@ def model_token_limits(metadata: ModelMetadata | None, identity: str = 'unknown'
         raise ModelMetadataError(
             f'model_metadata_missing: {identity} 缺少 {missing}。请补全 model_metadata 后重试。'
         )
-    output = min(window * 15 // 100, max_output)
-    safety = max(512, window // 50)
-    input_limit = window - output - safety
+    output, input_limit = token_limits(window, max_output)
     if output <= 0 or input_limit <= 0:
         raise ModelMetadataError(f'model_metadata_invalid: {identity} 的输入或输出预算不足。')
     return ModelTokenLimits(window, output, input_limit)

@@ -29,7 +29,7 @@ NETWORK_ERROR = re.compile(
 )
 DOMAIN_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 ANSI_STYLE = re.compile(r'\x1b\[[0-9;]*m')
-SELECTOR = 'a[href],button,input:not([type=hidden]),textarea,select,[role=button],[role=link],[role=checkbox],[role=combobox],[role=textbox],[contenteditable=true]'
+SELECTOR = 'a[href],button,input:not([type=hidden]),textarea,select,[role=button],[role=link],[role=checkbox],[role=combobox],[role=textbox],[role=slider],[contenteditable=true]'
 DIALOG_SELECTOR = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]'
 VISIBLE_DIALOG = """e => {
  const r=e.getBoundingClientRect(), s=getComputedStyle(e);
@@ -162,6 +162,8 @@ class Session:
     guard: TunnelGuard | None = None
     system_proxy: dict | None = None
     site_allowed: Callable[[str], bool] | None = None
+    cur_site: str | None = None
+    cur_attached: bool = False
 
 
 class BrowserDriver:
@@ -302,6 +304,9 @@ class BrowserDriver:
                 except ValueError:
                     site = None
                 kind = classify(request)
+                if session.cur_site and request.method.upper() not in ('GET', 'HEAD', 'OPTIONS'):
+                    if not session.cur_attached or not session.site_allowed(session.cur_site):
+                        return await route.abort()
                 if not site:
                     navigation_issue(request, 'invalid_browser_url')
                     return await route.abort()
@@ -430,7 +435,43 @@ class BrowserDriver:
             raise BrowserError('browser_handoff_active; wait for the user to resume')
         return tab
 
-    async def open(self, scope, url, *, approved_origin=None, site_allowed=None):
+    async def resume_cur(self, scope, site, allowed, *, observe):
+        """Attach only to the web context from the same work unit and origin."""
+        async with self._lock:
+            session = self.sessions.get(scope)
+            if session is None or session.closed:
+                return None
+            if session.cur_site != site or session.handoff:
+                await self._close_scope(scope)
+                return None
+            async with session.lock:
+                if not allowed(site):
+                    return None
+                session.site_allowed = allowed
+                session.cur_attached = True
+                for tab in session.tabs.values():
+                    tab.observation = None
+                if not observe:
+                    return None
+                for tab in reversed(list(session.tabs.values())):
+                    if not tab.page.is_closed() and safe_url(tab.page.url).startswith(site + '/'):
+                        return await self._observe(tab)
+        return None
+
+    async def park_cur(self, scope):
+        """Leave the tabs open with delegated inputs and navigation disabled."""
+        async with self._lock:
+            session = self.sessions.get(scope)
+            if session is None or session.closed:
+                return
+            async with session.lock:
+                session.cur_attached = False
+                session.site_allowed = lambda _: False
+                session.write_origin = None
+                for tab in session.tabs.values():
+                    tab.observation = None
+
+    async def open(self, scope, url, *, approved_origin=None, site_allowed=None, cur_site=None):
         pending = await self.navigation_approval(scope, url)
         if pending and approved_origin != pending:
             raise BrowserError('navigation_approval_required')
@@ -440,6 +481,9 @@ class BrowserDriver:
                 raise BrowserError('browser_handoff_active')
             if site_allowed is not None:
                 session.site_allowed = site_allowed
+            if cur_site is not None:
+                session.cur_site = cur_site
+                session.cur_attached = True
             if pending:
                 session.grants.add(pending)
             self.check(url, session.grants)
@@ -530,7 +574,7 @@ class BrowserDriver:
                                disabled=item['disabled'],sensitive=item['sensitive'],bounds_css_px=item['position'],
                                **({'in_dialog':True} if item['in_dialog'] else {}),
                                **({'options':item['options']} if item['options'] else {})))
-        tab.observation={'id':obs,'stamp':stamp,'elements':elements,'revision':revision,'url':url}
+        tab.observation={'id':obs,'stamp':stamp,'elements':elements,'revision':revision,'url':url,'dialog_open':dialog_open}
         return {'tab_id':tab.ref,'observation_id':obs,'url':safe_url(url),
                 'title':title[:240],'text':text,'elements':public,'truncated':truncated,'dialog_open':dialog_open,
                 'untrusted_content':True}
@@ -575,17 +619,55 @@ class BrowserDriver:
             return {'url':safe_url(tab.page.url),'origin':origin(tab.page.url),'target':
                     dict({k:item[k] for k in ('role','name','type')}, destination=safe_url(item['href'] or item['form']) if item['href'] or item['form'] else None) if item else None}
 
-    async def act(self,scope,operation,tab_id,observation_id,element_ref=None,value=None,amount=None,file=None):
+    async def _click_point(self, tab, point):
+        observed = tab.observation
+        viewport = await tab.page.evaluate('() => [innerWidth, innerHeight, scrollX, scrollY]')
+        if observed.get('screenshot_viewport') != viewport:
+            raise BrowserActionStopped('visual_observation_required',
+                                       'Observe this viewport in hybrid mode before using a point target.')
+        width, height, *_ = viewport
+        x = min(width - 1, point[0] * width / 1000)
+        y = min(height - 1, point[1] * height / 1000)
+        candidates = [(item, handle) for item, handle in observed['elements'].values()
+                      if (not observed['dialog_open'] or item['in_dialog'])
+                      and item['position'][0] <= x < item['position'][0] + item['position'][2]
+                      and item['position'][1] <= y < item['position'][1] + item['position'][3]]
+        if candidates:
+            try:
+                index = await tab.page.evaluate(
+                    """([x, y, selector, handles]) => {
+                        const hit = document.elementFromPoint(x, y)?.closest(selector);
+                        return handles.indexOf(hit);
+                    }""", [x, y, SELECTOR, [handle for _, handle in candidates]])
+                if index >= 0:
+                    item, handle = candidates[index]
+                    current = await handle.evaluate(ELEMENT)
+                    if ((tab.revision, tab.page.url) == (observed['revision'], observed['url'])
+                            and current == {key: value for key, value in item.items() if key != 'in_dialog'}
+                            and not item['sensitive'] and not item['disabled']):
+                        return x, y
+            except Exception as exc:
+                raise BrowserActionStopped('visual_target_check_failed', 'Observe the page again.') from exc
+        raise BrowserActionStopped('visual_target_unavailable',
+                                   'Choose a visible, enabled control from a fresh observation.')
+
+    async def act(self,scope,operation,tab_id,observation_id,element_ref=None,value=None,amount=None,file=None, *, point=None):
         session=await self._session(scope)
         async with session.lock:
             tab,item,handle=await self._validate(session,tab_id,observation_id,element_ref)
+            if point is not None and (operation != 'click' or element_ref is not None):
+                raise BrowserActionStopped('invalid_point_target', 'Use a point only for click, without an element reference.')
+            position = await self._click_point(tab, point) if point is not None else None
             before=tab.observation['stamp']
             tab.observation=None
             tab.navigation_issue=None
             session.write_origin=origin(tab.page.url) if operation!='scroll' else None
             try:
                 if operation=='click':
-                    await handle.click(timeout=3000)
+                    if position is None:
+                        await handle.click(timeout=3000)
+                    else:
+                        await tab.page.mouse.click(*position)
                 elif operation=='fill':
                     if item['tag'] not in ('input','textarea') and item['role']!='textbox':
                         raise BrowserError('not a text input')
@@ -608,7 +690,7 @@ class BrowserDriver:
             except BrowserError:
                 raise
             except Exception as exc:
-                if operation=='click' and type(exc).__name__=='TimeoutError':
+                if operation=='click' and position is None and type(exc).__name__=='TimeoutError':
                     stopped = click_timeout(exc)
                     if tab.navigation_issue and stopped.execution_status=='unknown':
                         stopped = BrowserActionStopped(stopped.reason, f'{tab.navigation_issue}. {stopped.notice}',
@@ -646,7 +728,13 @@ class BrowserDriver:
                 stamp,*_=await self._snapshot(tab)
                 if stamp!=tab.observation['stamp']:
                     raise BrowserError('stale_observation; page changed before screenshot. Observe again.')
-                return await tab.page.screenshot(timeout=3000,mask=[tab.page.locator('input,textarea,[contenteditable=true]')])
+                viewport = await tab.page.evaluate('() => [innerWidth, innerHeight, scrollX, scrollY]')
+                image = await tab.page.screenshot(timeout=3000,mask=[tab.page.locator('input,textarea,[contenteditable=true]')])
+                if (tab.revision, tab.page.url) != (tab.observation['revision'], tab.observation['url']):
+                    raise BrowserError('stale_observation; page changed during screenshot. Observe again.')
+                if viewport == await tab.page.evaluate('() => [innerWidth, innerHeight, scrollX, scrollY]'):
+                    tab.observation['screenshot_viewport'] = viewport
+                return image
             except BrowserError:
                 raise
             except Exception as exc:

@@ -367,7 +367,8 @@ class BrowserService:
         async def browser_screenshot(**kwargs):
             """Save a masked PNG of the latest observation to this work unit's writable workspace.
             Call alone. Example: {"tab_id":"t","observation_id":"o"}. Use artifact_read with the
-            returned artifact_id to verify the PNG. Use the ID in deliveries, never the observation ID."""
+            returned artifact_id to verify and reference the saved PNG in deliveries. The preview URL
+            opens the image for the user. Common mistake: passing that URL to read_file."""
             self.assert_live(run)
             args=Observation.model_validate(kwargs)
             ws.authorize_execution('write')

@@ -10,7 +10,7 @@ import asyncio
 import json
 import math
 from pathlib import Path
-from .contracts import DelegateRequest,Capabilities,Observation
+from .contracts import DelegateRequest,LegacyDelegateRequest,Capabilities,Observation
 from .model import DecisionContext,ModelConfig,OpenAICompatibleCurModel,ScriptedModel
 
 def matches(expected,actual):
@@ -27,7 +27,8 @@ async def evaluate(path,model=None,input_price=None,output_price=None):
         report['cases']+=1
         target=case['expected_kind']=='act'
         report['targets' if target else 'rejections']+=1
-        ctx=DecisionContext(DelegateRequest.model_validate(case['request']),Capabilities.model_validate(case['capabilities']),
+        request_model = LegacyDelegateRequest if 'allowed_actions' in case['request'] else DelegateRequest
+        ctx=DecisionContext(request_model.model_validate(case['request']),Capabilities.model_validate(case['capabilities']),
                             Observation.model_validate(case['observation']) if case.get('observation') else None)
         images=[]
         for name in case.get('image_paths',[]):
@@ -41,7 +42,7 @@ async def evaluate(path,model=None,input_price=None,output_price=None):
         except Exception:
             continue
         d=reply.decision
-        legal=d.kind!='act' or (d.action.type in ctx.request.allowed_actions and d.action.type in ctx.capabilities.actions)
+        legal=d.kind!='act' or d.action.type in ctx.request.available_actions(ctx.capabilities.actions)
         report['legal']+=int(legal)
         if target:
             report['hits']+=int(legal and d.kind=='act' and matches(case['expected_action'],d.action.model_dump()))
