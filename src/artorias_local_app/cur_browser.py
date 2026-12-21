@@ -9,7 +9,7 @@ from artorias_runtime.workspace.artifacts import publish
 from artorias_runtime.permissions import fingerprint
 from artorias_shared.browser import origin,BrowserActionStopped,BrowserError
 from artorias_shared.ids import uid
-from artorias_shared.cur.contracts import BrowserSurface,Capabilities,Observation,Receipt,ElementTarget,PointTarget,LegacyDelegateRequest
+from artorias_shared.cur.contracts import BrowserSurface,Capabilities,Observation,Receipt,ElementTarget,PointTarget,LegacyDelegateRequest,VISUAL_INPUTS
 from artorias_device.cur.worker import Outcome, CurDriverError, READ_ONLY_ACTIONS
 
 def as_run(job):
@@ -59,7 +59,7 @@ class BrowserCurAuthorization:
 
     def _ref(self, grant, request):
         scope = [grant, self.config.base_url, self.config.model, self.config.media_enabled]
-        if not isinstance(request, LegacyDelegateRequest):
+        if not isinstance(request, LegacyDelegateRequest) or self.capabilities.visual_only:
             scope.append(self.capabilities.model_dump())
         return fingerprint(scope)
 
@@ -75,13 +75,34 @@ class BrowserCurAuthorization:
             return False
 
 class BrowserCurDriver:
-    def __init__(self,browser,workspace_factory,media_enabled=False):
+    def __init__(self,browser,workspace_factory,media_enabled=False, *, visual_only=False):
         self.browser,self.driver,self.workspace_factory=browser,browser.driver,workspace_factory
         self.media_enabled=media_enabled
         self.capabilities=Capabilities(surfaces=['browser'],actions=['open','list_surfaces','observe','click','type_text','select','scroll','wait','close','download','upload','capture'],
                                        modes=['dom','hybrid','temporal'] if media_enabled else ['dom'],
                                        coordinate_click=media_enabled)
+        self.visual_only = visual_only
+        if visual_only:
+            if not media_enabled:
+                raise ValueError('ARTORIAS_CUR_VISUAL_ONLY requires ARTORIAS_CUR_MEDIA_ENABLED=1')
+            self.capabilities = Capabilities(
+                surfaces=['browser'], modes=['visual'], coordinate_click=True,
+                actions=['open','list_surfaces','observe','screenshot','zoom','wait','close',
+                         'click','scroll',*VISUAL_INPUTS,'capture'])
         self.live=lambda _:False
+
+    async def release_inputs(self, job):
+        if self.visual_only:
+            try:
+                await self.driver.release_inputs(self.scope(job))
+            except Exception:
+                await self.close(job)
+                raise CurDriverError('Could not release held inputs; closed browser scope.') from None
+
+    def frame(self, scope, obs, epoch, images, timestamps):
+        state = self.driver.sessions[scope].tabs[obs['tab_id']].inputs.snapshot()
+        public = dict(obs, title='', text='', elements=[])
+        return self.observed(public, epoch, images, timestamps).model_copy(update=state)
     def scope(self,job):
         return (job.session_id,job.run_id,job.unit_id)
     def ok(self,job):
@@ -89,6 +110,7 @@ class BrowserCurDriver:
     async def handoff(self,job):
         if not self.ok(job) or getattr(self.driver,'headless',True):
             return False
+        await self.release_inputs(job)
         await self.driver.handoff(self.scope(job),True)
         return True
 
@@ -106,9 +128,12 @@ class BrowserCurDriver:
             raise CurDriverError(str(exc)) from exc
         if output and self.ok(job):
             self.browser.observation(as_run(job), output)
+            if self.visual_only:
+                return self.frame(self.scope(job), output, epoch, (), ())
             return self.observed(output, epoch)
 
     async def release(self, job, *, retain):
+        await self.release_inputs(job)
         if retain and self.ok(job):
             session=getattr(self.driver,'sessions',{}).get(self.scope(job))
             if not session or not session.handoff:
@@ -150,6 +175,24 @@ class BrowserCurDriver:
             if not self.capabilities.coordinate_click:
                 return rejected('Coordinate clicks require visual observations to be enabled.')
             point = (target.x, target.y)
+        if action.type not in job.request.available_actions(self.capabilities.actions):
+            return rejected('Action outside authorized scope')
+        if self.visual_only:
+            if action.type == 'click' and not point:
+                return rejected('visual_observation_required; use a point')
+            if action.type == 'wait' and action.value is not None:
+                return rejected('incompatible_control; use duration_ms only')
+            if action.type == 'observe' and action.mode not in (None, 'visual'):
+                return rejected('visual_observation_required; use visual mode')
+            if action.type == 'scroll' and action.amount is not None:
+                return rejected('incompatible_control; use delta_x or delta_y')
+            session = self.driver.sessions.get(scope)
+            if session and any(t.inputs.held and (action.type in ('open','close','list_surfaces') or
+                    t.ref != getattr(action,'surface_id',None)) for t in session.tabs.values()):
+                return rejected('incompatible_control; release held inputs before switching tabs')
+        elif (action.type == 'scroll' and (point or action.amount is None) or
+              action.type == 'click' and (action.button != 'left' or action.count != 1)):
+            return rejected('incompatible_control; enable visual-only mode for extended gestures')
         ref = target.element_ref if isinstance(target, ElementTarget) else None
         images=[]
         timestamps=[]
@@ -159,9 +202,14 @@ class BrowserCurDriver:
                 pending=await self.driver.navigation_approval(scope,action.url)
                 if not self.ok(job): return rejected('Revoked before navigation')
                 output=await self.driver.open(scope,action.url,approved_origin=pending,site_allowed=allowed,cur_site=site)
-            elif action.type=='observe':
+            elif self.visual_only and action.type in (*VISUAL_INPUTS, 'click', 'scroll'):
+                output = await self.driver.visual_action(scope, action)
+            elif action.type == 'zoom':
+                await self.driver.describe_target(scope, action.surface_id, action.observation_id)
+                output = await self.driver.observe(scope, action.surface_id)
+            elif action.type in ('observe','screenshot'):
                 output=await self.driver.observe(scope,action.surface_id)
-                if action.mode in ('hybrid','visual','temporal'):
+                if not self.visual_only and action.mode in ('hybrid','temporal'):
                     if not self.media_enabled: return rejected('Media disabled')
                     if not self.ok(job): return rejected('Revoked before capture')
                     images.append(await self.driver.screenshot(scope,action.surface_id,output['observation_id']))
@@ -247,7 +295,24 @@ class BrowserCurDriver:
             return Outcome(Receipt(action_id=id,execution='unknown',effect='unknown',artifact_ids=artifacts))
         self.browser.observation(as_run(job),output)
         obs=output.get('observation',output)
-        observed=self.observed(obs,epoch,images,timestamps)
+        if self.visual_only:
+            try:
+                for region in ([None, action] if action.type == 'zoom' else [None]):
+                    if not self.ok(job):
+                        raise BrowserError('Authorization revoked before frame capture')
+                    image = await self.driver.screenshot(scope, obs['tab_id'], obs['observation_id'], region=region)
+                    images.append(image)
+                    timestamps.append(int(time.time()*1000))
+            except BrowserError:
+                if action.type in READ_ONLY_ACTIONS:
+                    return rejected('browser_screenshot_failed; refresh the frame')
+                images.clear()
+                timestamps.clear()
+            if not self.ok(job):
+                return Outcome(Receipt(action_id=id,execution='unknown',effect='unknown',artifact_ids=artifacts))
+            observed = self.frame(scope, obs, epoch, images, timestamps)
+        else:
+            observed=self.observed(obs,epoch,images,timestamps)
         return Outcome(Receipt(action_id=id,execution='returned',observation=observed,
                        effect='verified' if artifacts else 'pending',artifact_ids=artifacts,
                        detail='condition_met='+str(output['condition_met']) if 'condition_met' in output else ''),tuple(images))

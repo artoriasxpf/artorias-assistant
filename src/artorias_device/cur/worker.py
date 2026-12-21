@@ -4,7 +4,7 @@ import json
 import time
 from dataclasses import dataclass
 from pydantic import ValidationError
-from artorias_shared.cur.contracts import CurResult, PointTarget, Receipt
+from artorias_shared.cur.contracts import CurResult, PointTarget, Receipt, VISUAL_INPUTS
 from artorias_shared.cur.model import DecisionContext, InvalidModelOutput
 from artorias_shared.cur.history import History, ContextTooLarge
 from .queue import CurBudgetExceeded
@@ -19,7 +19,7 @@ class CurDriverError(RuntimeError):
         self.outcome_unknown = outcome_unknown
 
 
-READ_ONLY_ACTIONS = frozenset({'observe', 'list_surfaces', 'wait'})
+READ_ONLY_ACTIONS = frozenset({'observe', 'list_surfaces', 'wait', 'screenshot', 'zoom'})
 
 
 @dataclass
@@ -57,6 +57,7 @@ class CurWorker:
     async def execute(self,job,epoch):
         key=job.delegation_id
         valid=lambda: self.valid(job)
+        visual = self.driver.capabilities.visual_only
         available=job.request.available_actions(self.driver.capabilities.actions)
         saved=self.queue.checkpoint(key)
         progress=saved.get('progress',[])
@@ -70,7 +71,7 @@ class CurWorker:
         require_check=bool(saved.get('require_check'))
         restored_pending=saved.get('pending_action_id')
         verify_input=any(item['action_id']==restored_pending and item['type'] in
-                         ('click','type_text','select','upload','download','capture') for item in progress)
+                         ('click','type_text','select','upload','download','capture','scroll',*VISUAL_INPUTS) for item in progress)
         failures=0
         unchanged=0
         pending=False
@@ -127,7 +128,7 @@ class CurWorker:
                 try:
                     reply=await self.model.decide(context,images)
                 except (ValidationError,InvalidModelOutput,json.JSONDecodeError) as exc:
-                    recovery=diagnostic(exc) if isinstance(exc,ValidationError) else dict(
+                    recovery=diagnostic(exc, visual=visual) if isinstance(exc,ValidationError) else dict(
                         error_type='INVALID_DECISION',execution_status='not_executed',
                         errors=[dict(path='decision',type='invalid_json',message='Return one JSON decision')])
                     issues=recovery['errors']
@@ -151,6 +152,10 @@ class CurWorker:
                     break
                 decision=reply.decision
                 action=decision.action
+                if decision.kind=='done' and visual and (not images or not latest or not latest.media_refs):
+                    correction='Get a fresh screenshot before reporting completion. If unavailable, report blocked.'
+                    self.queue.model_failed(job,epoch,number,'MissingFreshEvidence',[],issues=[dict(path='kind',message=correction)])
+                    continue
                 if decision.kind=='done' and saved and not latest:
                     correction='Get a fresh observation after resuming before claiming success. If impossible, report blocked.'
                     self.queue.model_failed(job,epoch,number,'MissingFreshEvidence',[],issues=[dict(path='kind',message=correction)])
@@ -168,6 +173,13 @@ class CurWorker:
                             result=CurResult(status='blocked',reason='Stale observation without observation capability')
                             break
                         issue='Use the latest surface and observation IDs or observe again.'
+                    elif visual and latest and (latest.pressed_buttons or latest.pressed_keys) and (
+                            action.type in ('open','close','list_surfaces') or action.surface_id != latest.surface_id):
+                        issue='Release buttons and modifiers on the current tab first.'
+                    elif visual and obs_id and (not images or not latest.media_refs):
+                        issue='Refresh with screenshot before input.'
+                    elif visual and action.type=='click' and not isinstance(target, PointTarget):
+                        issue='Use a point on the full frame.'
                     elif isinstance(target,PointTarget) and (not self.driver.capabilities.coordinate_click or
                             not images or not latest or not latest.media_refs):
                         issue='Choose a current element or observe in an available visual mode before a point click.'
@@ -235,7 +247,7 @@ class CurWorker:
                     images=outcome.images
                     if len(images)>4 or sum(map(len,images))>8_000_000:
                         images=()
-                        correction='Image too large. Use the text observation or observe in DOM mode.'
+                        correction='Image too large. Refresh the observation or request handoff.'
                     if latest:
                         evidence.append(latest.observation_id)
                     progress.append(dict(action_id=receipt.action_id,type=action.type,effect=receipt.effect,

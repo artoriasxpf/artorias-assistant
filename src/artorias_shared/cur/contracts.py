@@ -3,7 +3,8 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 VERSION = 1
-ActionType = Literal['open','list_surfaces','observe','click','type_text','select','scroll','wait','close','download','upload','capture']
+VISUAL_INPUTS = ('move','drag','mouse_down','mouse_up','keypress','key_down','key_up','type')
+ActionType = Literal['move','drag','mouse_down','mouse_up','keypress','key_down','key_up','type','zoom','screenshot','open','list_surfaces','observe','click','type_text','select','scroll','wait','close','download','upload','capture']
 Mode = Literal['dom','hybrid','visual','temporal']
 
 
@@ -91,9 +92,9 @@ class ElementTarget(Strict):
 
 
 class PointTarget(Strict):
-    kind: Literal['point'] = Field(description='Required target discriminator for coordinate clicks. Use only for click when capabilities.coordinate_click is true and the latest observation includes a viewport screenshot.')
-    x: int = Field(ge=0,le=1000,description='Required horizontal coordinate normalized to 0..1000 in the latest full viewport screenshot.')
-    y: int = Field(ge=0,le=1000,description='Required vertical coordinate normalized to 0..1000 in the latest full viewport screenshot.')
+    kind: Literal['point'] = Field(description='Required point discriminator. Use the latest full viewport screenshot, never a crop.')
+    x: int = Field(strict=True,ge=0,le=1000,description='Required horizontal coordinate normalized to 0..1000 in the latest full viewport screenshot.')
+    y: int = Field(strict=True,ge=0,le=1000,description='Required vertical coordinate normalized to 0..1000 in the latest full viewport screenshot.')
 
 
 Target = Annotated[ElementTarget | PointTarget, Field(discriminator='kind')]
@@ -131,14 +132,86 @@ class Wait(SurfaceAction):
     value: str | None = Field(default=None,max_length=8000,description='Optional visible text to check after the delay.')
 
 
+Button = Literal['left', 'middle', 'right']
+Key = Annotated[str, Field(pattern=r'^(?:[a-zA-Z0-9]|Control|Meta|Alt|Shift|Enter|Escape|Backspace|Tab|Space|Delete|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$')]
+
+
 class Scroll(ObservedAction):
-    type: Literal['scroll'] = Field(description='Required. Scroll the observed surface vertically.')
-    amount: int = Field(ge=-1200,le=1200,strict=True,description='Required signed distance in pixels. Positive scrolls down.')
+    type: Literal['scroll'] = Field(description='Required. Scroll the viewport or a pointed region.')
+    amount: int | None = Field(default=None,ge=-1200,le=1200,strict=True,description='Legacy vertical pixels. Required if delta_x and delta_y are omitted.')
+    delta_x: int = Field(default=0,ge=-1200,le=1200,strict=True,description='Optional horizontal CSS pixels, positive right.')
+    delta_y: int = Field(default=0,ge=-1200,le=1200,strict=True,description='Optional vertical CSS pixels, positive down. Use deltas or amount exclusively.')
+    target: PointTarget | None = Field(default=None,description='Optional wheel location on the latest screenshot. Omit to use the cursor.')
+
+    @model_validator(mode='after')
+    def distance(self):
+        if self.amount is not None and (self.delta_x or self.delta_y):
+            raise ValueError('Use amount or deltas, never both')
+        if not (self.amount or self.delta_x or self.delta_y):
+            raise ValueError('Supply a nonzero scroll distance')
+        return self
 
 
 class Click(ObservedAction):
     type: Literal['click'] = Field(description='Required. Click one current target.')
     target: Target = Field(description='Required observed element or a point on the latest screenshot when coordinate clicks are available.')
+    button: Button = Field(default='left',description='Optional mouse button, defaults to left.')
+    count: int = Field(default=1,strict=True,ge=1,le=3,description='Optional click count. Use 2 for double click.')
+
+
+class Motion(ObservedAction):
+    type: Literal['move','drag'] = Field(description='Required. Move from the current cursor or drag from start with the left button.')
+    start: PointTarget | None = Field(default=None,description='Required only for drag. Omit for move.')
+    via: list[PointTarget] = Field(default_factory=list,max_length=32,description='Optional ordered intermediate points within this single gesture.')
+    target: PointTarget = Field(description='Required end point of the motion.')
+
+    @model_validator(mode='after')
+    def endpoints(self):
+        if (self.type=='drag') != (self.start is not None):
+            raise ValueError('Supply start only and always for drag')
+        return self
+
+
+class MouseButton(ObservedAction):
+    type: Literal['mouse_down','mouse_up'] = Field(description='Required. Press or release at the current cursor across decisions.')
+    button: Button = Field(default='left',description='Optional button, defaults to left. Release the same button.')
+
+
+class KeyTransition(ObservedAction):
+    type: Literal['key_down','key_up'] = Field(description='Required. Hold or release a modifier across decisions.')
+    key: Literal['Shift','Alt','Control','Meta'] = Field(description='Required modifier. Release it before switching surfaces.')
+
+
+class KeyPress(ObservedAction):
+    type: Literal['keypress'] = Field(description='Required. Press one key or chord and release it.')
+    keys: list[Key] = Field(min_length=1,max_length=5,description='Required ordered keys. Put modifiers first, e.g. ["Control","a"].')
+
+    @model_validator(mode='after')
+    def chord(self):
+        if len(set(self.keys)) != len(self.keys) or set(self.keys[:-1]) - {'Control','Meta','Alt','Shift'}:
+            raise ValueError('Use distinct modifiers followed by one key')
+        return self
+
+
+class TypeText(ObservedAction):
+    type: Literal['type'] = Field(description='Required. Insert literal text at current editable focus.')
+    text: str = Field(min_length=1,max_length=8000,description='Required text to insert. Send Enter separately with keypress.')
+
+
+class Screenshot(SurfaceAction):
+    type: Literal['screenshot'] = Field(description='Required. Refresh the masked viewport without publishing a file.')
+
+
+class Zoom(ObservedAction):
+    type: Literal['zoom'] = Field(description='Required. Inspect a region alongside a fresh full viewport.')
+    top_left: PointTarget = Field(description='Required upper left of region.')
+    bottom_right: PointTarget = Field(description='Required lower right of region.')
+
+    @model_validator(mode='after')
+    def region(self):
+        if self.top_left.x >= self.bottom_right.x or self.top_left.y >= self.bottom_right.y:
+            raise ValueError('Choose a positive width and height')
+        return self
 
 
 class ElementAction(ObservedAction):
@@ -161,7 +234,7 @@ class Capture(ObservedAction):
 
 
 ActionSpec = Annotated[Open | ListSurfaces | Observe | Close | Wait | Scroll | Click |
-                       InputAction | Transfer | Capture, Field(discriminator='type')]
+                       InputAction | Transfer | Capture | Motion | MouseButton | KeyTransition | KeyPress | TypeText | Screenshot | Zoom, Field(discriminator='type')]
 _action_adapter = TypeAdapter(ActionSpec)
 
 
@@ -184,7 +257,7 @@ class BoundAssessment(Assessment):
 
 
 class Decision(Strict):
-    assessment: Assessment | None = Field(default=None,description='Required before a non-wait action or final decision when pending_action_id is present. Give status and conclusion. CUR binds the action ID. Omit while waiting for more evidence or when nothing is pending.')
+    assessment: Assessment | None = Field(default=None,description='Required before an input or final decision when pending_action_id is present. Give status and conclusion. CUR binds the action ID. Omit during wait, screenshot or zoom for more evidence or when nothing is pending.')
     kind: Literal['act','done','blocked','handoff'] = Field(description='Required decision kind. Act once, report candidate completion, explain a block or request handoff.')
     action: ActionSpec | None = Field(default=None,description='Required for kind=act. Omit for done, blocked or handoff.')
     reason: str = Field(min_length=1,max_length=1000,description='Required short user-facing summary of the intended action and target, e.g. Click the search box. For control decisions, summarize the outcome or blocker. Omit entered values, secrets and verbatim page text.')
@@ -210,6 +283,9 @@ class Observation(Strict):
     title: str = ''
     text: str = ''
     elements: list[dict] = Field(default_factory=list,max_length=100)
+    cursor: tuple[int,int] | None = None
+    pressed_buttons: list[Button] = Field(default_factory=list)
+    pressed_keys: list[str] = Field(default_factory=list)
     media_refs: list[str] = Field(default_factory=list,max_length=4)
     media_timestamps_ms: list[int] = Field(default_factory=list,max_length=4)
 
@@ -242,12 +318,19 @@ class Capabilities(Strict):
     coordinate_click: bool = Field(default=False, description='Optional driver capability. True enables point clicks on the latest visual observation.')
 
 
+    @property
+    def visual_only(self):
+        return self.modes == ['visual'] and self.coordinate_click
+
+
 def decision_schema(actions, modes, *, points=False):
     """Project the same discriminated validators onto the current driver's capabilities."""
     schema = Decision.model_json_schema()
     defs = schema['$defs']
     union = schema['properties']['action']['anyOf'][0]
     mapping = union['discriminator']['mapping']
+    if modes == ['visual'] and not points:
+        actions = [a for a in actions if a in ('open','list_surfaces','observe','screenshot','wait','close')]
     enabled = {key: ref for key, ref in mapping.items() if key in actions}
     union['discriminator']['mapping'] = enabled
     union['oneOf'] = [item for item in union['oneOf'] if item['$ref'] in enabled.values()]
@@ -266,8 +349,26 @@ def decision_schema(actions, modes, *, points=False):
                 del props['mode']
         if name == 'Click' and not points:
             props['target'] = {'$ref':'#/$defs/ElementTarget', 'description':'Required current element.'}
-    if not points or 'click' not in enabled:
+        if name == 'Click' and points and modes == ['visual']:
+            props['target'] = {'$ref':'#/$defs/PointTarget'}
+        if name == 'Scroll':
+            if not points or modes != ['visual']:
+                del props['target']
+            if modes != ['visual']:
+                del props['delta_x'], props['delta_y']
+                props['amount'] = dict(props['amount']['anyOf'][0], description='Required vertical pixels, positive down.')
+                defs[name]['required'].append('amount')
+            else:
+                del props['amount']
+        if name == 'Click' and modes != ['visual']:
+            del props['button'], props['count']
+        if name == 'Wait' and modes == ['visual']:
+            del props['value']
+    if not set(enabled).intersection({'move','drag','zoom'}) and not (points and set(enabled).intersection({'click','scroll'})):
         defs.pop('PointTarget', None)
+    if modes == ['visual'] and not set(enabled).intersection({'type_text','select','upload','download'}):
+        if not ('click' in enabled and not points):
+            defs.pop('ElementTarget', None)
     if not enabled:
         schema['properties'].pop('action')
         schema['properties']['kind']['enum'].remove('act')

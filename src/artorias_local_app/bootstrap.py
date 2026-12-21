@@ -82,7 +82,8 @@ def create_engine(data, store, **kwargs):
         browser = kwargs['browser_service']
         factory = kwargs['workspace_factory']
         queue = DeviceQueue(Path(data)/'cur.sqlite')
-        adapter = BrowserCurDriver(browser,factory,config.media_enabled)
+        adapter = BrowserCurDriver(browser,factory,config.media_enabled,
+                                   visual_only=os.getenv('ARTORIAS_CUR_VISUAL_ONLY') == '1')
         auth = BrowserCurAuthorization(browser,factory,config,adapter.capabilities)
         service = CurService(store,queue,WorkspaceCatalog(store).device_id,auth,auth.live)
         adapter.live = service.live

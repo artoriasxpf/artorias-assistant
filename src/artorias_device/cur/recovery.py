@@ -21,7 +21,7 @@ REFRESH = frozenset({
 })
 
 
-def diagnostic(exc):
+def diagnostic(exc, *, visual=False):
     issues = []
     tag = None
     for error in exc.errors(include_input=False, include_url=False, include_context=False)[:12]:
@@ -40,7 +40,10 @@ def diagnostic(exc):
         issues.append(dict(path=path,type=code,message=message))
     correction=dict(error_type='INVALID_DECISION', execution_status='not_executed', errors=issues)
     if tag:
-        correction.update(action_type=tag,allowed_fields=list(MODELS[tag].model_fields))
+        fields = list(MODELS[tag].model_fields)
+        if tag == 'scroll':
+            fields = [k for k in fields if k not in (('amount',) if visual else ('target','delta_x','delta_y'))]
+        correction.update(action_type=tag,allowed_fields=fields)
     return correction
 
 

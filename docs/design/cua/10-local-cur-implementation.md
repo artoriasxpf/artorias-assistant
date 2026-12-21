@@ -88,3 +88,26 @@ B 评测入口（不执行任何动作）：`python -m artorias_shared.cur.evalu
 每条 JSONL 的 schema 见模块文档字符串；按 mode 汇总合法率、目标首次命中率、
 拒绝集误派发次数、P50/P95、可用 token 统计。提供账号实际费率后才能估算费用。
 此工具及其小型单测验证评分逻辑，不替代真实 130 条脱敏数据集。
+
+## 视觉 Action 与串行 Agent Loop
+
+设置 ARTORIAS_CUR_ENABLED=1、ARTORIAS_CUR_MEDIA_ENABLED=1 和 ARTORIAS_CUR_VISUAL_ONLY=1，重启本地服务并创建新任务。默认保留原模式。切换后审批范围变化，需重新授权。
+
+每轮返回一个 Decision，Worker 分配 action_id，检查 scope、surface_id、observation_id，执行后返回 Receipt 与新画面。下一轮通过 assessment 评价实际效果。done、blocked、handoff 沿用 Decision.kind，取消沿用任务生命周期。
+
+| 动作 | 参数与语义 |
+| --- | --- |
+| move | target，可选 via 路径点 |
+| click | target、button、count |
+| mouse_down / mouse_up | 当前光标按下或释放 button |
+| drag | start、target、可选 via |
+| scroll | delta_x、delta_y（CSS 像素，右和下为正），可选 target |
+| type | text，输入到已聚焦的可编辑控件 |
+| keypress | keys，如 ["Control","a"] |
+| key_down / key_up | key，支持四种修饰键，跨轮保持 |
+| screenshot / wait | surface_id，wait 可带 duration_ms |
+| zoom | top_left、bottom_right，返回完整画面和局部截图 |
+
+坐标引用完整视口的 0–1000 范围。zoom 后以第一张全图定位。等待及截图可延后评估。观察携带 cursor、pressed_keys、pressed_buttons，切换标签前先释放，接管或退出时执行器清理。
+
+当前视觉模式仅支持受管浏览器。DOM 内容不发送给模型，驱动仍用页面元数据做授权、敏感字段和观察校验。输入框截图遮罩保持不变。上传、下载及元素引用操作继续使用默认模式；capture 发布截图须显式授权。

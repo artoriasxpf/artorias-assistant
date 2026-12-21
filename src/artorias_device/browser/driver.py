@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urljoin
 
 from artorias_shared.browser import BrowserActionStopped, BrowserError, origin
 
+from .visual import InputState, gesture, pixels
 from .access_policy import Mode, check_public, classify, decide
 from .network_guard import TunnelGuard, check_proxy_target
 from .system_proxy import system_browser_proxy
@@ -145,6 +146,7 @@ class Tab:
     ref: str = field(default_factory=ident)
     observation: dict | None = None
     revision: int = 0
+    inputs: InputState = field(default_factory=InputState)
     navigation_issue: str | None = None
     grants: set = field(default_factory=set)
 
@@ -720,7 +722,39 @@ class BrowserDriver:
             observed=await self._observe(tab)
             return {'condition_met':contains in observed['text'],'observation':observed}
 
-    async def screenshot(self,scope,tab_id,observation_id):
+    async def release_inputs(self, scope):
+        session = self.sessions.get(scope)
+        if session:
+            async with session.lock:
+                for tab in session.tabs.values():
+                    await tab.inputs.release(tab.page)
+                    tab.inputs.cursor = None
+
+    async def visual_action(self, scope, action):
+        session = await self._session(scope)
+        async with session.lock:
+            tab, _, _ = await self._validate(session, action.surface_id, action.observation_id)
+            viewport = await tab.page.evaluate('() => [innerWidth, innerHeight, scrollX, scrollY]')
+            if viewport != tab.observation.get('screenshot_viewport'):
+                raise BrowserActionStopped('visual_observation_required', 'Refresh the viewport.')
+            stamp, *_ = await self._snapshot(tab)
+            if stamp != tab.observation['stamp'] or (tab.revision, tab.page.url) != (
+                    tab.observation['revision'], tab.observation['url']):
+                raise BrowserActionStopped('stale_observation', 'Inspect the updated page.')
+            self._tab(session, action.surface_id)
+            tab.observation = None
+            tab.navigation_issue = None
+            session.write_origin = origin(tab.page.url) if action.type != 'scroll' else None
+            try:
+                await gesture(tab, action, viewport)
+                await tab.page.wait_for_timeout(100)
+                if tab.navigation_issue:
+                    raise BrowserError(tab.navigation_issue)
+                return await self._observe(tab)
+            finally:
+                session.write_origin = None
+
+    async def screenshot(self,scope,tab_id,observation_id, *, region=None):
         session=await self._session(scope)
         async with session.lock:
             tab,_,_=await self._validate(session,tab_id,observation_id)
@@ -729,11 +763,17 @@ class BrowserDriver:
                 if stamp!=tab.observation['stamp']:
                     raise BrowserError('stale_observation; page changed before screenshot. Observe again.')
                 viewport = await tab.page.evaluate('() => [innerWidth, innerHeight, scrollX, scrollY]')
-                image = await tab.page.screenshot(timeout=3000,mask=[tab.page.locator('input,textarea,[contenteditable=true]')])
+                options = {}
+                if region is not None:
+                    x, y = pixels(region.top_left, viewport)
+                    right, bottom = pixels(region.bottom_right, viewport)
+                    options['clip'] = dict(x=x,y=y,width=max(1,right-x),height=max(1,bottom-y))
+                image = await tab.page.screenshot(timeout=3000,**options,mask=[tab.page.locator('input,textarea,[contenteditable=true]')])
                 if (tab.revision, tab.page.url) != (tab.observation['revision'], tab.observation['url']):
                     raise BrowserError('stale_observation; page changed during screenshot. Observe again.')
-                if viewport == await tab.page.evaluate('() => [innerWidth, innerHeight, scrollX, scrollY]'):
-                    tab.observation['screenshot_viewport'] = viewport
+                if viewport != await tab.page.evaluate('() => [innerWidth, innerHeight, scrollX, scrollY]'):
+                    raise BrowserError('stale_observation; viewport changed during screenshot.')
+                tab.observation['screenshot_viewport'] = viewport
                 return image
             except BrowserError:
                 raise

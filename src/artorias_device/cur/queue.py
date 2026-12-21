@@ -213,7 +213,7 @@ class DeviceQueue:
         with self.tx() as db:
             for row in db.execute("SELECT * FROM cur_jobs WHERE status='active'").fetchall():
                 uncertain=db.execute("""SELECT 1 FROM cur_actions WHERE job=? AND
-                    (status='unknown' OR (status='executing' AND kind NOT IN ('observe','wait','list_surfaces')))""",
+                    (status='unknown' OR (status='executing' AND kind NOT IN ('observe','wait','list_surfaces','zoom','screenshot')))""",
                     (row['id'],)).fetchone()
                 old=db.execute("SELECT 1 FROM cur_checkpoints WHERE job=?",(row['id'],)).fetchone()
                 if uncertain or (row['actions'] and not old):

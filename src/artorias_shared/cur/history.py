@@ -5,6 +5,9 @@ from artorias_shared.token_budget import estimate_tokens, token_limits
 from .contracts import ActionSpec, BoundAssessment, Decision, Receipt
 
 
+SAMPLING = frozenset({'wait', 'screenshot', 'zoom'})
+
+
 class ContextTooLarge(ValueError):
     pass
 
@@ -20,7 +23,7 @@ class Turn:
     def wire(self, latest):
         observation = self.receipt.observation
         return {
-            'action': self.action.model_dump(exclude_none=True),
+            'action': self.action.model_dump(exclude_none=True, exclude_unset=True),
             'intent': self.intent,
             'receipt': self.receipt.model_dump(exclude={'observation'}),
             'observation': (None if not observation else
@@ -43,7 +46,7 @@ class History:
     def assess(self, decision: Decision):
         assessment = decision.assessment
         if assessment is None:
-            if self.pending is not None and not (decision.action and decision.action.type == 'wait'):
+            if self.pending is not None and not (decision.action and decision.action.type in SAMPLING):
                 raise ValueError('Missing assessment for pending action')
             return
         if self.pending is None:
@@ -59,7 +62,7 @@ class History:
         if decision.action.type in ('capture', 'download') and receipt.effect == 'verified' and receipt.artifact_ids:
             assessment = BoundAssessment(action_id=receipt.action_id, status='achieved',
                                          conclusion='Artifact publication verified by the driver.')
-        elif decision.action.type != 'wait':
+        elif decision.action.type not in SAMPLING:
             self.pending = len(self.turns)
         self.turns.append(Turn(decision.action, decision.reason, receipt, assessment,
                                receipt.action_id if assessment else None))
@@ -89,7 +92,7 @@ def render(data, turns, request, limit=INPUT_TOKENS, *, image_count=0):
     # Collapse completed runs of waits first, never the active tail.
     groups = []
     for i, item in enumerate(history):
-        if item['action']['type'] != 'wait':
+        if item['action']['type'] not in SAMPLING:
             groups.append(i)
     collapsed = False
     for start, end in reversed(list(zip(groups, groups[1:]))):
