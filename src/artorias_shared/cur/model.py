@@ -19,6 +19,16 @@ class ModelConfig:
 
     @classmethod
     def from_env(cls):
+        provider = os.getenv('ARTORIAS_CUR_PROVIDER', 'qwen').strip().lower()
+        if provider == 'deepseek':
+            key = (os.getenv('ARTORIAS_CUR_DEEPSEEK_API_KEY', '').strip()
+                   or os.getenv('DEEPSEEK_API_KEY', '').strip())
+            if not key:
+                raise ValueError('Set ARTORIAS_CUR_DEEPSEEK_API_KEY or DEEPSEEK_API_KEY for DeepSeek Flash')
+            return cls('https://api.deepseek.com', 'deepseek-flash', key,
+                       media_enabled=os.getenv('ARTORIAS_CUR_MEDIA_ENABLED') == '1')
+        if provider not in ('qwen', 'custom'):
+            raise ValueError('ARTORIAS_CUR_PROVIDER must be qwen, deepseek or custom')
         values = [os.getenv('ARTORIAS_CUR_' + suffix, '') for suffix in ('BASE_URL','MODEL','API_KEY')]
         if not all(values):
             raise ValueError('CUR requires ARTORIAS_CUR_BASE_URL, MODEL and API_KEY')
@@ -98,6 +108,8 @@ class OpenAICompatibleCurModel:
                   'An initial observation may come from a browser already open for this work unit. Continue from it if it serves the goal. Completion is only a candidate; provide observed facts. Schema: '+json.dumps(schema))
         request = {'model':self.config.model,'messages':[{'role':'system','content':prompt},{'role':'user','content':content}],
                    'temperature':0,'max_tokens':1600,'response_format':{'type':'json_object'}}
+        if self.config.model == 'deepseek-flash' and httpx.URL(self.config.base_url).host == 'api.deepseek.com':
+            request['thinking'] = {'type': 'disabled'}
         render(data, context.history, request, image_count=len(images))
         for image in images:
             if not image.startswith(b'\x89PNG\r\n\x1a\n'):
