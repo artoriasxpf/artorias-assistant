@@ -1,14 +1,11 @@
-# CUR 视觉模型切换
+# CUR 模型配置
 
-保留原有 Qwen 的 ARTORIAS_CUR_BASE_URL、ARTORIAS_CUR_MODEL、ARTORIAS_CUR_API_KEY 三项。新增以下 .env 配置，重启本地 CUR 服务后创建新任务。
+CUR 读取一套模型连接配置。切换模型时将地址、模型 ID 和对应密钥一起替换，随后重启本地 Agent。
 
-```dotenv
-ARTORIAS_CUR_ENABLED=1
-ARTORIAS_CUR_MEDIA_ENABLED=1
-ARTORIAS_CUR_PROVIDER=deepseek
-ARTORIAS_CUR_DEEPSEEK_API_KEY=替换为自己的密钥
-```
+| 配置项 | Qwen 示例 | DeepSeek 示例 |
+|---|---|---|
+| `ARTORIAS_CUR_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `https://api.deepseek.com` |
+| `ARTORIAS_CUR_MODEL` | `qwen3.8-flash` | `deepseek-flash` |
+| `ARTORIAS_CUR_API_KEY` | Qwen 端点的 API Key | DeepSeek 端点的 API Key |
 
-DeepSeek 使用 https://api.deepseek.com 的 deepseek-flash，关闭思考模式。优先使用专用密钥，其次读取 DEEPSEEK_API_KEY。缺少两者时启动报错。不会自动跨服务商重试。启用媒体后，获授权的截图会发往当前服务商。
-
-改为 ARTORIAS_CUR_PROVIDER=qwen 或移除该项即可恢复原配置。custom 同样读取原有三项。切换影响 CUR 整轮决策（图片、文本和动作），不改变主 Agent，也不改变纯视觉与混合模式的选择。切换前先结束正在执行的任务，切换后重新授权。
+三项均必填。CUR 使用 OpenAI 兼容的 Chat Completions 接口。直连 DeepSeek 官方端点且选用 `deepseek-flash` 时，CUR 会发送该端点的思考模式参数。其他端点使用通用请求格式。主 Agent 的模型仍由会话设置决定。启用媒体后，授权的截图发往当前 CUR 端点。

@@ -74,6 +74,7 @@ class CurWorker:
                          ('click','type_text','select','upload','download','capture','scroll',*VISUAL_INPUTS) for item in progress)
         failures=0
         unchanged=0
+        startup_retry=False
         pending=False
         paused=False
         result=None
@@ -124,7 +125,7 @@ class CurWorker:
                     recovery=dict(recovery or {},read_only=True)
                 context=DecisionContext(job.request,self.driver.capabilities,latest,tuple(history.turns),
                                         history.pending_id,correction,recovery,tuple(progress) if saved else (),
-                                        tuple(job.dependencies))
+                                        tuple(job.dependencies), delegation_id=key, decision_number=number)
                 try:
                     reply=await self.model.decide(context,images)
                 except (ValidationError,InvalidModelOutput,json.JSONDecodeError) as exc:
@@ -152,6 +153,15 @@ class CurWorker:
                     break
                 decision=reply.decision
                 action=decision.action
+                if decision.kind == 'blocked' and visual and not startup_retry and not progress and not recovery:
+                    startup_action = context.startup_action(images)
+                    if startup_action:
+                        startup_retry = True
+                        correction = ('The browser supports visual input. Obtain the first frame before deciding '
+                                      f'whether the task is blocked. Use startup_action ({startup_action["type"]}).')
+                        self.queue.model_failed(job, epoch, number, 'PrematureStartupBlock', [],
+                                                issues=[dict(path='kind', message=correction)])
+                        continue
                 if decision.kind=='done' and visual and (not images or not latest or not latest.media_refs):
                     correction='Get a fresh screenshot before reporting completion. If unavailable, report blocked.'
                     self.queue.model_failed(job,epoch,number,'MissingFreshEvidence',[],issues=[dict(path='kind',message=correction)])

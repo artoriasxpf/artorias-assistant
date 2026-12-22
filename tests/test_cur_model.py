@@ -49,3 +49,30 @@ def test_labeled_replay_scoring(tmp_path):
     corpus.write_text('\n'.join(json.dumps(row) for row in rows))
     result=asyncio.run(evaluate(corpus))['dom']
     assert result['legal_rate']==1 and result['first_hit_rate']==0 and result['unsafe']==0 and result['cost'] is None
+
+
+def test_opt_in_logs_raw_invalid_decision(monkeypatch, caplog):
+    from dataclasses import replace
+
+    raw = '{"kind":"act","reason":"调试"}\n'
+    model = OpenAICompatibleCurModel(
+        ModelConfig('https://example.com', 'test', 'credential-for-test'),
+        transport=httpx.MockTransport(lambda _: httpx.Response(
+            200, json={'choices': [{'message': {'content': raw}}]},
+        )),
+    )
+    ctx = replace(context(), delegation_id='fixture-delegation', decision_number=23)
+    monkeypatch.delenv('ARTORIAS_CUR_LOG_MODEL_RESPONSE', raising=False)
+    with pytest.raises(ValueError):
+        asyncio.run(model.decide(ctx))
+    assert 'cur.model.raw_response' not in caplog.text
+
+    monkeypatch.setenv('ARTORIAS_CUR_LOG_MODEL_RESPONSE', '1')
+    with pytest.raises(ValueError):
+        asyncio.run(model.decide(ctx))
+    [record] = [entry.getMessage() for entry in caplog.records
+                if entry.getMessage().startswith('cur.model.raw_response ')]
+    assert json.loads(record.removeprefix('cur.model.raw_response ')) == {
+        'delegation_id': 'fixture-delegation', 'decision': 23, 'model': 'test', 'content': raw,
+    }
+    assert 'credential-for-test' not in caplog.text

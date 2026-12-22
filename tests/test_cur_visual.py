@@ -182,18 +182,62 @@ def test_provider_visual_schema_tracks_frame_availability():
     adapter = BrowserCurDriver(Mock(),None,True,visual_only=True)
     model = OpenAICompatibleCurModel(ModelConfig('https://example.com','test','test',True),
                                     transport=httpx.MockTransport(handler))
-    ctx = DecisionContext(job().request,adapter.capabilities,
+    starting = DecisionContext(job().request, adapter.capabilities)
+    ctx = DecisionContext(job().request, adapter.capabilities,
                           Observation(surface_id='tab',observation_id='o',url='',epoch=1,media_refs=['frame']))
+    asyncio.run(model.decide(starting))
     asyncio.run(model.decide(ctx))
     asyncio.run(model.decide(ctx,(b'\x89PNG\r\n\x1a\nfixture',)))
+    expected_actions = [
+        {'type': 'open', 'url': starting.request.surface.url},
+        {'type': 'screenshot', 'surface_id': 'tab'},
+        None,
+    ]
     for i, payload in enumerate(payloads):
         prompt, message = payload['messages']
         data = json.loads(message['content'][0]['text'])
-        assert ('move' in data['available_actions']) == bool(i)
+        assert data['capabilities']['coordinate_click'] is True
+        assert 'move' in data['capabilities']['actions']
+        assert data['point_ready'] == (i == 2)
+        assert data['startup_action'] == expected_actions[i]
+        assert ('move' in data['available_actions']) == (i == 2)
         assert 'screenshot' in data['available_actions']
         schema = json.loads(prompt['content'].split('Schema: ')[-1])
         assert 'ElementTarget' not in schema['$defs']
-        assert ('Click' in schema['$defs']) == bool(i)
+        assert ('Click' in schema['$defs']) == (i == 2)
+
+
+
+def test_model_recovers_from_premature_block_and_opens_browser(tmp_path):
+    job_spec, adapter, tab = setup_browser(tmp_path)
+    queue = DeviceQueue(tmp_path/'startup.sqlite')
+    queue.submit(job_spec)
+
+    def initial_decision(ctx):
+        assert ctx.observation is None
+        tab.page.screenshot.assert_not_called()
+        return {'kind': 'blocked', 'reason': 'No screenshot yet'}
+
+    def open_after_feedback(ctx):
+        assert 'startup_action (open)' in ctx.correction
+        tab.page.screenshot.assert_not_called()
+        return {'kind': 'act', 'reason': 'Open approved page', 'action': ctx.startup_action(())}
+
+    model = ScriptedModel([
+        initial_decision,
+        open_after_feedback,
+        step('click', target=point(500,500)),
+        dict(kind='done', reason='Verified', assessment=dict(status='achieved', conclusion='Checked')),
+    ])
+    asyncio.run(CurWorker(queue, model, adapter, adapter.live).execute(*queue.claim()))
+
+    result = json.loads(queue.get('d')['result'])
+    assert (result['status'], result['actions'], result['decisions']) == ('candidate_done', 2, 4)
+    _, events = queue.snapshot('d', 0)
+    assert any(json.loads(event['payload']).get('error_type') == 'PrematureStartupBlock'
+               for event in events)
+    tab.page.mouse.click.assert_awaited_once()
+
 
 
 def test_chromium_visual_roundtrip(tmp_path, website):
