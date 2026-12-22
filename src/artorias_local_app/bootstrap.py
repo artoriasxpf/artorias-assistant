@@ -159,6 +159,8 @@ def create_app(data=None, runtime_factory=None):
                 for result in results:
                     if isinstance(result, Exception):
                         logging.getLogger(__name__).error('Local worker exited: %s', type(result).__name__)
+                if cur_service and hasattr(cur_service.worker.model, "aclose"):
+                    await cur_service.worker.model.aclose()
                 if browser_service:
                     await browser_service.close()
                 if memory:

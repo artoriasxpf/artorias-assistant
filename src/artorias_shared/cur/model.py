@@ -4,7 +4,12 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+import asyncio
+
+from openai import APIStatusError
 from typing import Callable, Protocol
 
 import httpx
@@ -13,6 +18,7 @@ from langchain_openai import ChatOpenAI
 
 from .contracts import Action, Capabilities, Decision, DelegateRequest, Observation
 from .history import Turn
+from .inference import (InferenceOptions, SessionCursor, fingerprint, image_count, input_cost, message_hash, provider_for, session_enabled)
 from .tool_context import QUERIES, Finish, build_messages, tools_for
 
 logger = logging.getLogger(__name__)
@@ -24,6 +30,7 @@ class ModelConfig:
     model: str
     api_key: str
     media_enabled: bool = False
+    inference: InferenceOptions = field(default_factory=InferenceOptions)
 
     @classmethod
     def from_env(cls):
@@ -39,7 +46,7 @@ class ModelConfig:
             url = None
         if not url or url.scheme != "https" or not url.host or url.userinfo or url.query or url.fragment:
             raise ValueError("ARTORIAS_CUR_BASE_URL must be a plain HTTPS base URL")
-        return cls(base_url, model, key, media_enabled=os.getenv("ARTORIAS_CUR_MEDIA_ENABLED") == "1")
+        return cls(base_url, model, key, media_enabled=os.getenv("ARTORIAS_CUR_MEDIA_ENABLED") == "1", inference=InferenceOptions.from_env())
 
 
 @dataclass(frozen=True)
@@ -103,6 +110,7 @@ class ModelReply:
     input_tokens: int | None = None
     output_tokens: int | None = None
     calls: tuple = ()
+    metrics: dict = field(default_factory=dict)
 
 
 class CurModel(Protocol):
@@ -117,40 +125,76 @@ class OpenAICompatibleCurModel:
     def __init__(self, config: ModelConfig, *, transport=None):
         self.config = config
         self.transport = transport
+        self.provider = provider_for(config)
+        self.cursors = OrderedDict()
+        self._client = None
+        self._loop = None
+
+    async def aclose(self):
+        self.cursors.clear()
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    @asynccontextmanager
+    async def connection(self):
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._loop is not loop:
+            if self._client is not None:
+                if not self._loop.is_closed():
+                    await self.aclose()
+                else:
+                    self.cursors.clear()
+            self._loop = loop
+            self._client = httpx.AsyncClient(
+                transport=self.transport, timeout=45, follow_redirects=False, trust_env=False,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60),
+            )
+        yield self._client
+
+    def chat(self, client, *, session=False):
+        extra = {}
+        reasoning = None
+        if self.config.inference.disable_thinking:
+            if self.provider == "qwen":
+                if session:
+                    reasoning = {"effort": "none"}
+                else:
+                    extra["enable_thinking"] = False
+            elif self.provider == "deepseek":
+                extra["thinking"] = {"type": "disabled"}
+        return ChatOpenAI(
+            model=self.config.model, base_url=self.config.base_url, api_key=self.config.api_key,
+            http_async_client=client, timeout=45, max_retries=0, temperature=0,
+            extra_body=extra or None, use_responses_api=session, reasoning=reasoning,
+            default_headers={"x-dashscope-session-cache": "enable"} if session else None,
+        )
 
     async def decide(self, context, images=()):
         if images and not self.config.media_enabled:
             raise ValueError("Visual media disabled")
         if len(images) > 4 or sum(map(len, images)) > 8_000_000:
             raise ValueError("Visual media exceeds per-request limit")
-        tools = tools_for(context, images)
-        names = {tool["function"]["name"] for tool in tools}
+        available = tools_for(context, images)
+        names = {tool["function"]["name"] for tool in available}
+        session = bool(session_enabled(self.config) and context.delegation_id and context.trace
+                       and context.decision_number is not None)
+        tools = tools_for(context, images, stable=True) if session else available
         started = time.monotonic()
-        async with httpx.AsyncClient(
-            transport=self.transport, timeout=45, follow_redirects=False, trust_env=False
-        ) as client:
-            extra = {}
-            if (
-                self.config.model == "deepseek-flash"
-                and httpx.URL(self.config.base_url).host == "api.deepseek.com"
-            ):
-                extra["thinking"] = {"type": "disabled"}
-            model = ChatOpenAI(
-                model=self.config.model,
-                base_url=self.config.base_url,
-                api_key=self.config.api_key,
-                http_async_client=client,
-                timeout=45,
-                max_retries=0,
-                temperature=0,
-                extra_body=extra or None,
-                use_responses_api=False,
-            )
+        key = context.delegation_id
+        # Pop before calling. Any error or invalid response leaves no reusable cursor.
+        cursor = self.cursors.pop(key, None)
+        reused = False
+        retained_images = 0
+        retained_tokens = 0
+        async with self.connection() as client:
+            chat = self.chat(client)
+            model = self.chat(client, session=True) if session else chat
 
             async def summarize(body):
                 if context.authorized and not context.authorized():
                     raise PermissionError()
-                answer = await model.ainvoke(
+                answer = await chat.ainvoke(
                     [
                         SystemMessage(
                             content=(
@@ -164,10 +208,36 @@ class OpenAICompatibleCurModel:
                 )
                 return answer.text
 
-            messages = await build_messages(context, images, tools, summarize)
-            if context.authorized and not context.authorized():
-                raise PermissionError()
-            response = await model.bind_tools(tools).ainvoke(messages)
+            messages = await build_messages(context, images, tools, summarize, available=available)
+            delta = cursor.delta(context, messages, tools, self.config.inference.max_session_images) if session and cursor else None
+
+            async def invoke(bound, inputs, **kwargs):
+                if context.authorized and not context.authorized():
+                    raise PermissionError()
+                return await bound.ainvoke(inputs, **kwargs)
+
+            bound = model.bind_tools(tools)
+            if delta is not None:
+                try:
+                    response = await invoke(bound, delta, previous_response_id=cursor.response_id, store=True)
+                    reused = True
+                    retained_images, retained_tokens = cursor.images, cursor.tokens
+                except APIStatusError as exc:
+                    if exc.status_code not in (400, 404, 410):
+                        raise
+                    logger.info("CUR session continuation rejected; rebuilding from local history")
+                    delta = None
+            if not reused:
+                try:
+                    response = await invoke(bound, messages, **({"store": True} if session else {}))
+                except APIStatusError as exc:
+                    if not session or exc.status_code not in (400, 404, 405, 422):
+                        raise
+                    # A deployment may not expose the Responses API. Preserve the
+                    # same local messages and retry using native Chat Completions.
+                    logger.warning("CUR session unavailable; using full-context Chat Completions")
+                    session = False
+                    response = await invoke(chat.bind_tools(available), messages)
         if os.getenv("ARTORIAS_CUR_LOG_MODEL_RESPONSE") == "1":
             logger.warning(
                 "cur.model.raw_response %s",
@@ -187,6 +257,7 @@ class OpenAICompatibleCurModel:
             or len({c["id"] for c in calls}) != len(calls)
             or any(not c["id"] or c["name"] not in names for c in calls)
             or response.response_metadata.get("finish_reason") in ("length", "content_filter")
+            or response.response_metadata.get("status") in ("incomplete", "failed", "cancelled")
         ):
             raise InvalidModelOutput("Expected complete, uniquely identified native tool calls")
         reason = response.text.strip()[:1000] or " → ".join(c["name"] for c in calls)
@@ -208,12 +279,29 @@ class OpenAICompatibleCurModel:
                 Action.model_validate(dict(call["args"], type=call["name"]))
             decision = Decision(kind="act", reason=reason, action=dict(first["args"], type=first["name"]))
         usage = response.usage_metadata or {}
+        response_id = response.response_metadata.get("id")
+        if session and response_id and decision.kind in ("act", "query") and not (context.correction or context.recovery):
+            count = retained_images + image_count(delta if reused else messages)
+            tokens = max(usage.get("input_tokens") or 0,
+                         retained_tokens + input_cost(delta if reused else messages, [] if reused else tools))
+            tokens += usage.get("output_tokens") or 0
+            if count <= self.config.inference.max_session_images:
+                self.cursors[key] = SessionCursor(
+                    response_id, context.epoch, context.decision_number, fingerprint(tools),
+                    tuple(map(message_hash, messages[:-1])), fingerprint(calls), count, tokens,
+                )
+                while len(self.cursors) > 32:
+                    self.cursors.popitem(last=False)
+        details = usage.get("input_token_details") or {}
+        metrics = dict(provider=self.provider, session_cache=session, session_reused=reused,
+                       cached_tokens=details.get("cache_read"), cache_creation_tokens=details.get("cache_creation"))
         return ModelReply(
             decision,
             int((time.monotonic() - started) * 1000),
             usage.get("input_tokens"),
             usage.get("output_tokens"),
             tuple(calls),
+            metrics,
         )
 
 

@@ -39,6 +39,9 @@ class BrowserCurAuthorization:
         target={'origin':site,'goal':request.goal,'success_criteria':request.success_criteria,'allowed_actions':request.available_actions(self.capabilities.actions),
                 'upload_paths':request.upload_paths,'download_paths':request.download_paths,
                 'capture_paths':request.capture_paths,'media_enabled':self.config.media_enabled,'provider':self.config.base_url,'model':self.config.model}
+        from artorias_shared.cur.inference import session_enabled
+        if session_enabled(self.config):
+            target['provider_session_cache'] = True
         if run.get('cur_inputs'):
             target['dependency_names'] = [item['name'] for item in run['cur_inputs']]
             target['dependency_digest'] = fingerprint(run['cur_inputs'])
@@ -46,7 +49,7 @@ class BrowserCurAuthorization:
         self.browser.assert_live(run)
         decision=ask({'kind':'browser_action','tool':'computer_use','target':target,
                             'allow_remember':False,'approve_scope':'task',
-                            'notice':'允许 CUR 执行此站点目标及所列动作？可见网页文本和直接依赖的结果（每项前 4000 字符）将发送到配置的模型服务；若已启用媒体，遮罩后的截图也将发送，仍可能含私密内容。文件仅限列出的路径；可撤销站点授权。'})
+                            'notice':'允许 CUR 执行此站点目标及所列动作？可见网页文本和直接依赖的结果（每项前 4000 字符）将发送到配置的模型服务；若已启用媒体，遮罩后的截图也将发送，仍可能含私密内容。启用 Session Cache 时，模型服务会保留多轮请求以复用上下文。文件仅限列出的路径；可撤销站点授权。'})
         if decision!='approve':
             return None
         self.browser.assert_live(run)
@@ -59,6 +62,9 @@ class BrowserCurAuthorization:
 
     def _ref(self, grant, request):
         scope = [grant, self.config.base_url, self.config.model, self.config.media_enabled]
+        from artorias_shared.cur.inference import session_enabled
+        if session_enabled(self.config):
+            scope.append('provider_session_cache')
         if not isinstance(request, LegacyDelegateRequest) or self.capabilities.visual_only:
             scope.append(self.capabilities.model_dump())
         return fingerprint(scope)

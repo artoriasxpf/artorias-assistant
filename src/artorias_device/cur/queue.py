@@ -121,15 +121,16 @@ class DeviceQueue(TraceStore):
         with self.tx() as db:
             if not db.execute("SELECT 1 FROM cur_jobs WHERE id=? AND status='active' AND epoch=?",(job.delegation_id,epoch)).fetchone():
                 raise ValueError('Lost device lease')
-            db.execute('INSERT INTO cur_model_calls(job,seq,latency_ms,input_tokens,output_tokens) VALUES(?,?,?,?,?)',
-                       (job.delegation_id,seq,reply.latency_ms,reply.input_tokens,reply.output_tokens))
+            db.execute('INSERT INTO cur_model_calls(job,seq,latency_ms,input_tokens,output_tokens,metrics) VALUES(?,?,?,?,?,?)',
+                       (job.delegation_id,seq,reply.latency_ms,reply.input_tokens,reply.output_tokens,json.dumps(reply.metrics)))
 
             reason = ' '.join(reply.decision.reason.split())
             self._progress(db, job.delegation_id, 'cur.model.finished', decision=seq,
                            assessment=assessment.model_dump() if assessment else None,
                            decision_kind=reply.decision.kind, latency_ms=reply.latency_ms,
                            input_tokens=reply.input_tokens, output_tokens=reply.output_tokens,
-                           reason=reason if len(reason) <= 160 else reason[:159] + '…')
+                           reason=reason if len(reason) <= 160 else reason[:159] + '…',
+                           **reply.metrics)
 
     def record(self,job,epoch,seq,receipt,*,checkpoint=None):
         with self.tx() as db:

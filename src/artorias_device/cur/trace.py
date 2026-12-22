@@ -31,6 +31,9 @@ class TraceStore:
             job TEXT, step_seq INTEGER, call_id TEXT, result TEXT,
             PRIMARY KEY(job,step_seq,call_id));
         """)
+        model_columns = {r[1] for r in db.execute("PRAGMA table_info(cur_model_calls)")}
+        if "metrics" not in model_columns:
+            db.execute("ALTER TABLE cur_model_calls ADD COLUMN metrics TEXT NOT NULL DEFAULT '{}'")
         existing = {r[1] for r in db.execute("PRAGMA table_info(cur_actions)")}
         for column in (
             "step_seq INTEGER",
