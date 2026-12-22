@@ -127,7 +127,6 @@ class BrowserCurDriver:
         except BrowserError as exc:
             raise CurDriverError(str(exc)) from exc
         if output and self.ok(job):
-            self.browser.observation(as_run(job), output)
             if self.visual_only:
                 return self.frame(self.scope(job), output, epoch, (), ())
             return self.observed(output, epoch)
@@ -153,7 +152,77 @@ class BrowserCurDriver:
             await self.driver.close_scope(self.scope(job))
         except BrowserError as exc:
             raise CurDriverError(str(exc)) from exc
-    async def execute(self,job,epoch,seq,action):
+    async def initial(self,job,epoch):
+        try:
+            restored = await self.resume(job,epoch)
+        except CurDriverError as exc:
+            if str(exc).split(';')[0] not in ('tab_unavailable','browser_observation_failed','browser_disconnected'):
+                raise
+            restored = None
+        if restored:
+            images=()
+            if self.visual_only:
+                images=(await self.driver.screenshot(self.scope(job),restored.surface_id,restored.observation_id),)
+                restored=restored.model_copy(update={'media_timestamps_ms':[int(time.time()*1000)]})
+            return restored,images
+        site=origin(job.request.surface.url)
+        obs,images=await self.driver.initial_cur(self.scope(job),site,
+            lambda value:value==site and self.ok(job),self.media_enabled)
+        return self.observed(obs,epoch,images,[int(time.time()*1000)]*len(images)),images
+
+    async def can_continue(self,job,action,latest):
+        if not self.visual_only or action.type not in ('type','keypress') or not self.ok(job):
+            return False
+        from artorias_device.browser.visual import guard
+        try:
+            tab=self.driver.sessions[self.scope(job)].tabs[latest.surface_id]
+            if not tab.observation or tab.observation['dialog_open'] or tab.observation['id']!=latest.observation_id:
+                return False
+            await guard(tab.page,editable=True)
+            return True
+        except Exception:
+            return False
+
+    async def dispatch(self,job,epoch,seq,action):
+        return await self.execute(job,epoch,seq,action,defer=True)
+
+    async def sample(self,job,epoch,action,outcome):
+        if not self.ok(job):
+            raise CurDriverError('Authorization revoked before sampling')
+        if not outcome.surface_id:
+            return await self.initial(job,epoch)
+        scope=self.scope(job)
+        surface=outcome.surface_id
+        if action.type=='wait' and action.value:
+            output=await self.driver.wait(scope,surface,action.value)
+        else:
+            output=await self.driver.observe(scope,surface)
+        return await self.capture_sample(job,epoch,action,output)
+
+    async def capture_sample(self,job,epoch,action,output):
+        scope=self.scope(job)
+        obs=output.get('observation',output)
+        mode=getattr(action,'mode',None)
+        images=[]
+        timestamps=[]
+        if self.visual_only or mode in ('hybrid','temporal'):
+            if not self.media_enabled:
+                raise CurDriverError('Media disabled')
+            for i in range(2 if mode=='temporal' or action.type=='zoom' else 1):
+                if i and mode=='temporal':
+                    await asyncio.sleep(.3)
+                    obs=await self.driver.observe(scope,obs['tab_id'])
+                if not self.ok(job):
+                    raise CurDriverError('Authorization revoked before capture')
+                region={'region':action} if i and action.type=='zoom' else {}
+                images.append(await self.driver.screenshot(scope,obs['tab_id'],obs['observation_id'],**region))
+                timestamps.append(int(time.time()*1000))
+        if not self.ok(job):
+            raise CurDriverError('Authorization revoked during capture')
+        state=self.frame(scope,obs,epoch,images,timestamps) if self.visual_only else self.observed(obs,epoch,images,timestamps)
+        return state,tuple(images)
+
+    async def execute(self,job,epoch,seq,action,*,defer=False):
         id=f'{job.delegation_id}-{seq}'
         def rejected(reason):
             return Outcome(Receipt(action_id=id,execution='not_executed',detail=reason))
@@ -194,42 +263,29 @@ class BrowserCurDriver:
               action.type == 'click' and (action.button != 'left' or action.count != 1)):
             return rejected('incompatible_control; enable visual-only mode for extended gestures')
         ref = target.element_ref if isinstance(target, ElementTarget) else None
-        images=[]
-        timestamps=[]
         artifacts=[]
+        options={'defer_observation':True} if defer else {}
         try:
             if action.type=='open':
                 pending=await self.driver.navigation_approval(scope,action.url)
                 if not self.ok(job): return rejected('Revoked before navigation')
-                output=await self.driver.open(scope,action.url,approved_origin=pending,site_allowed=allowed,cur_site=site)
+                output=await self.driver.open(scope,action.url,approved_origin=pending,site_allowed=allowed,cur_site=site,**options)
             elif self.visual_only and action.type in (*VISUAL_INPUTS, 'click', 'scroll'):
-                output = await self.driver.visual_action(scope, action)
-            elif action.type == 'zoom':
-                await self.driver.describe_target(scope, action.surface_id, action.observation_id)
-                output = await self.driver.observe(scope, action.surface_id)
-            elif action.type in ('observe','screenshot'):
-                output=await self.driver.observe(scope,action.surface_id)
-                if not self.visual_only and action.mode in ('hybrid','temporal'):
-                    if not self.media_enabled: return rejected('Media disabled')
-                    if not self.ok(job): return rejected('Revoked before capture')
-                    images.append(await self.driver.screenshot(scope,action.surface_id,output['observation_id']))
-                    timestamps.append(int(time.time()*1000))
-                    if action.mode=='temporal':
-                        await asyncio.sleep(.3)
-                        if not self.ok(job): return rejected('Revoked before capture')
-                        output=await self.driver.observe(scope,action.surface_id)
-                        images.append(await self.driver.screenshot(scope,action.surface_id,output['observation_id']))
-                        timestamps.append(int(time.time()*1000))
+                output = await self.driver.visual_action(scope, action,**options)
+            elif action.type in ('observe','screenshot','zoom','wait'):
+                if action.type=='zoom':
+                    await self.driver.describe_target(scope,action.surface_id,action.observation_id)
+                if defer:
+                    return Outcome(Receipt(action_id=id,execution='returned'),surface_id=action.surface_id)
+                if action.type=='wait' and action.value:
+                    output=await self.driver.wait(scope,action.surface_id,action.value)
+                else:
+                    output=await self.driver.observe(scope,action.surface_id)
             elif action.type=='list_surfaces':
                 return Outcome(Receipt(action_id=id,execution='returned',detail=json.dumps(await self.driver.tabs(scope))))
             elif action.type=='close':
                 await self.driver.close_tab(scope,action.surface_id)
                 return Outcome(Receipt(action_id=id,execution='returned',detail='Tab closed'))
-            elif action.type=='wait':
-                if action.value is None:
-                    output=await self.driver.observe(scope,action.surface_id)
-                else:
-                    output=await self.driver.wait(scope,action.surface_id,action.value)
             elif action.type in ('download','upload','capture'):
                 ws=self.workspace_factory(as_run(job))
                 ws.unit=job.unit_id
@@ -241,7 +297,7 @@ class BrowserCurDriver:
                         return rejected('Upload file changed after approval')
                     if not self.ok(job): return rejected('Revoked before upload')
                     output=await self.driver.act(scope,'upload',action.surface_id,action.observation_id,ref,
-                                file={'name':PurePosixPath(action.path).name,'mimeType':'application/octet-stream','buffer':data})
+                                **options,file={'name':PurePosixPath(action.path).name,'mimeType':'application/octet-stream','buffer':data})
                 elif action.type=='capture':
                     ws.authorize_execution('write')
                     ws.check_access(action.path,'write')
@@ -250,7 +306,7 @@ class BrowserCurDriver:
                     if len(image)>4*1024*1024 or not self.ok(job): return rejected('Capture exceeds limit or authorization revoked')
                     result=publish(ws,id,action.path,image,'cur_screenshot',action.observation_id)
                     artifacts.append(result['artifact_id'])
-                    output=await self.driver.observe(scope,action.surface_id)
+                    output={'tab_id':action.surface_id} if defer else await self.driver.observe(scope,action.surface_id)
                 else:
                     ws.authorize_execution('write')
                     ws.check_access(action.path,'write')
@@ -271,12 +327,12 @@ class BrowserCurDriver:
                     result=publish(ws,id,action.path,data,'cur_download',id)
                     artifacts.append(result['artifact_id'])
                     self.driver.forget_download(scope,id)
-                    output=await self.driver.observe(scope,action.surface_id)
+                    output={'tab_id':action.surface_id} if defer else await self.driver.observe(scope,action.surface_id)
             else:
                 if not self.ok(job): return rejected('Revoked before input')
                 output=await self.driver.act(scope,'fill' if action.type=='type_text' else action.type,
                     action.surface_id,action.observation_id,ref,value=getattr(action,'value',None),amount=getattr(action,'amount',None),
-                    **({'point': point} if point is not None else {}))
+                    **options,**({'point': point} if point is not None else {}))
         except BrowserActionStopped as exc:
             return Outcome(Receipt(action_id=id,execution='unknown' if exc.execution_status=='unknown' else 'not_executed',
                                    effect='unknown' if exc.execution_status=='unknown' else 'pending',detail=str(exc)))
@@ -293,26 +349,10 @@ class BrowserCurDriver:
                                    detail=output.get('navigation_issue') or 'Browser could not verify the action outcome.'))
         if not self.ok(job):
             return Outcome(Receipt(action_id=id,execution='unknown',effect='unknown',artifact_ids=artifacts))
-        self.browser.observation(as_run(job),output)
         obs=output.get('observation',output)
-        if self.visual_only:
-            try:
-                for region in ([None, action] if action.type == 'zoom' else [None]):
-                    if not self.ok(job):
-                        raise BrowserError('Authorization revoked before frame capture')
-                    image = await self.driver.screenshot(scope, obs['tab_id'], obs['observation_id'], region=region)
-                    images.append(image)
-                    timestamps.append(int(time.time()*1000))
-            except BrowserError:
-                if action.type in READ_ONLY_ACTIONS:
-                    return rejected('browser_screenshot_failed; refresh the frame')
-                images.clear()
-                timestamps.clear()
-            if not self.ok(job):
-                return Outcome(Receipt(action_id=id,execution='unknown',effect='unknown',artifact_ids=artifacts))
-            observed = self.frame(scope, obs, epoch, images, timestamps)
-        else:
-            observed=self.observed(obs,epoch,images,timestamps)
-        return Outcome(Receipt(action_id=id,execution='returned',observation=observed,
-                       effect='verified' if artifacts else 'pending',artifact_ids=artifacts,
-                       detail='condition_met='+str(output['condition_met']) if 'condition_met' in output else ''),tuple(images))
+        receipt=Receipt(action_id=id,execution='returned',effect='verified' if artifacts else 'pending',
+                        artifact_ids=artifacts,detail='condition_met='+str(output['condition_met']) if 'condition_met' in output else '')
+        if defer:
+            return Outcome(receipt,surface_id=obs['tab_id'])
+        observed,images=await self.capture_sample(job,epoch,action,output)
+        return Outcome(receipt.model_copy(update={'observation':observed}),images)

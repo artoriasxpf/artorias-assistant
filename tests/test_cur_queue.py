@@ -91,6 +91,8 @@ def test_desktop_wait_then_bind_assessment_without_replay(tmp_path):
     calls = []
     class Driver:
         capabilities = Capabilities(surfaces=['desktop'], actions=['observe','wait'], modes=['visual'])
+        async def initial(self,job,epoch):
+            return Observation(observation_id='first',surface_id='window',epoch=epoch,url=''),()
 
         async def execute(self, job, epoch, seq, action):
             calls.append(action.type)
@@ -166,6 +168,8 @@ def test_browser_error_reaches_result_with_correct_execution_state(tmp_path, kin
         reason = 'browser_navigation_failed; timed out'
 
     class BrowserDriver:
+        async def initial_cur(self,*args):
+            return dict(tab_id='tab',url='about:blank',title='',text='',elements=[],observation_id='initial'),()
         async def observe(self, *args):
             raise BrowserError(reason)
 
@@ -198,7 +202,11 @@ def test_browser_error_reaches_result_with_correct_execution_state(tmp_path, kin
     result = CurResult.model_validate_json(terminal)
     assert (result.status, result.reason) == (status, reason)
     receipt = json.loads(next(e['payload'] for e in events if e['kind']=='cur.action.finished'))
-    assert (receipt['status'], receipt['error']) == (execution, reason)
+    if kind=='observe':
+        assert receipt['status']=='returned'
+        assert q.steps('d')[0]['status']=='sample_failed'
+    else:
+        assert (receipt['status'], receipt['error']) == (execution, reason)
 
 
 def test_cur_runs_driver_action_outside_old_default_list(tmp_path):

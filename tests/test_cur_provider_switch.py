@@ -1,3 +1,4 @@
+from cur_fixtures import tool_response
 import asyncio
 import json
 import os
@@ -67,9 +68,9 @@ class CurProviderTests(unittest.TestCase):
                     self.assertEqual(req.url.host, 'dashscope.aliyuncs.com')
                     self.assertEqual(req.headers['authorization'], 'Bearer qwen-key')
                     self.assertNotIn('thinking', data)
-                self.assertTrue(data['messages'][1]['content'][1]['image_url']['url'].startswith('data:image/png;base64,'))
-                self.assertEqual(data['response_format']['type'], 'json_object')
-                return httpx.Response(200,json={'choices':[{'message':{'content':'{"kind":"done","reason":"ready"}'}}]})
+                self.assertTrue(data['messages'][-1]['content'][1]['image_url']['url'].startswith('data:image/png;base64,'))
+                self.assertIn('finish',[t['function']['name'] for t in data['tools']])
+                return tool_response(('finish',dict(kind='done',reason='ready')),usage=dict(prompt_tokens=15,completion_tokens=8,total_tokens=23))
             model = OpenAICompatibleCurModel(ModelConfig.from_env(), transport=httpx.MockTransport(handler))
             reply = asyncio.run(model.decide(ctx, (b'\x89PNG\r\n\x1a\nfixture',)))
             self.assertEqual(reply.decision.kind, 'done')

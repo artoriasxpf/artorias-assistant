@@ -16,11 +16,14 @@ class UnitSpec(SchemaObject):
     @model_validator(mode='after')
     def executor_scope(self):
         if self.executor_type == 'computer_use':
-            if self.computer_use is None or self.computer_use.surface.kind != 'browser':
-                raise ValueError('computer_use requires a browser surface')
-            origin(self.computer_use.surface.url)
+            if self.computer_use is None:
+                raise ValueError('computer_use requires a surface')
+            if self.computer_use.surface.kind=='browser':
+                origin(self.computer_use.surface.url)
+            elif self.computer_use.upload_paths or self.computer_use.download_paths or self.computer_use.capture_paths:
+                raise ValueError('Desktop delegation does not support browser file transfers')
             if self.tool_groups is not None and self.tool_groups != ['computer_use']:
-                raise ValueError('Keep non-browser work in a separate main_agent unit')
+                raise ValueError('Keep non-UI work in a separate main_agent unit')
             self.tool_groups = ['computer_use']
         elif self.computer_use is not None or 'computer_use' in (self.tool_groups or ()):
             raise ValueError('Set executor_type=computer_use and provide computer_use.surface')

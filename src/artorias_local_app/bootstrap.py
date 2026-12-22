@@ -33,7 +33,7 @@ def create_workspace(store, session, run=None, task=None, *, registry=None, step
     return WorkspaceService(store, session, run, task, step_key=step_key, registry=registry or build_registry(store))
 
 
-def create_engine(data, store, **kwargs):
+def create_engine(data, store, *, desktop_cur=None, **kwargs):
     from artorias_runtime.agent.service import DeepAgentRuntime
     kwargs.setdefault('workspace_factory', WorkspaceFactory(store, build_registry(store)))
     if 'tool_factory' not in kwargs and 'execution_service' not in kwargs:
@@ -75,7 +75,7 @@ def create_engine(data, store, **kwargs):
     if cur_enabled and 'cur_service' not in kwargs:
         from artorias_shared.cur.model import ModelConfig, OpenAICompatibleCurModel
         from artorias_device.cur.queue import DeviceQueue
-        from artorias_device.cur.worker import CurWorker
+        from artorias_local_app.cur_surfaces import SurfaceBinding, SurfaceWorker, Surfaces
         from artorias_runtime.cur.service import CurService
         from artorias_local_app.cur_browser import BrowserCurAuthorization, BrowserCurDriver
         config = ModelConfig.from_env()
@@ -85,9 +85,11 @@ def create_engine(data, store, **kwargs):
         adapter = BrowserCurDriver(browser,factory,config.media_enabled,
                                    visual_only=os.getenv('ARTORIAS_CUR_VISUAL_ONLY') == '1')
         auth = BrowserCurAuthorization(browser,factory,config,adapter.capabilities)
-        service = CurService(store,queue,WorkspaceCatalog(store).device_id,auth,auth.live)
+        surfaces=Surfaces(SurfaceBinding(adapter,auth,auth.live),desktop_cur)
+        service = CurService(store,queue,WorkspaceCatalog(store).device_id,surfaces.authorize,surfaces.live)
+        service.desktop_available = desktop_cur is not None
         adapter.live = service.live
-        service.worker = CurWorker(queue,OpenAICompatibleCurModel(config),adapter,service.live)
+        service.worker = SurfaceWorker(queue,OpenAICompatibleCurModel(config),surfaces,service.live)
         kwargs['cur_service'] = service
     return DeepAgentRuntime(Path(data), store, **kwargs)
 

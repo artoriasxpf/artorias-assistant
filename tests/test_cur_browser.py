@@ -50,6 +50,8 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
     class FakeDriver:
         state='initial'
         count=0
+        async def initial_cur(self,*args):
+            return dict(self.obs(),url='about:blank',text='',elements=[]),()
         async def navigation_approval(self,scope,url): return None
         def obs(self):
             self.count+=1
@@ -135,7 +137,7 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
             assert 'list_surfaces' in item['target']['allowed_actions']
             assert ('capture' in item['target']['allowed_actions']) == publish_capture
             assert 'upload' not in item['target']['allowed_actions']
-            assert not store.query('SELECT * FROM cur_delegations')
+            assert not queue.query('SELECT * FROM cur_delegations')
             assert not any('delegate_computer_use' in tools for tools in bound)
             assert len(bound)==int(publish_capture)
             store.decide(rid,{item['request_id']:'approve'},approval['seq'])
@@ -166,7 +168,7 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
                 await adapter.release(job, retain=True)
                 assert not existing.cur_attached
             cur.tick()
-            result=json.loads(store.query('SELECT result FROM cur_delegations')[0]['result'])
+            result=json.loads(queue.query('SELECT result FROM cur_delegations')[0]['result'])
             assert result['status']=='candidate_done',result
             progress = store.query("SELECT kind,payload FROM events WHERE kind LIKE 'cur.%' ORDER BY seq")
             assert progress[-1]['kind'] == 'cur.result'
@@ -183,7 +185,7 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
             if not real:
                 assert next(row for row in started if row['action'] == 'click')['element_ref'].startswith('e')
             assert all('value' not in row and 'url' not in row for row in started)
-            assert len(result['evidence_refs'])==5+int(publish_capture) and result['actions']==5+int(publish_capture)
+            assert len(result['evidence_refs'])==6+int(publish_capture) and result['actions']==5+int(publish_capture)
             assert result['media_bytes']>0
             if publish_capture:
                 from artorias_runtime.workspace.artifacts import read
@@ -197,7 +199,7 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
             assert store.query('SELECT due_ms FROM wait_conditions')[0]['due_ms'] == 0
             await drive()
             assert store.query('SELECT status FROM runs')[0]['status']=='completed',store.query("SELECT payload FROM events WHERE kind='run.failed'")
-            assert len(store.query('SELECT * FROM cur_delegations'))==1
+            assert len(queue.query('SELECT * FROM cur_delegations'))==1
             assert len(store.query("SELECT seq FROM events WHERE kind='condition.resumed'")) == 1
             assert not store.query('SELECT * FROM browser_captures')
             if not real and not publish_capture:
@@ -268,7 +270,7 @@ def test_child_discovers_browser_and_resumes_after_budget_pause(tmp_path,monkeyp
             if decline:
                 store.decide(rid,{item['request_id']:'reject'},approvals[-1]['seq'])
                 await drive()
-                assert not store.query('SELECT * FROM cur_delegations')
+                assert not queue.query('SELECT * FROM cur_delegations')
                 assert 'No action taken' in store.query("SELECT result FROM execution_units WHERE name='analyze'")[0]['result']
                 assert not driver.calls
                 return
@@ -281,7 +283,7 @@ def test_child_discovers_browser_and_resumes_after_budget_pause(tmp_path,monkeyp
             service.tick()
             await drive()
         assert store.query('SELECT status FROM runs')[0]['status']=='completed'
-        assert len(store.query('SELECT * FROM cur_delegations'))==1
+        assert len(queue.query('SELECT * FROM cur_delegations'))==1
         assert store.query("SELECT result FROM execution_units WHERE name='analyze'")[0]['result']=='Report from CUR'
         assert driver.calls==['open','observe','observe']
     asyncio.run(run())

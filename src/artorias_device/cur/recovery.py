@@ -2,6 +2,7 @@
 import asyncio
 from typing import get_args
 import httpx
+import openai
 from artorias_shared.cur.contracts import ActionSpec, ActionType, Decision
 
 TAGS = set(get_args(ActionType))
@@ -48,7 +49,9 @@ def diagnostic(exc, *, visual=False):
 
 
 def transient(exc):
-    if isinstance(exc,httpx.HTTPStatusError):
+    if isinstance(exc, openai.APIConnectionError):
+        return True
+    if isinstance(exc,(httpx.HTTPStatusError,openai.APIStatusError)):
         return exc.response.status_code in (408,429) or 500<=exc.response.status_code<600
     return isinstance(exc,(httpx.TransportError,TimeoutError,ConnectionError))
 

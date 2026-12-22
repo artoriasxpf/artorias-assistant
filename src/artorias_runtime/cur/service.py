@@ -1,7 +1,8 @@
-"""Main Agent durable outbox and local CUR port; no device loop in a tool call."""
+"""Bridge the device outbox to main-agent progress and completion events."""
 import asyncio
 import json
 import os
+from contextlib import contextmanager
 from langchain_core.tools import tool
 from artorias_runtime.permissions import fingerprint,tool_call
 from artorias_runtime.scheduler.waits import ConditionPending
@@ -17,14 +18,30 @@ class CurService:
     def __init__(self,store,queue,device_id,authorize,live_authorization):
         self.store,self.queue,self.device_id=store,queue,device_id
         self.authorize,self.live_authorization=authorize,live_authorization
+        self.store.cur_queue = queue
+        # Copy before dropping. Re-running after an interrupted copy is safe.
         with store.tx() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS cur_delegations(
-                id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, call_id TEXT NOT NULL,
-                digest TEXT NOT NULL, payload TEXT NOT NULL, result TEXT,
-                UNIQUE(unit_id,call_id))""")
+            for table, columns in (
+                ('cur_delegations','id,unit_id,call_id,digest,payload,result'),
+                ('cur_transcript_offsets','delegation_id,seq'),
+            ):
+                if not db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    continue
+                rows = db.execute(f"SELECT {columns} FROM main.{table}").fetchall()
+                with queue.tx() as device:
+                    placeholders = ','.join('?' for _ in columns.split(','))
+                    device.executemany(f"INSERT OR IGNORE INTO {table}({columns}) VALUES({placeholders})", rows)
+                    for row in rows:
+                        saved = device.execute(f"SELECT {columns} FROM {table} WHERE {columns.split(',')[0]}=?", (row[0],)).fetchone()
+                        if not saved or tuple(saved) != tuple(row):
+                            raise ValueError("Conflicting CUR migration. Original data preserved.")
+                db.execute(f"DROP TABLE main.{table}")
 
-            db.execute("""CREATE TABLE IF NOT EXISTS cur_transcript_offsets(
-                delegation_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)""")
+    @contextmanager
+    def _bridge(self):
+        with self.store.tx() as db:
+            db.execute("ATTACH DATABASE ? AS device", (str(self.queue.path),))
+            yield db
 
     @staticmethod
     def _event_payload(job):
@@ -75,17 +92,17 @@ class CurService:
             raise ValueError('Missing CUR call ID')
         id=fingerprint([run['session'],run['unit_id'],call])
         digest=fingerprint([request.model_dump(),ws.workspace['id'],ws.owner])
-        with self.store.tx() as db:
+        with self._bridge() as db:
             if not owned(db,run):
                 raise ValueError('Inactive work unit')
-            row=db.execute('SELECT * FROM cur_delegations WHERE id=?',(id,)).fetchone()
+            row=db.execute('SELECT * FROM device.cur_delegations WHERE id=?',(id,)).fetchone()
             if row:
                 if row['digest']!=digest:
                     raise ValueError('Delegation arguments changed')
                 if row['result']:
                     return CurResult.model_validate_json(row['result']).model_dump()
                 raise ConditionPending('cur',id)
-            previous=db.execute('SELECT result FROM cur_delegations WHERE unit_id=?',(run['unit_id'],)).fetchall()
+            previous=db.execute('SELECT result FROM device.cur_delegations WHERE unit_id=?',(run['unit_id'],)).fetchall()
             if previous:
                 return CurResult(status='blocked',reason='Earlier delegation is outstanding or needs manual reconciliation; do not repeat effects').model_dump()
         if ask is None:
@@ -104,10 +121,10 @@ class CurService:
             dependencies=inputs,
             upload_hashes=authorization.get("upload_hashes",{}) if isinstance(authorization,dict) else {},
             authorization_ref=authorization.get("authorization_ref","") if isinstance(authorization,dict) else "")
-        with self.store.tx() as db:
+        with self._bridge() as db:
             if not owned(db,run):
                 raise ValueError('Inactive work unit')
-            db.execute('INSERT INTO cur_delegations(id,unit_id,call_id,digest,payload) VALUES(?,?,?,?,?)',
+            db.execute('INSERT INTO device.cur_delegations(id,unit_id,call_id,digest,payload) VALUES(?,?,?,?,?)',
                        (id,job.unit_id,call,digest,job.model_dump_json()))
             event(db,run,'cur.accepted',self._event_payload(job))
             event(db,run,'cur.waiting',self._event_payload(job))
@@ -132,18 +149,19 @@ class CurService:
             return False
         rows=self.store.query("""SELECT u.status,r.status AS run_status,l.paused
           FROM execution_units u JOIN execution_steps s ON s.id=u.step_id JOIN runs r ON r.id=s.origin_run
-          JOIN cur_delegations d ON d.unit_id=u.id JOIN execution_limits l ON l.step_id=s.id
-          WHERE u.id=? AND r.id=? AND r.session=? AND d.id=? AND d.result IS NULL""",
-          (job.unit_id,job.run_id,job.session_id,job.delegation_id))
-        return bool(rows and rows[0]['status'] in ('running','ready','timer_waiting','waiting')
+          JOIN execution_limits l ON l.step_id=s.id
+          WHERE u.id=? AND r.id=? AND r.session=? """,
+          (job.unit_id,job.run_id,job.session_id))
+        return bool(rows and self.queue.query('SELECT 1 FROM cur_delegations WHERE id=? AND unit_id=? AND result IS NULL',
+                    (job.delegation_id,job.unit_id)) and rows[0]['status'] in ('running','ready','timer_waiting','waiting')
                     and not rows[0]['paused'] and rows[0]['run_status'] not in ('cancelled','failed','interrupted','completed')
                     and self.live_authorization(job))
 
     def tick(self):
-        for row in self.store.query('SELECT * FROM cur_delegations WHERE result IS NULL'):
+        for row in self.queue.query('SELECT * FROM cur_delegations WHERE result IS NULL'):
             job=Delegation.model_validate_json(row['payload'])
             self.queue.submit(job)
-            offsets = self.store.query('SELECT seq FROM cur_transcript_offsets WHERE delegation_id=?',
+            offsets = self.queue.query('SELECT seq FROM cur_transcript_offsets WHERE delegation_id=?',
                                        (job.delegation_id,))
             after = offsets[0]['seq'] if offsets else 0
             terminal, progress = self.queue.snapshot(job.delegation_id, after)
@@ -152,15 +170,15 @@ class CurService:
                 self.queue.respond(job.delegation_id,pause['request_id'],False)
                 continue
             if pause:
-                with self.store.tx() as db:
+                with self._bridge() as db:
                     db.execute("UPDATE wait_conditions SET due_ms=0 WHERE kind='cur' AND correlation_id=? AND due_ms<>0",
                                (job.delegation_id,))
             if not progress and not terminal:
                 continue
             run = {'session': job.session_id, 'id': job.run_id}
             fields = self._event_payload(job)
-            with self.store.tx() as db:
-                offset = db.execute('SELECT seq FROM cur_transcript_offsets WHERE delegation_id=?',
+            with self._bridge() as db:
+                offset = db.execute('SELECT seq FROM device.cur_transcript_offsets WHERE delegation_id=?',
                                     (job.delegation_id,)).fetchone()
                 last = offset['seq'] if offset else 0
                 for item in progress:
@@ -168,11 +186,11 @@ class CurService:
                         event(db, run, item['kind'], {**fields, **json.loads(item['payload'])})
                         last = item['seq']
                 if progress:
-                    db.execute("""INSERT INTO cur_transcript_offsets(delegation_id,seq) VALUES(?,?)
+                    db.execute("""INSERT INTO device.cur_transcript_offsets(delegation_id,seq) VALUES(?,?)
                         ON CONFLICT(delegation_id) DO UPDATE SET seq=excluded.seq""", (job.delegation_id, last))
                 if terminal:
                     result = CurResult.model_validate_json(terminal)
-                    changed = db.execute('UPDATE cur_delegations SET result=? WHERE id=? AND result IS NULL',
+                    changed = db.execute('UPDATE device.cur_delegations SET result=? WHERE id=? AND result IS NULL',
                                          (terminal, job.delegation_id))
                     if changed.rowcount:
                         event(db, run, 'cur.reconcile' if result.status == 'needs_reconciliation' else 'cur.result',

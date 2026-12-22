@@ -1,3 +1,4 @@
+from cur_fixtures import tool_response
 import asyncio
 import json
 import httpx
@@ -16,18 +17,18 @@ def test_provider_payload_and_usage(monkeypatch):
         assert req.url.path=='/compatible-mode/v1/chat/completions'
         assert req.headers['authorization']=='Bearer test'
         assert data['model']=='test-model'
-        context_data = json.loads(data['messages'][1]['content'][0]['text'])
-        assert context_data['available_actions'] == ['open','observe']
+        context_data = json.loads(data['messages'][-1]['content'][0]['text'])
+        assert context_data['available_actions'] == [t['function']['name'] for t in data['tools']]
         assert 'allowed_actions' not in context_data
-        assert data['messages'][1]['content'][1]['image_url']['url'].startswith('data:image/png;base64,')
-        return httpx.Response(200,json={'choices':[{'message':{'content':'{"kind":"done","reason":"observed"}'}}],'usage':{'prompt_tokens':15,'completion_tokens':8}})
+        assert data['messages'][-1]['content'][1]['image_url']['url'].startswith('data:image/png;base64,')
+        return tool_response(('finish',dict(kind='done',reason='ready')),usage=dict(prompt_tokens=15,completion_tokens=8,total_tokens=23))
     model=OpenAICompatibleCurModel(ModelConfig('https://example.com/compatible-mode/v1','test-model','test',True),transport=httpx.MockTransport(handler))
     reply=asyncio.run(model.decide(context(),(b'\x89PNG\r\n\x1a\nfixture',)))
     assert reply.decision.kind=='done' and reply.input_tokens==15
 
 @pytest.mark.parametrize('response',['{"kind":"act","reason":"x","action":[]}','{"kind":"done","reason":"x","owner":"admin"}','not JSON'])
 def test_invalid_output_fails_closed(response):
-    model=OpenAICompatibleCurModel(ModelConfig('https://example.com','test','key'),transport=httpx.MockTransport(lambda _:httpx.Response(200,json={'choices':[{'message':{'content':response}}]})))
+    model=OpenAICompatibleCurModel(ModelConfig('https://example.com','test','key'),transport=httpx.MockTransport(lambda _:httpx.Response(200,json={'choices':[{'message':{'role':'assistant','content':response}}]})))
     with pytest.raises(ValueError):
         asyncio.run(model.decide(context()))
 
@@ -58,7 +59,7 @@ def test_opt_in_logs_raw_invalid_decision(monkeypatch, caplog):
     model = OpenAICompatibleCurModel(
         ModelConfig('https://example.com', 'test', 'credential-for-test'),
         transport=httpx.MockTransport(lambda _: httpx.Response(
-            200, json={'choices': [{'message': {'content': raw}}]},
+            200, json={'choices': [{'message': {'role':'assistant','content': raw}}]},
         )),
     )
     ctx = replace(context(), delegation_id='fixture-delegation', decision_number=23)

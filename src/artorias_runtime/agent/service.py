@@ -55,6 +55,8 @@ class DeepAgentRuntime:
 
     def conversation_environment(self, catalog, session):
         environment = {'runtime_location': self.runtime_location, 'browser_available': bool(self.browser_service and not self.cur_service and self.runtime_location == 'local'), 'computer_use_available': bool(self.cur_service and self.runtime_location == 'local')}
+        if environment['computer_use_available'] and getattr(self.cur_service,'desktop_available',False):
+            environment['desktop_cur_available']=True
         try:
             binding = catalog.current(session)
         except PermissionError:

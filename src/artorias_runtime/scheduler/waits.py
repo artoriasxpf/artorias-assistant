@@ -86,8 +86,9 @@ def park_condition(db, run, wait):
     if wait['kind'] == 'cur':
         # CUR signals completion by setting due_ms to zero. Recheck here
         # in case completion was recorded before the scheduler parked.
-        ready = db.execute('SELECT 1 FROM cur_delegations WHERE id=? AND result IS NOT NULL',
-                           (wait['correlation_id'],)).fetchone()
+        ready = db.execute("""SELECT 1 FROM events WHERE run=? AND kind IN ('cur.result','cur.reconcile')
+                           AND json_extract(payload,'$.delegation_id')=? LIMIT 1""",
+                           (run['id'],wait['correlation_id'])).fetchone()
         due_ms = 0 if ready else 2**63 - 1
     db.execute("""INSERT INTO wait_conditions(unit_id,run_id,kind,correlation_id,due_ms)
         VALUES(?,?,?,?,?) ON CONFLICT(unit_id) DO UPDATE SET

@@ -1,3 +1,4 @@
+from cur_fixtures import tool_response
 """Exercise the real CUR loop and gesture dispatch with a recording browser page."""
 import asyncio
 import json
@@ -66,6 +67,7 @@ def setup_browser(tmp_path):
     driver._session = AsyncMock(return_value=session)
     driver._snapshot = AsyncMock(return_value=('stamp', [], [], 'hidden title','hidden body',False,False))
     driver.resume_cur = AsyncMock(return_value=None)
+    driver.initial_cur = AsyncMock(return_value=(dict(tab_id='blank',url='about:blank',title='',text='',elements=[],observation_id='initial'),(b'blank',)))
     driver.navigation_approval = AsyncMock(return_value=None)
 
     async def opened(*args, **kwargs):
@@ -177,7 +179,7 @@ def test_provider_visual_schema_tracks_frame_availability():
     payloads = []
     def handler(request):
         payloads.append(json.loads(request.content))
-        return httpx.Response(200,json={'choices':[{'message':{'content':'{"kind":"blocked","reason":"fixture"}'}}]})
+        return tool_response(('finish',dict(kind='done',reason='ready')),usage=dict(prompt_tokens=15,completion_tokens=8,total_tokens=23))
 
     adapter = BrowserCurDriver(Mock(),None,True,visual_only=True)
     model = OpenAICompatibleCurModel(ModelConfig('https://example.com','test','test',True),
@@ -194,7 +196,7 @@ def test_provider_visual_schema_tracks_frame_availability():
         None,
     ]
     for i, payload in enumerate(payloads):
-        prompt, message = payload['messages']
+        prompt, task, message = payload['messages']
         data = json.loads(message['content'][0]['text'])
         assert data['capabilities']['coordinate_click'] is True
         assert 'move' in data['capabilities']['actions']
@@ -202,19 +204,17 @@ def test_provider_visual_schema_tracks_frame_availability():
         assert data['startup_action'] == expected_actions[i]
         assert ('move' in data['available_actions']) == (i == 2)
         assert 'screenshot' in data['available_actions']
-        schema = json.loads(prompt['content'].split('Schema: ')[-1])
-        assert 'ElementTarget' not in schema['$defs']
-        assert ('Click' in schema['$defs']) == (i == 2)
-
-
-
+        tools={t['function']['name']:t['function'] for t in payload['tools']}
+        assert ('click' in tools) == (i == 2)
+        assert 'ElementTarget' not in json.dumps(tools)
+        assert 'duration_ms' in tools['wait']['parameters']['required']
 def test_model_recovers_from_premature_block_and_opens_browser(tmp_path):
     job_spec, adapter, tab = setup_browser(tmp_path)
     queue = DeviceQueue(tmp_path/'startup.sqlite')
     queue.submit(job_spec)
 
     def initial_decision(ctx):
-        assert ctx.observation is None
+        assert ctx.observation.url=='about:blank'
         tab.page.screenshot.assert_not_called()
         return {'kind': 'blocked', 'reason': 'No screenshot yet'}
 

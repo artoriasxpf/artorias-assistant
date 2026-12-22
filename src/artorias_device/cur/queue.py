@@ -1,5 +1,6 @@
 """Device-owned durable serial queue. Interrupted inputs never replay automatically."""
 import json
+from .trace import TraceStore
 import sqlite3
 from uuid import uuid4
 from contextlib import contextmanager
@@ -9,7 +10,7 @@ class CurBudgetExceeded(ValueError):
     """A configured CUR budget prevents another decision or action."""
 
 
-class DeviceQueue:
+class DeviceQueue(TraceStore):
     def __init__(self,path):
         self.path = path
         with self.tx() as db:
@@ -31,6 +32,8 @@ class DeviceQueue:
                 job TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
                 receipt TEXT, PRIMARY KEY(job,seq));
             """)
+            self.initialize_trace(db)
+
     @contextmanager
     def tx(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -90,7 +93,7 @@ class DeviceQueue:
             self._progress(db, row['id'], 'cur.started')
             return Delegation.model_validate_json(row['payload']),row['epoch']+1
 
-    def reserve(self,job,epoch,*,media=0,action=None,summary=None):
+    def reserve(self,job,epoch,*,media=0,action=None,summary=None,step=None,position=0,call_id=None,params=None,policy=None,before=None,delay=None):
         with self.tx() as db:
             row=db.execute("SELECT * FROM cur_jobs WHERE id=? AND epoch=? AND status='active'",(job.delegation_id,epoch)).fetchone()
             if not row:
@@ -108,7 +111,9 @@ class DeviceQueue:
                 raise CurBudgetExceeded(f'CUR action budget exhausted ({row["actions"]}/{job.limits.actions})')
             seq=row['actions']+1
             db.execute('UPDATE cur_jobs SET actions=? WHERE id=?',(seq,job.delegation_id))
-            db.execute("INSERT INTO cur_actions(job,seq,kind,status) VALUES(?,?,?,'executing')",(job.delegation_id,seq,action))
+            db.execute("""INSERT INTO cur_actions(job,seq,kind,status,step_seq,position,call_id,params,policy,input_observation_id,delay_ms)
+                       VALUES(?,?,?,'executing',?,?,?,?,?,?,?)""",
+                       (job.delegation_id,seq,action,step,position,call_id,json.dumps(params),policy,before,delay))
             self._progress(db, job.delegation_id, 'cur.action.started', action=action, step=seq, **(summary or {}))
             return seq
 
@@ -134,10 +139,16 @@ class DeviceQueue:
             changed = db.execute("UPDATE cur_actions SET status=?,receipt=? WHERE job=? AND seq=? AND status='executing'",
                        (receipt.execution,receipt.model_dump_json(exclude={'observation','detail'}),job.delegation_id,seq))
             if changed.rowcount:
+                db.execute("""UPDATE cur_actions SET receipt_ms=CAST((julianday('now')-2440587.5)*86400000 AS INTEGER),
+                           error=? WHERE job=? AND seq=?""",
+                           (receipt.detail[:240] if receipt.execution!='returned' else None,job.delegation_id,seq))
                 if checkpoint is not None:
                     self._save(db,job.delegation_id,checkpoint)
                 action = db.execute('SELECT kind FROM cur_actions WHERE job=? AND seq=?',
                                     (job.delegation_id, seq)).fetchone()[0]
+                if action=='list_surfaces' and receipt.execution=='returned':
+                    db.execute('UPDATE cur_actions SET receipt=? WHERE job=? AND seq=?',
+                       (receipt.model_dump_json(exclude={'observation'}),job.delegation_id,seq))
                 self._progress(db, job.delegation_id, 'cur.action.finished', action=action, step=seq,
                                action_id=receipt.action_id, status=receipt.execution, effect=receipt.effect,
                                observation_id=receipt.observation.observation_id if receipt.observation else None,
@@ -152,10 +163,12 @@ class DeviceQueue:
                 self._finish(db,row,result)
 
     def _finish(self,db,row,result):
+        db.execute("UPDATE cur_decision_steps SET status='interrupted' WHERE job=? AND status='running'",(row['id'],))
         for action in db.execute("SELECT seq,kind FROM cur_actions WHERE job=? AND status='executing'", (row['id'],)):
             self._progress(db, row['id'], 'cur.action.finished', action=action['kind'], step=action['seq'],
                            status='unknown', effect='unknown')
         db.execute("UPDATE cur_actions SET status='unknown' WHERE job=? AND status='executing'",(row['id'],))
+        db.execute("INSERT OR REPLACE INTO cur_media_expiry VALUES(?,unixepoch()+86400)",(row['id'],))
         result=result.model_copy(update={k:row[k] for k in ('decisions','actions','media_bytes')})
         db.execute("UPDATE cur_jobs SET status='terminal',result=? WHERE id=?",(result.model_dump_json(),row['id']))
 
@@ -181,6 +194,7 @@ class DeviceQueue:
             changed=db.execute("UPDATE cur_jobs SET status='paused' WHERE id=? AND epoch=? AND status='active'",
                                (job.delegation_id,epoch))
             if changed.rowcount:
+                db.execute("UPDATE cur_decision_steps SET status='interrupted' WHERE job=? AND status='running'",(job.delegation_id,))
                 self._save(db,job.delegation_id,data)
                 info=dict(reason=reason,notice=notice,request_id=uuid4().hex)
                 db.execute('UPDATE cur_checkpoints SET pause=? WHERE job=?',
@@ -211,6 +225,8 @@ class DeviceQueue:
 
     def recover(self):
         with self.tx() as db:
+            db.execute("""UPDATE cur_decision_steps SET status='interrupted'
+                          WHERE status='running' AND job IN (SELECT id FROM cur_jobs WHERE status='active')""")
             for row in db.execute("SELECT * FROM cur_jobs WHERE status='active'").fetchall():
                 uncertain=db.execute("""SELECT 1 FROM cur_actions WHERE job=? AND
                     (status='unknown' OR (status='executing' AND kind NOT IN ('observe','wait','list_surfaces','zoom','screenshot')))""",

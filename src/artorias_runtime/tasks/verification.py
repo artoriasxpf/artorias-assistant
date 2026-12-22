@@ -42,6 +42,10 @@ def _evidence_candidates(store, run, task_id, step_key):
             ORDER BY rowid""", (run["session"],run["id"],task_id,step_key)):
             yield change["id"], "change_id", change
 
+    if queue := getattr(store, "cur_queue", None):
+        for row in queue.evidence(run["session"],run["id"],task_id,step_key):
+            yield row["id"], "browser_observation", row
+
     if "browser_observations" in tables:
         for row in store.query("""SELECT id,url,title,digest FROM browser_observations
             WHERE session_id=? AND run_id=? AND task_id=? AND step_key=? ORDER BY rowid DESC LIMIT 100""",

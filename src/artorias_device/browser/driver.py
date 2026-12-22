@@ -473,7 +473,24 @@ class BrowserDriver:
                 for tab in session.tabs.values():
                     tab.observation = None
 
-    async def open(self, scope, url, *, approved_origin=None, site_allowed=None, cur_site=None):
+    async def initial_cur(self, scope, site, allowed, media):
+        session = await self._session(scope, create=True)
+        async with session.lock:
+            if session.handoff or not allowed(site) or session.cur_site not in (None,site):
+                raise BrowserError('browser_scope_unavailable')
+            session.cur_site, session.site_allowed, session.cur_attached = site, allowed, True
+            blank = next((t for t in session.tabs.values() if t.page.url=='about:blank' and not t.page.is_closed()),None)
+            if blank is None:
+                if len(session.tabs)>=8:
+                    raise BrowserError('tab_limit')
+                page=await session.context.new_page()
+                blank=next(t for t in session.tabs.values() if t.page==page)
+            images=(await blank.page.screenshot(type='png'),) if media else ()
+            if blank.page.url!='about:blank' or not allowed(site):
+                raise BrowserError('browser_scope_unavailable')
+            return dict(tab_id=blank.ref,observation_id=ident(),url='about:blank',title='',text='',elements=[]),images
+
+    async def open(self, scope, url, *, approved_origin=None, site_allowed=None, cur_site=None, defer_observation=False):
         pending = await self.navigation_approval(scope, url)
         if pending and approved_origin != pending:
             raise BrowserError('navigation_approval_required')
@@ -506,6 +523,8 @@ class BrowserDriver:
                     detail = blank.navigation_issue or failure_reason(exc)
                     raise BrowserError('browser_navigation_failed; '+detail) from exc
                 self.check(blank.page.url, session.grants)
+                if defer_observation:
+                    return dict(tab_id=blank.ref,navigation_issue=blank.navigation_issue)
                 result = await self._observe(blank)
                 result['http_status'] = response.status if response else None
                 if blank.navigation_issue:
@@ -653,7 +672,7 @@ class BrowserDriver:
         raise BrowserActionStopped('visual_target_unavailable',
                                    'Choose a visible, enabled control from a fresh observation.')
 
-    async def act(self,scope,operation,tab_id,observation_id,element_ref=None,value=None,amount=None,file=None, *, point=None):
+    async def act(self,scope,operation,tab_id,observation_id,element_ref=None,value=None,amount=None,file=None, *, point=None, defer_observation=False):
         session=await self._session(scope)
         async with session.lock:
             tab,item,handle=await self._validate(session,tab_id,observation_id,element_ref)
@@ -688,6 +707,8 @@ class BrowserDriver:
                     await handle.set_input_files(file,timeout=3000)
                 else:
                     raise BrowserError('unsupported action')
+                if defer_observation:
+                    return dict(tab_id=tab_id,navigation_issue=tab.navigation_issue)
                 await tab.page.wait_for_timeout(150)
             except BrowserError:
                 raise
@@ -730,7 +751,7 @@ class BrowserDriver:
                     await tab.inputs.release(tab.page)
                     tab.inputs.cursor = None
 
-    async def visual_action(self, scope, action):
+    async def visual_action(self, scope, action, *, defer_observation=False):
         session = await self._session(scope)
         async with session.lock:
             tab, _, _ = await self._validate(session, action.surface_id, action.observation_id)
@@ -747,6 +768,8 @@ class BrowserDriver:
             session.write_origin = origin(tab.page.url) if action.type != 'scroll' else None
             try:
                 await gesture(tab, action, viewport)
+                if defer_observation:
+                    return dict(tab_id=tab.ref,navigation_issue=tab.navigation_issue)
                 await tab.page.wait_for_timeout(100)
                 if tab.navigation_issue:
                     raise BrowserError(tab.navigation_issue)

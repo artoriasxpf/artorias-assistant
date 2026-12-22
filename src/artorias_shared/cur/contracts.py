@@ -14,19 +14,19 @@ class Strict(BaseModel):
 
 class BrowserSurface(Strict):
     kind: Literal['browser'] = Field(default='browser', description='Required surface discriminator in a delegation request. Set to browser for a web page.')
-    url: str = Field(min_length=1,max_length=2048,description='Required starting page URL. Its exact origin also bounds later navigation.')
+    url: str = Field(min_length=1,max_length=2048,description='Required URL defining the authorized origin. CUR starts on a blank page and chooses a URL within this origin.')
 
 
 class DesktopSurface(Strict):
     kind: Literal['desktop'] = Field(description='Required surface discriminator. Set to desktop only with a runtime that supports desktop control.')
-    app_id: str = Field(min_length=1,max_length=200,description='Required application identifier for a desktop surface. The current local CUR does not support desktop requests.')
+    app_id: str = Field(min_length=1,max_length=200,description='Required application identifier for a desktop surface. Use only if desktop_cur_available is true.')
 
 
 Surface = Annotated[BrowserSurface | DesktopSurface, Field(discriminator='kind')]
 
 
 class ComputerScope(Strict):
-    surface: Surface = Field(description='Required surface and starting resource. Use a browser surface with the current local CUR.')
+    surface: Surface = Field(description='Required surface and starting resource. Use browser unless a desktop driver is available.')
     upload_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative paths to existing input files. Required to let CUR upload files.')
     download_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative destinations for new files. Required to let CUR download files.')
     capture_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative destinations for new screenshots. Required to publish screenshots. Visual observation needs no path.')
@@ -110,7 +110,7 @@ class ObservedAction(SurfaceAction):
 
 class Open(Strict):
     type: Literal['open'] = Field(description='Required. Open a page and observe it.')
-    url: str = Field(min_length=1,max_length=2048,description='Required full URL on the approved origin. Start with surface.url.')
+    url: str = Field(min_length=1,max_length=2048,description='Required full URL on the approved origin. Choose the page using the goal.')
 
 
 class ListSurfaces(Strict):
@@ -257,8 +257,8 @@ class BoundAssessment(Assessment):
 
 
 class Decision(Strict):
-    assessment: Assessment | None = Field(default=None,description='Required before an input or final decision when pending_action_id is present. Give status and conclusion. CUR binds the action ID. Omit during wait, screenshot or zoom for more evidence or when nothing is pending.')
-    kind: Literal['act','done','blocked','handoff'] = Field(description='Required decision kind. Act once, report candidate completion, explain a block or request handoff.')
+    assessment: Assessment | None = Field(default=None,description='Optional legacy assessment for scripted replay. Give status and conclusion. CUR binds the action ID. Omit during wait, screenshot or zoom for more evidence or when nothing is pending.')
+    kind: Literal['act','done','blocked','handoff','query'] = Field(description='Required decision kind. Act once, report candidate completion, explain a block or request handoff.')
     action: ActionSpec | None = Field(default=None,description='Required for kind=act. Omit for done, blocked or handoff.')
     reason: str = Field(min_length=1,max_length=1000,description='Required short user-facing summary of the intended action and target, e.g. Click the search box. For control decisions, summarize the outcome or blocker. Omit entered values, secrets and verbatim page text.')
     facts: list[Annotated[str,Field(max_length=500)]] = Field(default_factory=list,max_length=12,description='Optional observed facts supporting kind=done. Omit when there are no facts to report.')
