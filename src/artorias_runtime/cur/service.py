@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 from contextlib import contextmanager
-from langchain_core.tools import tool
 from artorias_runtime.permissions import fingerprint,tool_call
 from artorias_runtime.scheduler.waits import ConditionPending
 from artorias_runtime.work.repository import owned,event
@@ -19,23 +18,6 @@ class CurService:
         self.store,self.queue,self.device_id=store,queue,device_id
         self.authorize,self.live_authorization=authorize,live_authorization
         self.store.cur_queue = queue
-        # Copy before dropping. Re-running after an interrupted copy is safe.
-        with store.tx() as db:
-            for table, columns in (
-                ('cur_delegations','id,unit_id,call_id,digest,payload,result'),
-                ('cur_transcript_offsets','delegation_id,seq'),
-            ):
-                if not db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
-                    continue
-                rows = db.execute(f"SELECT {columns} FROM main.{table}").fetchall()
-                with queue.tx() as device:
-                    placeholders = ','.join('?' for _ in columns.split(','))
-                    device.executemany(f"INSERT OR IGNORE INTO {table}({columns}) VALUES({placeholders})", rows)
-                    for row in rows:
-                        saved = device.execute(f"SELECT {columns} FROM {table} WHERE {columns.split(',')[0]}=?", (row[0],)).fetchone()
-                        if not saved or tuple(saved) != tuple(row):
-                            raise ValueError("Conflicting CUR migration. Original data preserved.")
-                db.execute(f"DROP TABLE main.{table}")
 
     @contextmanager
     def _bridge(self):
@@ -47,11 +29,6 @@ class CurService:
     def _event_payload(job):
         return {'delegation_id': job.delegation_id, 'unit_id': job.unit_id,
                 'task_id': job.task_id, 'call_id': job.call_id}
-
-    def legacy_call(self, run):
-        return bool(self.store.query("""SELECT 1 FROM action_journal
-            WHERE unit_id=? AND operation='delegate_computer_use' AND status IN ('waiting','started')""",
-            (run['unit_id'],)))
 
     def execute_unit(self, run, ws, spec):
         """Run only the deterministic dispatch/resume protocol; never start a Main model."""
@@ -87,7 +64,7 @@ class CurService:
             'evidence':[{'kind':'artifact','ref':ref} for ref in result['artifact_ids']],
             'blockers':[] if completed else [result['reason']]}}
 
-    def delegate(self,run,ws,request,call,*,ask=None):
+    def delegate(self,run,ws,request,call,*,ask):
         if not call:
             raise ValueError('Missing CUR call ID')
         id=fingerprint([run['session'],run['unit_id'],call])
@@ -105,8 +82,6 @@ class CurService:
             previous=db.execute('SELECT result FROM device.cur_delegations WHERE unit_id=?',(run['unit_id'],)).fetchall()
             if previous:
                 return CurResult(status='blocked',reason='Earlier delegation is outstanding or needs manual reconciliation; do not repeat effects').model_dump()
-        if ask is None:
-            return CurResult(status='blocked',reason='Legacy delegation can only resume an existing job. Replan as a computer_use unit.').model_dump()
         dependencies = self.store.query("""SELECT p.name,p.result FROM unit_dependencies d
             JOIN execution_units p ON p.id=d.prerequisite_id WHERE d.unit_id=? AND p.status='done'
             ORDER BY p.name""", (run['unit_id'],))
@@ -129,20 +104,6 @@ class CurService:
             event(db,run,'cur.accepted',self._event_payload(job))
             event(db,run,'cur.waiting',self._event_payload(job))
         raise ConditionPending('cur',id)
-
-    def tools(self,run,ws):
-        @tool(args_schema=DelegateRequest)
-        def delegate_computer_use(**kwargs):
-            """Resume an existing legacy delegation only. Never issue new calls."""
-            return self.delegate(run,ws,DelegateRequest.model_validate(kwargs),tool_call.get())
-        def explain_validation(error):
-            return 'Invalid CUR delegation: ' + '; '.join(
-                f"{'.'.join(map(str, issue['loc'])) or 'request'}: {issue['msg']}"
-                for issue in error.errors(include_input=False, include_context=False)[:8]
-            )
-
-        delegate_computer_use.handle_validation_error = explain_validation
-        return [delegate_computer_use]
 
     def live(self,job):
         if job.device_id!=self.device_id:

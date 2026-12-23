@@ -27,10 +27,12 @@ class DeviceQueue(TraceStore):
             CREATE INDEX IF NOT EXISTS cur_progress_job_seq ON cur_progress(job,seq);
             CREATE TABLE IF NOT EXISTS cur_model_calls(
                 job TEXT NOT NULL, seq INTEGER NOT NULL, latency_ms INTEGER NOT NULL,
-                input_tokens INTEGER, output_tokens INTEGER, PRIMARY KEY(job,seq));
+                input_tokens INTEGER, output_tokens INTEGER, metrics TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(job,seq));
             CREATE TABLE IF NOT EXISTS cur_actions(
                 job TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
-                receipt TEXT, PRIMARY KEY(job,seq));
+                receipt TEXT, step_seq INTEGER, position INTEGER, call_id TEXT, params TEXT,
+                policy TEXT, observation_id TEXT, error TEXT, receipt_ms INTEGER,
+                input_observation_id TEXT, delay_ms INTEGER, PRIMARY KEY(job,seq));
             """)
             self.initialize_trace(db)
 

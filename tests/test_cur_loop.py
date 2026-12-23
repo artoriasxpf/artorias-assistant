@@ -11,7 +11,7 @@ from test_cur_queue import job
 from artorias_device.cur.policy import POLICIES
 from artorias_device.cur.queue import DeviceQueue
 from artorias_device.cur.worker import CurWorker, Outcome
-from artorias_runtime.cur.service import CurService
+from artorias_device.cur.migration import migrate
 from artorias_runtime.storage.sqlite import Store
 from artorias_shared.cur.contracts import (
     ActionType,
@@ -162,6 +162,10 @@ def test_summary_uses_separate_unbound_model_and_original_steps(tmp_path, monkey
     summary = q.summary("d")
     assert summary["start_seq"] == 1 and summary["end_seq"] < 13
     assert len(q.steps("d")) == 13
+    assert summary["detail_ref"]["tool"] == "get_step_detail"
+    q.recall("d", epoch, 14, dict(id="lookup", name="get_step_detail", args={"step_seq":1}))
+    result = json.loads(q.query("SELECT result FROM cur_context_calls WHERE step_seq=14")[0]["result"])
+    assert result["seq"] == 1 and result["observation_ids"] == ["o1"]
     assert [m["tool_call_id"] for m in requests[-1]["messages"] if m["role"] == "tool"] == [
         f"id{i}" for i in range(summary["end_seq"] + 1, 14)
     ]
@@ -180,12 +184,12 @@ def test_move_legacy_tables_after_verification(tmp_path, conflict):
         with q.tx() as db:
             db.execute("INSERT INTO cur_transcript_offsets VALUES('d',99)")
         with pytest.raises(ValueError, match="Conflicting"):
-            CurService(store, q, "device", None, None)
+            migrate(q.path, tmp_path / "app.sqlite")
         assert store.query("SELECT seq FROM cur_transcript_offsets")[0]["seq"] == 42
         assert store.query("SELECT * FROM cur_delegations")
         return
     for _ in range(2):
-        CurService(store, q, "device", None, None)
+        migrate(q.path, tmp_path / "app.sqlite")
     assert not store.query("SELECT name FROM sqlite_master WHERE name LIKE 'cur_%'")
     assert q.query("SELECT seq FROM cur_transcript_offsets") == [{"seq": 42}]
     assert q.query("SELECT result FROM cur_delegations") == [{"result": "done"}]

@@ -50,13 +50,13 @@ DIRECT 表示工具本身请求观察，IMMEDIATE 表示输入后立即观察。
 | Recent DecisionSteps | 摘要之后的完整调用组，保留调用参数、简短意图、回执、失败原因和观察引用 |
 | Latest Observation | 最新有效画面、可操作区域、窗口或标签标识、必要的 URL 和页面信息 |
 
-每个有调用的 AIMessage 后紧跟全部对应的 ToolMessage，用 tool_call_id 一一配对，再附上最新画面。图像通过多模态消息提交，避免把图片编码塞进文本历史。默认只发最新一张主截图，区域放大可附局部图。需要对比时通过 get_step_detail 和 get_observation 按需取回历史证据，同时限制总图数和输入预算。
+每个有调用的 AIMessage 后紧跟全部对应的 ToolMessage，用 tool_call_id 一一配对，再附上最新画面。图像通过多模态消息提交，避免把图片编码塞进文本历史。默认只发最新一张主截图，区域放大可附局部图。需要对比时通过 get_step_detail 和 get_observation 按需取回历史证据，统一按输入 Token 预算控制。
 
 不要求模型输出独立 assessment、pending_assessments 或 task_progress。下一轮根据回执和实际画面自然判断。wait 和观察类步骤可引用前一个操作意图，不产生新的待评价项。查询历史不向设备发输入，也不覆盖当前画面。finish 明确区分完成、受阻和移交。
 
 ## 5. 实时压缩与独立归纳
 
-建议初值为输入预算 96,000 tokens，上限取模型可用窗口扣除输出预留后的较小值。把工具定义、图片、历史和最新画面一起计入。达到 80% 时开始压缩，目标降到 65%。这些比例和保留步数均为项目参数。
+由模型配置计算输入预算，上限取模型可用窗口扣除输出预留后的较小值。把工具定义、图片、历史和最新画面一起计入。达到 80% 时开始压缩，目标降到 65%。这些比例和保留步数均为项目参数。
 
 1. 每次构造请求先移除旧截图、重复页面文本和冗长工具结果，保留错误、关键值、证据 ID 和完整调用配对。只裁剪本次请求视图，数据库里的原记录保持不变。
 
@@ -79,7 +79,7 @@ DIRECT 表示工具本身请求观察，IMMEDIATE 表示输入后立即观察。
 | cur_context_calls | 回溯工具请求、调用 ID、结果引用和错误 |
 | cur_delegations / cur_transcript_offsets | 主任务与设备任务映射、进度同步游标，迁至设备库 |
 
-通过任务和步骤定位一批动作，按批内序号还原顺序。某个动作的后置观察可作为下一个动作的前置观察。截图放在设备私有媒体目录，数据库只保存引用及校验值。按任务隔离访问，敏感输入脱敏。建议普通截图在任务结束后保留 24 小时，明确交付的产物遵循 workspace 生命周期。过期时返回证据已过期，不能用当前截图冒充历史。
+通过任务和步骤定位一批动作，按批内序号还原顺序。某个动作的后置观察可作为下一个动作的前置观察。DOM 与截图放在设备私有媒体目录，数据库只保存引用及校验值。按任务隔离访问，敏感输入脱敏。建议普通截图在任务结束后保留 24 小时，明确交付的产物遵循 workspace 生命周期。过期时返回证据已过期，不能用当前截图冒充历史。
 
 迁移先暂停旧写入，创建或升级设备库，复制委派和同步游标并核对主键与内容，确认新读写路径生效后删除主库同名旧表。中途失败必须保留可恢复数据，重复启动应幂等。共享的站点授权、审批和普通浏览器观察表仍由原工具使用，保留这些表。CUR 新观察只写设备库。主 Agent 通过完成事件和对账事件恢复等待。
 
@@ -104,12 +104,12 @@ DIRECT 表示工具本身请求观察，IMMEDIATE 表示输入后立即观察。
 | `src/artorias_shared/cur/model.py`、`tool_context.py` | ChatOpenAI、bind_tools、工具校验、历史消息、图像和无工具归纳 |
 | `src/artorias_device/cur/policy.py`、`queue.py`、`trace.py` | 动作策略、任务租约、检查点、三张轨迹表、摘要、证据与取回 |
 | `src/artorias_local_app/cur_browser.py`、`src/artorias_device/browser/driver.py` | 浏览器启动、权限检查、分离动作和观察、焦点与画面校验 |
-| `src/artorias_runtime/cur/service.py` | 迁移、委派、同步进度、唤醒主任务。跨库通过本机 SQLite ATTACH 访问，不依赖远端设备直接读主库 |
+| `src/artorias_runtime/cur/service.py` | 委派、同步进度、唤醒主任务。跨库通过本机 SQLite ATTACH 访问，不依赖远端设备直接读主库 |
 
 设置 `ARTORIAS_CUR_ENABLED=1` 并配置上文三个模型连接参数。浏览器默认 DOM 模式，开启 `ARTORIAS_CUR_MEDIA_ENABLED=1` 允许图像，额外设置 `ARTORIAS_CUR_VISUAL_ONLY=1` 才会在每次有效操作后都提供画面并隐藏 DOM。空白页首帧只提供 open 和控制工具，授权 URL 用于限定来源。截图使用当前设备的 cur_media 目录，终态 24 小时后由常驻 worker 定期清理。
 
-`ARTORIAS_CUR_INPUT_TOKENS`、`ARTORIAS_CUR_KEEP_STEPS`、`ARTORIAS_CUR_IMAGE_TOKENS` 分别控制请求预算、优先保留步数和每张图估算值。默认值依次为 96000、10、2048。部署时按实际模型窗口配置，未自动探测供应商上限。硬上限无法满足时终止本次请求，避免无限重试。
+预算配置见 [CUR 上下文预算与离线升级](14-cur-context-budget.md)。
 
 桌面使用 `create_engine(..., desktop_cur=SurfaceBinding(driver, authorize, live))` 注入受信任实现。驱动提供 capabilities、initial、dispatch、sample、close，初始采集和后续采集均返回 Observation 和图片元组。authorize 负责应用与窗口授权，live 复核授权和租约。当前分支不内置操作系统原生窗口控制程序，未接入时不向规划器宣告桌面可用。浏览器的连续输入只在同一页面、焦点检查通过时允许 type 和 keypress，其他可能改变目标的操作交给下一轮。
 
-部署前停止旧 worker。新版本首次启用 CUR 时执行迁移，遇到同键不同内容的记录会保留主库旧表并报告冲突。升级前可备份 app.sqlite 和 cur.sqlite。保留共享业务事件及任务结果，截图原文和动作参数不写入主 Agent 事件。
+已有库请先停服务，执行上述离线升级脚本。

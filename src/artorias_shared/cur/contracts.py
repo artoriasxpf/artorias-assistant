@@ -286,8 +286,8 @@ class Observation(Strict):
     cursor: tuple[int,int] | None = None
     pressed_buttons: list[Button] = Field(default_factory=list)
     pressed_keys: list[str] = Field(default_factory=list)
-    media_refs: list[str] = Field(default_factory=list,max_length=4)
-    media_timestamps_ms: list[int] = Field(default_factory=list,max_length=4)
+    media_refs: list[str] = Field(default_factory=list)
+    media_timestamps_ms: list[int] = Field(default_factory=list)
 
 
 class Receipt(Strict):

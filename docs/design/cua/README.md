@@ -312,3 +312,4 @@ python -m pytest -q -rs tests/test_cloud_isolation_leases.py tests/test_device_g
 本地 CUR A/B/D/E 首版的配置、实现边界与验收记录见 [本地 CUR 实现](10-local-cur-implementation.md)。
 
 - [13 CUR Session Cache](13-cur-session-cache.md)
+- [14 CUR 上下文预算与离线升级](14-cur-context-budget.md)

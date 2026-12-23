@@ -58,7 +58,7 @@ def append(trace, ctx, reply):
 
 
 @pytest.mark.parametrize("reset", ["images", "summary", "expired", "different_job", "epoch", "redacted"])
-def test_session_protocol(reset):
+def test_session_protocol(reset, monkeypatch):
     requests = []
     trace = Trace()
     ctx = context(trace)
@@ -74,7 +74,7 @@ def test_session_protocol(reset):
         return response(len(requests))
 
     async def run():
-        model = OpenAICompatibleCurModel(config(max_session_images=2 if reset == "images" else 4),
+        model = OpenAICompatibleCurModel(config(),
                                          transport=httpx.MockTransport(handler))
         try:
             first = await model.decide(ctx, (PNG,))
@@ -97,6 +97,7 @@ def test_session_protocol(reset):
                 assert requests[1]["input"][0]["type"] == "function_call_output"
                 assert requests[1]["previous_response_id"] == "resp_1"
                 append(trace, second_ctx, second)
+                monkeypatch.setenv("ARTORIAS_CUR_INPUT_TOKENS", str(int(second.metrics["session_tokens"] * 1.25)))
                 third = await model.decide(replace(ctx, decision_number=3), (PNG,))
                 assert not third.metrics["session_reused"]
             else:
@@ -124,7 +125,8 @@ def test_disabled_and_generic_are_stateless():
 
 
 @pytest.mark.parametrize("disable_thinking", [True, False])
-def test_qianwen_gateway_uses_chat_with_qwen_inference_options(disable_thinking):
+def test_qianwen_gateway_uses_chat_with_qwen_inference_options(disable_thinking, monkeypatch):
+    monkeypatch.delenv("ARTORIAS_CUR_INPUT_TOKENS", raising=False)
     cfg = replace(config(disable_thinking=disable_thinking),
                   base_url="https://maas.qianwenaiapi.com/compatible-mode/v1")
 
@@ -144,6 +146,7 @@ def test_qianwen_gateway_uses_chat_with_qwen_inference_options(disable_thinking)
             reply = await model.decide(context(Trace()))
             assert reply.metrics["provider"] == "qwen"
             assert reply.metrics["session_cache"] is False
+            assert reply.metrics["input_budget"] == 96_000
         finally:
             await model.aclose()
 

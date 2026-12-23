@@ -590,9 +590,6 @@ class CurWorker:
                 current, images = receipt.observation, outcome.images
             if not valid():
                 return route(END)
-            if len(images) > 4 or sum(map(len, images)) > 8_000_000:
-                images = ()
-                correction = "Image too large. Refresh the observation or request handoff."
             if current and current.epoch != epoch:
                 raise CurDriverError("Stale driver sample")
             if current:

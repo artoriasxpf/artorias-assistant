@@ -8,6 +8,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from artorias_shared.cur.budget import png_size
+
 
 class TraceStore:
     def initialize_trace(self, db):
@@ -26,29 +28,13 @@ class TraceStore:
             captured_ms INTEGER, PRIMARY KEY(job,id));
         CREATE TABLE IF NOT EXISTS cur_summaries(
             job TEXT, start_seq INTEGER, end_seq INTEGER, summary TEXT,
-            created_at INTEGER DEFAULT(unixepoch()), PRIMARY KEY(job,end_seq));
+            detail_ref TEXT, created_at INTEGER DEFAULT(unixepoch()), PRIMARY KEY(job,end_seq));
         CREATE TABLE IF NOT EXISTS cur_context_calls(
             job TEXT, step_seq INTEGER, call_id TEXT, result TEXT,
             PRIMARY KEY(job,step_seq,call_id));
         """)
-        model_columns = {r[1] for r in db.execute("PRAGMA table_info(cur_model_calls)")}
-        if "metrics" not in model_columns:
-            db.execute("ALTER TABLE cur_model_calls ADD COLUMN metrics TEXT NOT NULL DEFAULT '{}'")
-        existing = {r[1] for r in db.execute("PRAGMA table_info(cur_actions)")}
-        for column in (
-            "step_seq INTEGER",
-            "position INTEGER",
-            "call_id TEXT",
-            "params TEXT",
-            "policy TEXT",
-            "observation_id TEXT",
-            "error TEXT",
-            "receipt_ms INTEGER",
-            "input_observation_id TEXT",
-            "delay_ms INTEGER",
-        ):
-            if column.split()[0] not in existing:
-                db.execute(f"ALTER TABLE cur_actions ADD COLUMN {column}")
+        if "detail_ref" not in {r[1] for r in db.execute("PRAGMA table_info(cur_summaries)")}:
+            raise RuntimeError("Stop CUR and run scripts/migrate_cur_context.py before startup")
         db.execute("CREATE INDEX IF NOT EXISTS cur_step_actions ON cur_actions(job,step_seq,position)")
 
     def query(self, sql, args=()):
@@ -58,7 +44,8 @@ class TraceStore:
     @staticmethod
     def fence(db, job, epoch):
         if not db.execute(
-            "SELECT 1 FROM cur_jobs WHERE id=? AND epoch=? AND status='active'", (job, epoch)
+            "SELECT 1 FROM cur_jobs WHERE id=? AND epoch=? AND status='active'",
+            (job, epoch),
         ).fetchone():
             raise ValueError("Lost device lease")
 
@@ -115,29 +102,63 @@ class TraceStore:
         )
         return rows[0] if rows else None
 
+    def put_blob(self, job, data):
+        ref = hashlib.sha256(data).hexdigest()
+        directory = self.media_dir(job)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not (directory / ref).exists():
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
+                f.write(data)
+            os.replace(f.name, directory / ref)
+        return ref
+
+    def read_blob(self, job, ref):
+        if not isinstance(ref, str) or len(ref) != 64 or any(c not in "0123456789abcdef" for c in ref):
+            return None
+        try:
+            data = (self.media_dir(job) / ref).read_bytes()
+        except FileNotFoundError:
+            return None
+        return data if hashlib.sha256(data).hexdigest() == ref else None
+
+    def metadata(self, job, state, kind, frames=None):
+        dom = {key: state.pop(key) for key in ("text", "elements") if key in state}
+        if any(dom.values()):
+            state["dom_ref"] = self.put_blob(job, json.dumps(dom, ensure_ascii=False).encode())
+        state["surface_kind"] = kind
+        state["frames"] = []
+        for i, ref in enumerate(state.get("media_refs", [])):
+            image = frames[i] if frames is not None else self.read_blob(job, ref)
+            w, h = png_size(image or b"")
+            state["frames"].append(dict(ref=ref, width=w, height=h))
+        return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+
     def save_observation(self, job, epoch, obs, images, source=None):
-        refs = []
-        for image in images:
-            ref = hashlib.sha256(image).hexdigest()
-            directory = self.media_dir(job)
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if not (directory / ref).exists():
-                with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
-                    f.write(image)
-                os.replace(f.name, directory / ref)
-            refs.append(ref)
-        saved = obs.model_copy(update={"media_refs": refs})
-        state = saved.model_dump_json()
-        digest = hashlib.sha256(state.encode()).hexdigest()
         with self.tx() as db:
             self.fence(db, job, epoch)
+            kind = db.execute(
+                "SELECT json_extract(payload,'$.request.surface.kind') FROM cur_jobs WHERE id=?",
+                (job,),
+            ).fetchone()[0]
+            refs = [self.put_blob(job, image) for image in images]
+            saved = obs.model_copy(update={"media_refs": refs})
+            state = self.metadata(job, saved.model_dump(), kind, images)
+            digest = hashlib.sha256(state.encode()).hexdigest()
             db.execute(
                 """INSERT OR IGNORE INTO cur_observations VALUES(?,?,?,?,?,?)""",
-                (job, obs.observation_id, source, state, digest, time.time_ns() // 1_000_000),
+                (
+                    job,
+                    obs.observation_id,
+                    source,
+                    state,
+                    digest,
+                    time.time_ns() // 1_000_000,
+                ),
             )
             if (
                 db.execute(
-                    "SELECT digest FROM cur_observations WHERE job=? AND id=?", (job, obs.observation_id)
+                    "SELECT digest FROM cur_observations WHERE job=? AND id=?",
+                    (job, obs.observation_id),
                 ).fetchone()[0]
                 != digest
             ):
@@ -151,13 +172,8 @@ class TraceStore:
 
     def images(self, job, obs):
         for ref in obs.get("media_refs", ()):
-            if len(ref) != 64 or any(c not in "0123456789abcdef" for c in ref):
-                continue
-            try:
-                data = (self.media_dir(job) / ref).read_bytes()
-            except FileNotFoundError:
-                continue
-            if hashlib.sha256(data).hexdigest() == ref:
+            data = self.read_blob(job, ref)
+            if data is not None:
                 yield data
 
     def evidence(self, session, run, task, step):
@@ -172,15 +188,28 @@ class TraceStore:
         )
 
     def summary(self, job):
-        rows = self.query("SELECT * FROM cur_summaries WHERE job=? ORDER BY end_seq DESC LIMIT 1", (job,))
-        return rows[0] if rows else dict(summary="", end_seq=0)
+        rows = self.query(
+            "SELECT * FROM cur_summaries WHERE job=? ORDER BY end_seq DESC LIMIT 1",
+            (job,),
+        )
+        if not rows:
+            return dict(summary="", end_seq=0)
+        row = rows[0]
+        row["detail_ref"] = json.loads(row["detail_ref"])
+        return row
 
     def save_summary(self, job, epoch, start, end, summary):
         with self.tx() as db:
             self.fence(db, job, epoch)
             db.execute(
-                "INSERT INTO cur_summaries(job,start_seq,end_seq,summary) VALUES(?,?,?,?)",
-                (job, start, end, summary),
+                "INSERT INTO cur_summaries(job,start_seq,end_seq,summary,detail_ref) VALUES(?,?,?,?,?)",
+                (
+                    job,
+                    start,
+                    end,
+                    summary,
+                    json.dumps(dict(tool="get_step_detail", start_seq=start, end_seq=end)),
+                ),
             )
 
     def steps(self, job, after=0, through=None):
@@ -224,12 +253,27 @@ class TraceStore:
                     )
                 else:
                     result = json.loads(results.get((row["seq"], call["id"]), '{"status":"not_executed"}'))
+                    if "observation_ids" in result:
+                        result["observations"] = [
+                            obs for ref in result["observation_ids"] if (obs := self.observation(job, ref))
+                        ]
                 row["results"].append(result)
         return rows
 
     def observation(self, job, ref):
         rows = self.query("SELECT state FROM cur_observations WHERE job=? AND id=?", (job, ref))
-        return json.loads(rows[0]["state"]) if rows else None
+        if not rows:
+            return None
+        state = json.loads(rows[0]["state"])
+        if ref := state.get("dom_ref"):
+            data = self.read_blob(job, ref)
+            if data is None:
+                state["dom_unavailable"] = True
+            else:
+                state.update(json.loads(data))
+        if any(not (self.media_dir(job) / frame["ref"]).is_file() for frame in state.get("frames", [])):
+            state["media_unavailable"] = True
+        return state
 
     def recall(self, job, epoch, step, call):
         args = call["args"]
@@ -244,13 +288,11 @@ class TraceStore:
             # Never nest previous tool results recursively.
             result = {k: v for k, v in row.items() if k != "results"}
             result["receipts"] = [r for r in row.get("results", []) if "receipt" in r]
-        observations = [o for ref in dict.fromkeys(ids) if ref and (o := self.observation(job, ref))]
-        for observation in observations:
-            if observation.get("media_refs") and not any(self.images(job, observation)):
-                observation["media_unavailable"] = True
-        result.update(historical=True, observations=observations, found=bool(observations or result.get("seq")))
+        refs = [ref for ref in dict.fromkeys(ids) if ref and self.observation(job, ref)]
+        result.update(historical=True, observation_ids=refs, found=bool(refs or result.get("seq")))
         with self.tx() as db:
             self.fence(db, job, epoch)
             db.execute(
-                "INSERT INTO cur_context_calls VALUES(?,?,?,?)", (job, step, call["id"], json.dumps(result))
+                "INSERT INTO cur_context_calls VALUES(?,?,?,?)",
+                (job, step, call["id"], json.dumps(result)),
             )
