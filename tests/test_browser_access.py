@@ -156,7 +156,7 @@ def test_real_cross_origin_media(tmp_path,monkeypatch):
 def test_new_site_approval(tmp_path,monkeypatch,decision):
     from artorias_runtime.storage.sqlite import Store
     from artorias_runtime.permissions import tool_call
-    from artorias_runtime.tools import browser as tools
+    from artorias_local_app import browser_service as tools
     driver=BrowserDriver(tmp_path, [], mode='balanced')
     driver.open=AsyncMock(return_value={'ok':True})
     service=tools.BrowserService(Store(tmp_path/'app.sqlite'),driver)

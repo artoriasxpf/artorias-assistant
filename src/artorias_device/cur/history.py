@@ -1,6 +1,6 @@
 """Delegation-local action history. In-memory pending actions for scripted drivers only."""
 from dataclasses import dataclass, replace
-from .contracts import ActionSpec, BoundAssessment, Decision, Receipt
+from artorias_shared.cur.contracts import ActionSpec, BoundAssessment, Decision, Receipt
 
 
 SAMPLING = frozenset({'wait', 'screenshot', 'zoom'})

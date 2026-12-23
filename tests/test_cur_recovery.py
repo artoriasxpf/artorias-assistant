@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from artorias_device.cur.queue import DeviceQueue
 from artorias_device.cur.worker import CurWorker, Outcome
 from artorias_shared.cur.contracts import Capabilities, CurResult, Decision, Observation, Receipt, decision_schema
-from artorias_shared.cur.model import ScriptedModel
+from artorias_device.cur.model import ScriptedModel
 from artorias_runtime.tools.schemas.work import UnitSpec
 from test_cur_queue import job
 

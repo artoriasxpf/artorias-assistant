@@ -13,7 +13,7 @@ from artorias_runtime.storage.sqlite import Store
 from artorias_runtime.tasks.models import FinishStep
 from artorias_runtime.tasks.verification import resolve
 from artorias_runtime.tools.artifacts import artifact_tool
-from artorias_runtime.tools.browser import BrowserService
+from artorias_local_app.browser_service import BrowserService, bind_browser_state
 from artorias_runtime.tools.execution_service import ExecutionService
 from artorias_runtime.tools.workspace_execution import workspace_execution
 from artorias_runtime.workspace.artifacts import read, attach_deliveries
@@ -51,7 +51,8 @@ def test_screenshot_delivery_and_read_after_switch(tmp_path,cloud):
     assert aid==result['change_id']==result['screenshot_ref']
     assert ws.read_bytes(result['path'])==PNG
     assert not store.query("select 1 from sqlite_master where name='browser_screenshots'")
-    assert store.query('select id from browser_captures')==[{'id':aid}]
+    assert not store.query("select 1 from sqlite_master where name='browser_captures'")
+    assert store.browser_state.query('select id from browser_captures')==[{'id':aid}]
     tool=artifact_tool(ws)
     assert tool.invoke(dict(artifact_id=aid))['width']==1
     assert base64.b64decode(tool.invoke(dict(artifact_id=aid,format='base64'))['base64'])==PNG
@@ -110,58 +111,19 @@ def test_script_outputs(tmp_path):
         PythonRequest(code='pass',mode='workspace_rw',artifact_paths=['../secret'])
 
 
-def test_browser_only_unit_verifies_and_links_capture(tmp_path):
-    from test_general_execution import Model, call
-    from task_fixtures import plan_item, submission
-    from artorias_local_app.bootstrap import create_engine
-    from artorias_runtime.tasks.models import Plan
-    from artorias_runtime.scheduler.service import Scheduler
-    from artorias_runtime.tasks.executor import TaskRuntime
-
-    store=Store(tmp_path/'runtime.sqlite')
-    sid=store.session()
-    store.submit(sid,'保存截图','req')
-    service=BrowserService(store,Mock(screenshot=AsyncMock(return_value=PNG)))
-    def decisions():
-        yield call('browser_screenshot',dict(tab_id='tab',observation_id='obs'),'capture')
-        ref=store.query('SELECT id FROM browser_captures')[0]['id']
-        yield call('artifact_read',dict(artifact_id=ref,format='metadata'),'read')
-        data=submission('已生成截图').model_dump()
-        data['deliveries']=[{'artifact_id':ref,'role':'screenshot'}]
-        yield call('finish_step',data,'deliver')
-    async def planner(_):
-        return Plan(kind='tasks',items=[plan_item('a','保存截图',allowed_tool_groups=['browser'])])
-    model=Model(disable_streaming=True,messages=decisions())
-    engine=create_engine(tmp_path,store,model_factory=lambda:model,browser_service=service)
-    scheduler=Scheduler(store,TaskRuntime(tmp_path,store,engine,planner))
-    async def drive():
-        for _ in range(8):
-            job=store.claim()
-            if job is None:
-                break
-            await scheduler.execute(job)
-    asyncio.run(drive())
-    assert store.query('SELECT status FROM runs')[0]['status']=='completed',store.query("select payload from events where kind='run.failed'")
-    ref=store.query('SELECT id FROM browser_captures')[0]['id']
-    messages=store.query("SELECT content FROM messages WHERE role='assistant'")
-    assert f'(artifact:{ref})' in messages[-1]['content']
-    reads=[json.loads(row['payload']) for row in store.query("SELECT payload FROM events WHERE kind='tool.result'")]
-    result=next(item for item in reads if item.get('name')=='artifact_read')
-    assert json.loads(result['content'])['verified']
-
-
 def test_legacy_screenshot_requires_original_binding(tmp_path):
     from hashlib import sha256
     from artorias_runtime.tasks.repository import TaskRepository
 
     store=Store(tmp_path/'runtime.sqlite')
+    state = bind_browser_state(store, tmp_path/'cur.sqlite')
     TaskRepository(store)
     sid=store.session()
     ws=create_workspace(store,sid,'r')
-    with store.tx() as db:
-        db.execute('CREATE TABLE browser_screenshots(id TEXT,session_id TEXT,run_id TEXT,unit_id TEXT,sha256 TEXT,png BLOB)')
+    with state.transaction() as db:
         db.execute("INSERT INTO browser_screenshots(id,session_id,run_id,unit_id,sha256,png) VALUES('old',?,'r','u',?,?)",
                    (sid,sha256(PNG).hexdigest(), PNG))
+    with store.tx() as db:
         db.execute("INSERT INTO execution_steps(id,origin_run,step_key) VALUES('step','r','k')")
         db.execute("INSERT INTO execution_units(id,step_id,name,goal,dependencies) VALUES('u','step','root','test','[]')")
         db.execute("""INSERT INTO task_steps(run,key,task,status,scope,base_revision,applied_revision,

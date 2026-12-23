@@ -1,6 +1,7 @@
 """Versioned CUR wire contracts. The decision model never supplies authority."""
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 VERSION = 1
 VISUAL_INPUTS = ('move','drag','mouse_down','mouse_up','keypress','key_down','key_up','type')
@@ -27,9 +28,9 @@ Surface = Annotated[BrowserSurface | DesktopSurface, Field(discriminator='kind')
 
 class ComputerScope(Strict):
     surface: Surface = Field(description='Required surface and starting resource. Use browser unless a desktop driver is available.')
-    upload_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative paths to existing input files. Required to let CUR upload files.')
-    download_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative destinations for new files. Required to let CUR download files.')
-    capture_paths: list[Annotated[str,Field(min_length=1,max_length=512)]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative destinations for new screenshots. Required to publish screenshots. Visual observation needs no path.')
+    upload_paths: SkipJsonSchema[list[Annotated[str,Field(min_length=1,max_length=512)]]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative paths to existing input files. Required to let CUR upload files.')
+    download_paths: SkipJsonSchema[list[Annotated[str,Field(min_length=1,max_length=512)]]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative destinations for new files. Required to let CUR download files.')
+    capture_paths: SkipJsonSchema[list[Annotated[str,Field(min_length=1,max_length=512)]]] = Field(default_factory=list,max_length=4,description='Optional exact workspace-relative destinations for new screenshots. Required to publish screenshots. Visual observation needs no path.')
 
     def available_actions(self, driver_actions: list[ActionType]) -> list[ActionType]:
         file_paths = {'upload': self.upload_paths, 'download': self.download_paths, 'capture': self.capture_paths}
@@ -84,6 +85,23 @@ class Delegation(Strict):
     upload_hashes: dict[str,str] = Field(default_factory=dict)
     authorization_ref: str = ''
     dependencies: list[dict] = Field(default_factory=list)
+    dynamic_files: bool = False
+
+    def available_actions(self, driver_actions):
+        return available_actions(self.request, driver_actions, dynamic_files=self.dynamic_files)
+
+    def permits_file_action(self, action):
+        if action.type not in ('capture', 'download', 'upload'):
+            return True
+        if self.dynamic_files and not isinstance(self.request, LegacyDelegateRequest):
+            return True
+        return action.path in getattr(self.request, action.type + '_paths')
+
+
+def available_actions(request, driver_actions, *, dynamic_files=False):
+    if dynamic_files and request.surface.kind == 'browser' and not isinstance(request, LegacyDelegateRequest):
+        return list(driver_actions)
+    return request.available_actions(driver_actions)
 
 
 class ElementTarget(Strict):
@@ -225,12 +243,19 @@ class InputAction(ElementAction):
 
 class Transfer(ElementAction):
     type: Literal['upload','download'] = Field(description='Required. Use a file input to upload or a download link to save a file.')
-    path: str = Field(min_length=1,max_length=512,description='Required exact path from upload_paths for upload or download_paths for download.')
+    path: str = Field(min_length=1,max_length=512,description='Required workspace-relative input file for upload or new destination for download. Runtime may ask the user to approve this specific transfer.')
 
 
 class Capture(ObservedAction):
     type: Literal['capture'] = Field(description='Required. Publish an explicit screenshot of the observed surface.')
-    path: str = Field(min_length=1,max_length=512,description='Required new workspace file from capture_paths.')
+    filename: str | None = Field(default=None,min_length=1,max_length=100,description='Optional PNG basename inside the task artifact directory. If omitted, the device generates one.')
+    path: str | None = Field(default=None,min_length=1,max_length=512,description='Optional exact output path relative to the bound workspace root. For the root, pass a basename such as result.png. Use this field instead of filename for an exact location. This may require approval.')
+
+    @model_validator(mode='after')
+    def destination(self):
+        if self.filename is not None and self.path is not None:
+            raise ValueError('Use filename or path')
+        return self
 
 
 ActionSpec = Annotated[Open | ListSurfaces | Observe | Close | Wait | Scroll | Click |
@@ -262,6 +287,8 @@ class Decision(Strict):
     action: ActionSpec | None = Field(default=None,description='Required for kind=act. Omit for done, blocked or handoff.')
     reason: str = Field(min_length=1,max_length=1000,description='Required short user-facing summary of the intended action and target, e.g. Click the search box. For control decisions, summarize the outcome or blocker. Omit entered values, secrets and verbatim page text.')
     facts: list[Annotated[str,Field(max_length=500)]] = Field(default_factory=list,max_length=12,description='Optional observed facts supporting kind=done. Omit when there are no facts to report.')
+    artifact_ids: list[str] = Field(default_factory=list,max_length=16,description='Optional IDs from actual publication receipts when reporting a delivered file.')
+    missing_outputs: list[str] = Field(default_factory=list,max_length=8,description='Optional required outputs that could not be produced.')
     @model_validator(mode='after')
     def shape(self):
         if self.kind == 'act' and self.action is None:
@@ -296,6 +323,7 @@ class Receipt(Strict):
     effect: Literal['pending','verified','unknown'] = 'pending'
     observation: Observation | None = None
     artifact_ids: list[str] = Field(default_factory=list)
+    artifact_path: str | None = None
     detail: str = ''
 
 
@@ -308,6 +336,13 @@ class CurResult(Strict):
     decisions: int = 0
     actions: int = 0
     media_bytes: int = 0
+    missing_outputs: list[str] = Field(default_factory=list)
+
+    def handoff(self):
+        result = self.model_dump(include={'status', 'reason', 'artifact_ids', 'missing_outputs'})
+        if not result['missing_outputs']:
+            result.pop('missing_outputs')
+        return result
 
 
 class Capabilities(Strict):

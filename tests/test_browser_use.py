@@ -153,58 +153,51 @@ def test_real_browser(tmp_path,website):
     assert not list(tmp_path.glob('profile-*'))
 
 
-def test_runtime_registration_and_observation_receipt(tmp_path):
-    from test_general_execution import Model, call
-    from task_fixtures import plan_item, finish_message
-    from artorias_runtime.tasks.models import Plan
-    from artorias_runtime.storage.sqlite import Store
-    from artorias_runtime.scheduler.service import Scheduler
-    from artorias_runtime.tasks.executor import TaskRuntime
+def test_main_agent_does_not_register_browser_tools(tmp_path, monkeypatch):
     from artorias_local_app.bootstrap import create_engine
-    from artorias_runtime.tools.browser import BrowserService
-    from artorias_runtime.tasks.verification import available_evidence
+    from artorias_runtime.scheduler.service import Scheduler
+    from artorias_runtime.storage.sqlite import Store
+    from artorias_runtime.tasks.executor import TaskRuntime
+    from artorias_runtime.tasks.models import Plan
+    from task_fixtures import plan_item, finish_message
+    from test_general_execution import Model
 
-    class Driver:
-        async def open(self, scope, url):
-            assert len(scope)==3
-            return dict(tab_id='tab',observation_id='obs',url=url,title='Test',text='hello',elements=[])
+    monkeypatch.setenv('ARTORIAS_BROWSER_ENABLED', '1')
+    monkeypatch.delenv('ARTORIAS_CUR_ENABLED', raising=False)
+    bound_tools = set()
 
-    store=Store(tmp_path/'app.sqlite')
-    sid=store.session()
-    rid=store.submit(sid,'Open browser','request')['id']
-    model=Model(disable_streaming=True,messages=iter([
-        call('browser_open',{'url':'https://example.com/'},'open'),
-        finish_message('done')]))
-    service=BrowserService(store,Driver())
+    class RecordingModel(Model):
+        def bind_tools(self, tools, **kwargs):
+            bound_tools.update(tool.name for tool in tools)
+            return super().bind_tools(tools, **kwargs)
+
+    store = Store(tmp_path/'app.sqlite')
+    store.submit(store.session(), 'Read an existing result', 'request')
+    model = RecordingModel(disable_streaming=True, messages=iter([finish_message('done')]))
+    engine = create_engine(tmp_path, store, model_factory=lambda: model)
+
     async def planner(_):
-        return Plan(kind='tasks',items=[plan_item('a','Open browser',allowed_tool_groups=['browser'])])
-    engine=create_engine(tmp_path,store,model_factory=lambda:model,browser_service=service)
-    scheduler=Scheduler(store,TaskRuntime(tmp_path,store,engine,planner))
+        return Plan(kind='tasks', items=[plan_item('a', 'Read result', allowed_tool_groups=['browser'])])
+
+    scheduler = Scheduler(store, TaskRuntime(tmp_path, store, engine, planner))
+
     async def run():
         for _ in range(8):
-            job=store.claim()
+            job = store.claim()
             if not job:
                 break
             await scheduler.execute(job)
+
     asyncio.run(run())
-    import json
-    approval,=store.query("SELECT seq,payload FROM events WHERE kind='approval.requested'")
-    item,=json.loads(approval['payload'])['requests']
-    assert item['tool']=='browser_open' and item['approve_scope']=='task'
-    store.decide(rid,{item['request_id']:'approve'},approval['seq'])
-    asyncio.run(run())
-    assert store.query('SELECT status FROM runs')[0]['status']=='completed',store.query("SELECT payload FROM events WHERE kind='run.failed'")
-    receipt,=store.query('SELECT * FROM browser_observations')
-    assert receipt['session_id']==sid and receipt['run_id']==rid
-    evidence=available_evidence(store,dict(id=rid,session=sid),receipt['task_id'],receipt['step_key'])
-    assert {'ref':'obs','type':'browser_observation','url':'https://example.com/','title':'Test'} in evidence
-    assert len(available_evidence(store,dict(id='wrong',session=sid),receipt['task_id'],receipt['step_key']))==1
-    assert store.query("SELECT status FROM action_journal WHERE operation='browser_open'")[0]['status']=='returned'
+    assert store.query('SELECT status FROM runs')[0]['status'] == 'completed'
+    assert 'artifact_read' in bound_tools
+    assert not any(name.startswith('browser_') for name in bound_tools)
+    assert not (tmp_path/'cur.sqlite').exists()
 
 
 def test_download_receipt_resume_no_second_click(tmp_path,monkeypatch):
     from artorias_runtime.storage.sqlite import Store
-    from artorias_runtime.tools import browser as tools
+    from artorias_local_app import browser_service as tools
     from artorias_runtime.permissions import tool_call
     from artorias_runtime.scheduler.waits import ConditionPending
 
@@ -259,129 +252,10 @@ def test_download_receipt_resume_no_second_click(tmp_path,monkeypatch):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize('decision', ['approve','reject'])
-def test_browser_action_requires_runtime_approval(tmp_path,decision):
-    import json
-    from test_general_execution import Model, call
-    from task_fixtures import plan_item, finish_message
-    from artorias_runtime.tasks.models import Plan
-    from artorias_runtime.storage.sqlite import Store
-    from artorias_runtime.scheduler.service import Scheduler
-    from artorias_runtime.tasks.executor import TaskRuntime
-    from artorias_local_app.bootstrap import create_engine
-    from artorias_runtime.tools.browser import BrowserService
-
-    class Driver:
-        actions=0
-        async def open(self,scope,url):
-            return dict(tab_id='tab',observation_id='obs',url=url,title='Test',text='hello',elements=[])
-        async def describe_target(self,*args):
-            return {'url':'https://example.com/','target':{'name':'Button'}}
-        async def act(self,scope,operation,**kwargs):
-            assert operation=='click'
-            self.actions+=1
-            return dict(execution_status='succeeded',effect_status='unverified')
-
-    store=Store(tmp_path/'app.sqlite')
-    rid=store.submit(store.session(),'click','req')['id']
-    model=Model(disable_streaming=True,messages=iter([
-        call('browser_open',{'url':'https://example.com/'},'open'),
-        *([call('browser_click',{'tab_id':'tab','observation_id':'obs','element_ref':'e1'},'click')] if decision=='approve' else []),
-        finish_message('done')]))
-    driver=Driver()
-    service=BrowserService(store,driver)
-    async def planner(_):
-        return Plan(kind='tasks',items=[plan_item('a','click',allowed_tool_groups=['browser'])])
-    engine=create_engine(tmp_path,store,model_factory=lambda:model,browser_service=service)
-    scheduler=Scheduler(store,TaskRuntime(tmp_path,store,engine,planner))
-    async def drive():
-        for _ in range(8):
-            job=store.claim()
-            if not job:
-                return
-            await scheduler.execute(job)
-    async def run():
-        await drive()
-        assert driver.actions==0
-        approval,=store.query("SELECT seq,payload FROM events WHERE kind='approval.requested'")
-        item,=json.loads(approval['payload'])['requests']
-        assert item['kind']=='browser_action' and item['allow_remember'] is False
-        store.decide(rid,{item['request_id']:decision},approval['seq'])
-        await drive()
-    asyncio.run(run())
-    assert driver.actions==(1 if decision=='approve' else 0)
-    assert store.query('SELECT status FROM runs')[0]['status']=='completed'
-
-
-def test_scheduler_parks_and_resumes_approved_download(tmp_path):
-    import json
-    from test_general_execution import Model, call
-    from task_fixtures import plan_item, finish_message
-    from artorias_runtime.tasks.models import Plan
-    from artorias_runtime.storage.sqlite import Store
-    from artorias_runtime.scheduler.service import Scheduler
-    from artorias_runtime.tasks.executor import TaskRuntime
-    from artorias_local_app.bootstrap import create_engine
-    from artorias_runtime.tools.browser import BrowserService
-
-    class Driver:
-        starts=0
-        ready=False
-        async def open(self,scope,url):
-            return dict(tab_id='tab',observation_id='obs',url=url,title='Test',text='',elements=[])
-        async def describe_target(self,*args):
-            return {'url':'https://example.com/'}
-        async def start_download(self,*args):
-            self.starts+=1
-        def download_status(self,*args):
-            return ('succeeded',(b'approved report','source.txt')) if self.ready else ('running',None)
-        def forget_download(self,*args):
-            pass
-
-    store=Store(tmp_path/'app.sqlite')
-    rid=store.submit(store.session(),'download','req')['id']
-    model=Model(disable_streaming=True,messages=iter([
-        call('browser_open',{'url':'https://example.com/'},'open'),
-        call('browser_download',{'tab_id':'tab','observation_id':'obs','element_ref':'e1','path':'report.txt'},'dl'),
-        finish_message('done')]))
-    driver=Driver()
-    service=BrowserService(store,driver)
-    async def planner(_):
-        return Plan(kind='tasks',items=[plan_item('a','download',allowed_tool_groups=['browser'])])
-    engine=create_engine(tmp_path,store,model_factory=lambda:model,browser_service=service)
-    scheduler=Scheduler(store,TaskRuntime(tmp_path,store,engine,planner))
-    async def drive():
-        for _ in range(12):
-            job=store.claim()
-            if not job:
-                return
-            await scheduler.execute(job)
-    async def run():
-        await drive()
-        approval,=store.query("SELECT seq,payload FROM events WHERE kind='approval.requested'")
-        item,=json.loads(approval['payload'])['requests']
-        assert item['tool']=='browser_open' and driver.starts==0
-        store.decide(rid,{item['request_id']:'approve'},approval['seq'])
-        await drive()
-        assert driver.starts==1
-        assert store.query('SELECT kind FROM wait_conditions')[0]['kind']=='browser_download'
-        assert store.query('SELECT status FROM execution_units')[0]['status']=='timer_waiting'
-        driver.ready=True
-        with store.tx() as db:
-            db.execute('UPDATE wait_conditions SET due_ms=0')
-        await drive()
-    asyncio.run(run())
-    assert driver.starts==1
-    receipt=json.loads(store.query('SELECT result FROM browser_download_jobs')[0]['result'])
-    assert receipt['effect_status']=='verified_file'
-    assert receipt['size_bytes']==len(b'approved report')
-    assert store.query('SELECT status FROM runs')[0]['status']=='completed'
-
-
 def test_task_site_grant_reuse_isolation_and_revocation(tmp_path, monkeypatch):
     from artorias_runtime.permissions import Permissions, tool_call
     from artorias_runtime.storage.sqlite import Store
-    from artorias_runtime.tools import browser
+    from artorias_local_app import browser_service as browser
 
     store = Store(tmp_path/'app.sqlite')
     permissions = Permissions(store)
@@ -420,7 +294,7 @@ def test_task_site_grant_reuse_isolation_and_revocation(tmp_path, monkeypatch):
 def test_real_site_grant_and_revoke(tmp_path, website, monkeypatch):
     from artorias_runtime.permissions import Permissions, tool_call
     from artorias_runtime.storage.sqlite import Store
-    from artorias_runtime.tools import browser as tools
+    from artorias_local_app import browser_service as tools
 
     url, other, hits = website
     driver = browser(tmp_path, url)
@@ -472,7 +346,7 @@ def test_real_site_grant_and_revoke(tmp_path, website, monkeypatch):
 def test_completed_task_drops_site_grants(tmp_path):
     from test_task_memory import review_run
     from artorias_runtime.tasks.reviews import Decision, decide
-    from artorias_runtime.tools.browser import BrowserService
+    from artorias_local_app.browser_service import BrowserService
 
     store, scheduler, run, _, _ = review_run(tmp_path)
     service = BrowserService(store, None)
@@ -480,7 +354,7 @@ def test_completed_task_drops_site_grants(tmp_path):
         FROM task_review_requests r JOIN task_criterion_assessments a ON a.id=r.assessment_id
         JOIN tasks t ON t.id=a.task_id WHERE t.goal='其他工作'""")
     key = (run['session'],review['task_id'],'https://example.com')
-    with store.tx() as db:
+    with service.state.transaction() as db:
         db.execute("INSERT INTO browser_site_grants(id,session_id,task_id,origin) VALUES('g',?,?,?)",key)
     assert service.has_site(*key)
     decide(store, scheduler.runtime.repo.search, run['session'], review['id'],

@@ -5,17 +5,8 @@ import re
 from pathlib import Path
 
 from artorias_shared.workspace import ConnectorUnavailable, WorkspaceChangeContentPort, WorkspaceContext, UnsupportedCapability
+from artorias_shared.workspace_artifacts import publish as publish
 from .catalog import WorkspaceCatalog
-
-
-def publish(ws, ref, path, data, kind, source):
-    """Use the workspace operation ID as the public artifact ID, including retries."""
-    version = hashlib.sha256(data).hexdigest()
-    result = ws.write_bytes(path, data, expected=None, operation_id=ref)
-    if result['change_id'] != ref or result.get('version', version) != version:
-        raise ValueError('Workspace receipt mismatch')
-    return dict(result, artifact_id=ref, path=path, sha256=version, size_bytes=len(data),
-                artifact_kind=kind, source_id=source)
 
 
 def execution_alias(store, sid, ref):
@@ -44,25 +35,26 @@ def read(store, registry, sid, ref, *, expected=None, workspace_id=None):
                 raise ValueError('Artifact version mismatch')
             expected = version
             record = registry.find_change(cid, sid)
-    if not record and store.query("SELECT 1 FROM sqlite_master WHERE name='browser_screenshots'"):
-        # Old rows predate Workspace publication. Never guess the currently selected workspace.
-        rows = store.query('''SELECT p.png,p.sha256,b.workspace_id FROM browser_screenshots p
-            JOIN execution_units u ON u.id=p.unit_id
-            JOIN execution_steps s ON s.id=u.step_id AND s.origin_run=p.run_id
-            JOIN task_steps t ON t.run=p.run_id AND t.key=s.step_key
-            JOIN run_workspace_bindings b ON b.run=p.run_id AND b.task=t.task
-            WHERE p.session_id=? AND p.id=?''',(sid,ref))
+    state = getattr(store, 'browser_state', None)
+    if not record and state and (item := state.screenshot(sid, ref)):
+        # Resolve the original workspace from Runtime, without joining device tables.
+        rows = store.query("""SELECT b.workspace_id FROM execution_units u
+            JOIN execution_steps s ON s.id=u.step_id AND s.origin_run=?
+            JOIN task_steps t ON t.run=s.origin_run AND t.key=s.step_key
+            JOIN run_workspace_bindings b ON b.run=s.origin_run AND b.task=t.task
+            WHERE u.id=?""", (item['run_id'], item['unit_id']))
         if rows:
-            item = rows[0]
+            original = rows[0]['workspace_id']
             catalog = WorkspaceCatalog(store)
-            catalog.access_for(catalog.get(item['workspace_id']), catalog.owner(sid))
-            if workspace_id and item['workspace_id'] != workspace_id:
+            catalog.access_for(catalog.get(original), catalog.owner(sid))
+            if workspace_id and original != workspace_id:
                 raise PermissionError('截图属于其他工作空间')
-            version = hashlib.sha256(item['png']).hexdigest()
+            content = item['png']
+            version = hashlib.sha256(content).hexdigest()
             if item['sha256'] != version or (expected and version != expected):
                 raise ValueError('历史截图摘要校验失败')
-            return dict(artifact_id=ref, workspace_id=item['workspace_id'], sha256=version,
-                        path=ref+'.png', content=item['png'], size_bytes=len(item['png']), legacy=True)
+            return dict(artifact_id=ref, workspace_id=original, sha256=version,
+                        path=ref+'.png', content=content, size_bytes=len(content), legacy=True)
     if not record or record.get('status','committed') != 'committed' or not record.get('after_hash'):
         raise KeyError(ref)
     if record['session'] != sid or (workspace_id and workspace_id != record['workspace_id']):

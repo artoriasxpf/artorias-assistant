@@ -19,9 +19,26 @@ from artorias_device.workspace.connector import DeviceWorkspaceConnector
 from .managed_workspace import ManagedCloudConnector
 
 
+def local_workspace_journal(store):
+    if journal := getattr(store, 'workspace_journal', None):
+        return journal
+    if store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_operations'"):
+        raise ValueError('Move the local workspace journal with scripts/migrate_cur_context.py --workspace before startup.')
+    journal = SQLiteWorkspaceJournal(Path(store.path).with_name('workspace.sqlite'))
+
+    def evidence(session, run, task, step):
+        rows = store.query('SELECT count(*) AS count FROM task_steps WHERE run=? AND task=?', (run, task))
+        return journal.evidence(session, run, task, step, include_unscoped=rows[0]['count'] == 1)
+
+    store.workspace_journal = journal
+    store.workspace_evidence = evidence
+    store.legacy_workspace_binding = journal.binding
+    return journal
+
+
 def build_registry(store):
     catalog = WorkspaceCatalog(store)
-    journal = SQLiteWorkspaceJournal(store.path)
+    journal = local_workspace_journal(store)
     registry = ConnectorRegistry(changes=journal)
     local = DeviceWorkspaceConnector(journal,runner_data=catalog.data/'workspace-runner')
     registry.register('device_fs', catalog.device_id, local)
@@ -33,7 +50,21 @@ def create_workspace(store, session, run=None, task=None, *, registry=None, step
     return WorkspaceService(store, session, run, task, step_key=step_key, registry=registry or build_registry(store))
 
 
-def create_engine(data, store, *, desktop_cur=None, **kwargs):
+def create_cur_browser(data, store):
+    from artorias_device.browser.driver import BrowserDriver
+    from artorias_local_app.browser_service import BrowserService
+
+    origins = [item.strip() for item in os.getenv('ARTORIAS_BROWSER_ORIGINS', '').split(',') if item.strip()]
+    driver = BrowserDriver(
+        Path(data)/'browser', origins,
+        mode=os.getenv('ARTORIAS_BROWSER_SECURITY_MODE', 'balanced').strip().lower(),
+        headless=os.getenv('ARTORIAS_BROWSER_HEADLESS', '1') != '0',
+        executable_path=os.getenv('ARTORIAS_BROWSER_EXECUTABLE') or None,
+    )
+    return BrowserService(store, driver, database=Path(data)/'cur.sqlite')
+
+
+def create_engine(data, store, *, desktop_cur=None, cur_browser=None, **kwargs):
     from artorias_runtime.agent.service import DeepAgentRuntime
     kwargs.setdefault('workspace_factory', WorkspaceFactory(store, build_registry(store)))
     if 'tool_factory' not in kwargs and 'execution_service' not in kwargs:
@@ -62,35 +93,27 @@ def create_engine(data, store, *, desktop_cur=None, **kwargs):
         service.runners.setdefault(('device_fs',catalog.device_id),runner)
         service.runners.setdefault(('cloud_storage','cloud-default'),runner)
         kwargs['execution_service'] = service
-    cur_enabled = os.getenv('ARTORIAS_CUR_ENABLED') == '1'
-    if 'browser_service' not in kwargs and (os.getenv('ARTORIAS_BROWSER_ENABLED') == '1' or cur_enabled):
-        from artorias_device.browser.driver import BrowserDriver
-        from artorias_runtime.tools.browser import BrowserService
-        origins = [item.strip() for item in os.getenv('ARTORIAS_BROWSER_ORIGINS','').split(',') if item.strip()]
-        mode = os.getenv('ARTORIAS_BROWSER_SECURITY_MODE', 'balanced').strip().lower()
-        driver = BrowserDriver(Path(data)/'browser', origins, mode=mode,
-                               headless=os.getenv('ARTORIAS_BROWSER_HEADLESS','1')!='0',
-                               executable_path=os.getenv('ARTORIAS_BROWSER_EXECUTABLE') or None)
-        kwargs['browser_service'] = BrowserService(store,driver)
-    if cur_enabled and 'cur_service' not in kwargs:
-        from artorias_shared.cur.model import ModelConfig, OpenAICompatibleCurModel
+    if os.getenv('ARTORIAS_CUR_ENABLED') == '1' and 'computer_use' not in kwargs:
+        from artorias_device.cur.model import ModelConfig, OpenAICompatibleCurModel
         from artorias_device.cur.queue import DeviceQueue
-        from artorias_local_app.cur_surfaces import SurfaceBinding, SurfaceWorker, Surfaces
-        from artorias_runtime.cur.service import CurService
-        from artorias_local_app.cur_browser import BrowserCurAuthorization, BrowserCurDriver
+        from artorias_device.cur.surfaces import SurfaceBinding, SurfaceWorker, Surfaces
+        from artorias_local_app.cur_service import LocalComputerUse
+        from artorias_device.cur.browser import BrowserCurDriver
+        from artorias_local_app.cur_browser import BrowserCurAuthorization
         config = ModelConfig.from_env()
-        browser = kwargs['browser_service']
+        browser = cur_browser if cur_browser is not None else create_cur_browser(data, store)
         factory = kwargs['workspace_factory']
         queue = DeviceQueue(Path(data)/'cur.sqlite')
         adapter = BrowserCurDriver(browser,factory,config.media_enabled,
+                                   file_approval=queue.consume_file_approval,
                                    visual_only=os.getenv('ARTORIAS_CUR_VISUAL_ONLY') == '1')
         auth = BrowserCurAuthorization(browser,factory,config,adapter.capabilities)
         surfaces=Surfaces(SurfaceBinding(adapter,auth,auth.live),desktop_cur)
-        service = CurService(store,queue,WorkspaceCatalog(store).device_id,surfaces.authorize,surfaces.live)
+        service = LocalComputerUse(store,queue,WorkspaceCatalog(store).device_id,surfaces.authorize,surfaces.live)
         service.desktop_available = desktop_cur is not None
         adapter.live = service.live
         service.worker = SurfaceWorker(queue,OpenAICompatibleCurModel(config),surfaces,service.live)
-        kwargs['cur_service'] = service
+        kwargs['computer_use'] = service
     return DeepAgentRuntime(Path(data), store, **kwargs)
 
 
@@ -99,6 +122,9 @@ def create_app(data=None, runtime_factory=None):
     data = Path(data or os.getenv('ARTORIAS_DATA', 'data')).resolve()
     data.mkdir(parents=True, exist_ok=True)
     store = Store(data/'app.sqlite')
+    if (data/'cur.sqlite').is_file():
+        from .browser_service import bind_browser_state
+        bind_browser_state(store, data/'cur.sqlite')
     store.bind_identity_mode(False)
     registry = build_registry(store)
     execution_service = None
@@ -108,10 +134,11 @@ def create_app(data=None, runtime_factory=None):
     search_client = None
     if runtime_factory is None:
         from artorias_runtime.tasks.executor import TaskRuntime
-        engine = create_engine(data, store)
+        if os.getenv('ARTORIAS_CUR_ENABLED') == '1':
+            browser_service = create_cur_browser(data, store)
+        engine = create_engine(data, store, cur_browser=browser_service)
         execution_service = engine.execution_service
-        browser_service = engine.browser_service
-        cur_service = engine.cur_service
+        cur_service = engine.computer_use
         runtime_factory = lambda data, store: TaskRuntime(data, store, engine=engine)
     runtime = runtime_factory(data, store)
     if hasattr(runtime, 'repo') and getattr(runtime.repo.search.index, 'remote', False):
@@ -173,6 +200,7 @@ def create_app(data=None, runtime_factory=None):
                                 event_intake=automations.intake)
     app = create_http_app(data, store, commands, workspace_registry=registry,
         web_root=Path(artorias_web.__file__).parent, lifespan=lifespan,
+        runner_for=execution_service.runner if execution_service else None,
         folder_picker=folder_picker)
     app.include_router(cloud_account_router(cloud_device))
     app.include_router(automation_router(automations))

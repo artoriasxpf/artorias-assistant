@@ -21,7 +21,7 @@ from artorias_shared.cur.contracts import (
     Observation,
     Receipt,
 )
-from artorias_shared.cur.model import (
+from artorias_device.cur.model import (
     DecisionContext,
     ModelConfig,
     OpenAICompatibleCurModel,
@@ -196,7 +196,7 @@ def test_move_legacy_tables_after_verification(tmp_path, conflict):
 
 
 def test_restart_samples_without_replaying_input_and_expires_only_media(tmp_path):
-    from artorias_shared.cur.model import ScriptedModel
+    from artorias_device.cur.model import ScriptedModel
 
     q = DeviceQueue(tmp_path / "cur.sqlite")
     q.submit(job())

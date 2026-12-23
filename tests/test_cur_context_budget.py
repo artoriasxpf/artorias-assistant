@@ -12,11 +12,11 @@ from test_cur_session_cache import Trace, append, config, context, response
 
 from artorias_device.cur.migration import migrate
 from artorias_device.cur.queue import DeviceQueue
-from artorias_shared.cur.budget import ContextBudget
+from artorias_device.cur.budget import ContextBudget
 from artorias_shared.cur.contracts import CurResult, Observation
-from artorias_shared.cur.history import ContextTooLarge
-from artorias_shared.cur.model import OpenAICompatibleCurModel
-from artorias_shared.cur.tool_context import image_block
+from artorias_device.cur.history import ContextTooLarge
+from artorias_device.cur.model import OpenAICompatibleCurModel
+from artorias_device.cur.tool_context import image_block
 
 
 def frame(w, h):

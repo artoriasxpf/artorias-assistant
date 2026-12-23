@@ -1,10 +1,10 @@
-"""Runtime browser tools, approval binding, and workspace publication."""
+"""Local browser session lifecycle and historical browser tooling."""
 import asyncio
 import hashlib
 import json
 import logging
 from functools import partial
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from langchain_core.tools import tool
@@ -71,36 +71,36 @@ def relative(path):
     return str(p)
 
 
+def bind_browser_state(store, path):
+    from artorias_device.browser.storage import BrowserState
+    from artorias_device.browser.schema import TABLES
+
+    path = Path(path).resolve()
+    state = getattr(store, 'browser_state', None)
+    if state and state.path == path:
+        return state
+    if state or path == Path(store.path).resolve():
+        raise ValueError('Browser state requires a separate device database')
+    placeholders = ','.join('?' for _ in TABLES)
+    if store.query(f"SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ({placeholders})", tuple(TABLES)):
+        raise ValueError('Browser state is still in the main database. Run scripts/migrate_cur_context.py offline.')
+    state = BrowserState(path)
+
+    def revoke_task(db, task_id):
+        # Join the device database only when a terminal task revokes its grants.
+        if not any(row[1] == 'browser_data' for row in db.execute('PRAGMA database_list')):
+            db.execute('ATTACH DATABASE ? AS browser_data', (str(path),))
+        db.execute('DELETE FROM browser_data.browser_site_grants WHERE task_id=?', (task_id,))
+
+    store.browser_state = state
+    store.on_task_done = revoke_task
+    return state
+
+
 class BrowserService:
-    def __init__(self,store,driver):
-        self.store,self.driver=store,driver
-        with store.tx() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS browser_site_grants (
-                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
-                    origin TEXT NOT NULL, UNIQUE(session_id,task_id,origin)
-                );
-                CREATE TABLE IF NOT EXISTS browser_approval_intents (
-                    unit_id TEXT NOT NULL, call_id TEXT NOT NULL, intent_hash TEXT NOT NULL,
-                    PRIMARY KEY(unit_id,call_id)
-                );
-                CREATE TABLE IF NOT EXISTS browser_download_jobs (
-                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, run_id TEXT NOT NULL,
-                    unit_id TEXT NOT NULL, call_id TEXT NOT NULL, intent_hash TEXT NOT NULL,
-                    status TEXT NOT NULL, result TEXT, UNIQUE(unit_id,call_id)
-                );
-                CREATE TABLE IF NOT EXISTS browser_observations (
-                    id TEXT PRIMARY KEY,session_id TEXT NOT NULL,run_id TEXT NOT NULL,
-                    unit_id TEXT NOT NULL,task_id TEXT NOT NULL,step_key TEXT NOT NULL,
-                    url TEXT NOT NULL,title TEXT NOT NULL,digest TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS browser_observation_scope ON browser_observations(run_id,step_key);
-                CREATE TABLE IF NOT EXISTS browser_captures (
-                    id TEXT PRIMARY KEY,session_id TEXT NOT NULL,run_id TEXT NOT NULL,
-                    unit_id TEXT NOT NULL,observation_id TEXT NOT NULL,sha256 TEXT NOT NULL,
-                    path TEXT NOT NULL,workspace_id TEXT NOT NULL
-                );
-            """)
+    def __init__(self, store, driver, *, database=None):
+        self.store, self.driver = store, driver
+        self.state = bind_browser_state(store, database or Path(store.path).with_name('cur.sqlite'))
 
     def scope(self,run):
         return (run['session'],run['id'],run['unit_id'])
@@ -108,7 +108,7 @@ class BrowserService:
     def observation(self,run,result):
         obs=result.get('observation',result)
         if obs.get('observation_id'):
-            with self.store.tx() as db:
+            with self.state.transaction() as db:
                 db.execute("""INSERT OR IGNORE INTO browser_observations
                     (id,session_id,run_id,unit_id,task_id,step_key,url,title,digest) VALUES(?,?,?,?,?,?,?,?,?)""",
                     (obs['observation_id'],run['session'],run['id'],run['unit_id'],run['task_id'],run['task_step_id'],
@@ -130,7 +130,7 @@ class BrowserService:
         if not call:
             raise ValueError('Missing browser call ID')
         digest=fingerprint(payload)
-        with self.store.tx() as db:
+        with self.state.transaction() as db:
             db.execute('INSERT OR IGNORE INTO browser_approval_intents(unit_id,call_id,intent_hash) VALUES(?,?,?)',
                        (run['unit_id'],call,digest))
             prior=db.execute('SELECT intent_hash FROM browser_approval_intents WHERE unit_id=? AND call_id=?',
@@ -139,7 +139,7 @@ class BrowserService:
                 raise ValueError('Browser approval target or file version changed; observe and request approval again')
 
     def has_site(self, session, task, site):
-        return bool(task and self.store.query(
+        return bool(task and self.state.query(
             'SELECT 1 FROM browser_site_grants WHERE session_id=? AND task_id=? AND origin=?',
             (session,task,site)))
 
@@ -161,7 +161,7 @@ class BrowserService:
             return False
         self.assert_live(run)
         if task:
-            with self.store.tx() as db:
+            with self.state.transaction() as db:
                 db.execute("""INSERT OR IGNORE INTO browser_site_grants(id,session_id,task_id,origin)
                               VALUES(?,?,?,?)""", (uid(), *key))
         return True
@@ -179,7 +179,7 @@ class BrowserService:
                     except BrowserError as exc:
                         logger.warning("Could not release a browser session: %s", exc)
                         continue
-                    with self.store.tx() as db:
+                    with self.state.transaction() as db:
                         db.execute("UPDATE browser_download_jobs SET status='unknown' WHERE unit_id=? AND status='running'",(scope[2],))
             await asyncio.sleep(.5)
 
@@ -193,7 +193,7 @@ class BrowserService:
         if not call:
             raise ValueError('Missing tool call ID')
         intent=fingerprint(args.model_dump())
-        rows=self.store.query('SELECT * FROM browser_download_jobs WHERE unit_id=? AND call_id=?',(run['unit_id'],call))
+        rows=self.state.query('SELECT * FROM browser_download_jobs WHERE unit_id=? AND call_id=?',(run['unit_id'],call))
         if rows:
             row=rows[0]
             if row['intent_hash']!=intent:
@@ -212,7 +212,7 @@ class BrowserService:
             self.assert_live(run)
             await self.driver.describe_target(scope,args.tab_id,args.observation_id,args.element_ref)
             job=uid()
-            with self.store.tx() as db:
+            with self.state.transaction() as db:
                 db.execute("""INSERT INTO browser_download_jobs
                     (id,session_id,run_id,unit_id,call_id,intent_hash,status) VALUES(?,?,?,?,?,?,'running')""",
                     (job,run['session'],run['id'],run['unit_id'],call,intent))
@@ -220,7 +220,7 @@ class BrowserService:
                 await self.driver.start_download(scope,job,args.tab_id,args.observation_id,args.element_ref)
             except Exception:
                 # A lost or uncertain start never causes a second click.
-                with self.store.tx() as db:
+                with self.state.transaction() as db:
                     db.execute("UPDATE browser_download_jobs SET status='unknown' WHERE id=?",(job,))
                 raise
         state,payload=self.driver.download_status(scope,job)
@@ -237,7 +237,7 @@ class BrowserService:
             receipt={'execution_status':'unknown','effect_status':'unknown','download_id':job,
                      'reason':payload or 'download_result_unavailable',
                      'notice':'Download could not be reconciled. Check the workspace before any new download.'}
-        with self.store.tx() as db:
+        with self.state.transaction() as db:
             db.execute('UPDATE browser_download_jobs SET status=?,result=? WHERE id=?',
                        (receipt['execution_status'],json.dumps(receipt,ensure_ascii=False),job))
         self.driver.forget_download(scope,job)
@@ -372,7 +372,7 @@ class BrowserService:
             self.assert_live(run)
             args=Observation.model_validate(kwargs)
             ws.authorize_execution('write')
-            if len(self.store.query('SELECT id FROM browser_captures WHERE run_id=?',(run['id'],)))>=10:
+            if len(self.state.query('SELECT id FROM browser_captures WHERE run_id=?',(run['id'],)))>=10:
                 raise ValueError('Screenshot quota reached')
             png=await driver.screenshot(scope,**args.model_dump())
             if len(png)>4*1024*1024:
@@ -382,7 +382,7 @@ class BrowserService:
             ref=fingerprint([scope,call,'screenshot'])[:32] if call else uid()
             path=f'.artorias/screenshots/{ref}.png'
             result=publish(ws,ref,path,png,'browser_screenshot',args.observation_id)
-            with self.store.tx() as db:
+            with self.state.transaction() as db:
                 db.execute("""INSERT OR IGNORE INTO browser_captures
                     (id,session_id,run_id,unit_id,observation_id,sha256,path,workspace_id) VALUES(?,?,?,?,?,?,?,?)""",
                     (ref,run['session'],run['id'],run['unit_id'],args.observation_id,result['sha256'],path,ws.workspace['id']))

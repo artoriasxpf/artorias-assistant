@@ -2,6 +2,7 @@ from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from artorias_shared.browser import origin
 from artorias_shared.cur.contracts import ComputerScope
@@ -9,9 +10,13 @@ from .common import SchemaObject
 from .issues import field_issue
 
 
+# Stored plans can still contain the retired browser group.
+ToolGroup = Literal['project_read', 'project_write', 'execution', 'computer_use'] | SkipJsonSchema[Literal['browser']]
+
+
 class UnitSpec(SchemaObject):
     executor_type: Literal['main_agent','computer_use'] = Field(default='main_agent',description='Optional executor. Use computer_use for one complete interactive UI goal. Default main_agent handles files, scripts, analysis, and synthesis.')
-    computer_use: ComputerScope | None = Field(default=None,description='Required only for computer_use. Provide the starting surface and exact file transfers. The unit goal and output define the outcome and success check.')
+    computer_use: ComputerScope | None = Field(default=None,description='Required only for computer_use. Provide the starting surface. Name any required deliveries or exact destinations in the unit goal and output. CUR selects actions and asks for file permission as needed.')
 
     @model_validator(mode='after')
     def executor_scope(self):
@@ -33,8 +38,8 @@ class UnitSpec(SchemaObject):
     goal: str = Field(min_length=1, max_length=2000, description='Required independent goal. Specify known inputs, scope, and constraints.')
     output: str = Field(min_length=1, max_length=1000, description='Required verifiable result or artifact for downstream work.')
     depends_on: list[str] = Field(default_factory=list, description='Optional unit keys whose results are needed. Forward references are allowed. Do not use step keys, artifact names, or root.')
-    tool_groups: list[Literal['project_read', 'project_write', 'execution', 'browser', 'computer_use']] | None = Field(
-        default=None, description='Optional tool groups. Defaults to read-only. Write, execution, computer_use or browser groups trigger exclusive scheduling and remain limited by step permissions.',
+    tool_groups: list[ToolGroup] | None = Field(
+        default=None, description='Optional tool groups. Defaults to read-only. Write, execution and computer_use groups trigger exclusive scheduling and remain limited by step permissions.',
     )
 
 

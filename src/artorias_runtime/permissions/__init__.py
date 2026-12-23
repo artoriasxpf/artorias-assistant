@@ -54,10 +54,8 @@ class Permissions:
             'SELECT * FROM permission_grants WHERE session_id=? AND revoked_at IS NULL ORDER BY created_at',
             (session,),
         )
-        if self.store.query("SELECT 1 FROM sqlite_master WHERE name='browser_site_grants'"):
-            grants.extend(self.store.query("""SELECT id,session_id,task_id AS source_task_id,
-                'browser' AS resource_kind,'operate' AS action,origin AS root
-                FROM browser_site_grants WHERE session_id=?""", (session,)))
+        if state := getattr(self.store, 'browser_state', None):
+            grants.extend(state.active_grants(session))
         return grants
 
     def revoke(self, session, grant_id):
@@ -67,12 +65,10 @@ class Permissions:
                    WHERE id=? AND session_id=? AND revoked_at IS NULL""",
                 (grant_id, session),
             )
-            if not updated.rowcount and db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='browser_site_grants'"
-            ).fetchone():
-                updated = db.execute('DELETE FROM browser_site_grants WHERE session_id=? AND id=?',
-                                     (session, grant_id))
-            return {'revoked': bool(updated.rowcount)}
+        if updated.rowcount:
+            return {'revoked': True}
+        state = getattr(self.store, 'browser_state', None)
+        return {'revoked': bool(state and state.revoke(session, grant_id))}
 
     def matching(self, session, resource):
         candidates = self.store.query(

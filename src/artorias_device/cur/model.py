@@ -15,7 +15,7 @@ from langchain_openai import ChatOpenAI
 from openai import APIStatusError
 
 from .budget import ContextBudget
-from .contracts import Action, Capabilities, Decision, DelegateRequest, Observation
+from artorias_shared.cur.contracts import Action, Capabilities, Decision, DelegateRequest, Observation, available_actions
 from .history import Turn
 from .inference import (
     InferenceOptions,
@@ -26,6 +26,7 @@ from .inference import (
     provider_for,
     session_enabled,
 )
+from .response_diagnostics import native_rejection
 from .tool_context import QUERIES, Finish, build_messages, summary_messages, tools_for
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,8 @@ class DecisionContext:
     trace: object | None = None
     epoch: int = 0
     authorized: Callable[[], bool] | None = None
+    dynamic_files: bool = False
+    published: tuple = ()
 
     def point_ready(self, images):
         return bool(
@@ -111,8 +114,11 @@ class DecisionContext:
                 }
         return None
 
+    def authorized_actions(self):
+        return available_actions(self.request, self.capabilities.actions, dynamic_files=self.dynamic_files)
+
     def actions(self):
-        actions = self.request.available_actions(self.capabilities.actions)
+        actions = self.authorized_actions()
         if self.observation and self.observation.url == "about:blank":
             actions = [a for a in actions if a == "open"]
         if not self.observation:
@@ -139,7 +145,9 @@ class CurModel(Protocol):
 
 
 class InvalidModelOutput(ValueError):
-    pass
+    def __init__(self, message, *, diagnostics=None):
+        super().__init__(message)
+        self.diagnostics = diagnostics
 
 
 class OpenAICompatibleCurModel:
@@ -307,15 +315,12 @@ class OpenAICompatibleCurModel:
                 ),
             )
         calls = response.tool_calls
-        if (
-            response.invalid_tool_calls
-            or not 1 <= len(calls) <= 8
-            or len({c["id"] for c in calls}) != len(calls)
-            or any(not c["id"] or c["name"] not in names for c in calls)
-            or response.response_metadata.get("finish_reason") in ("length", "content_filter")
-            or response.response_metadata.get("status") in ("incomplete", "failed", "cancelled")
-        ):
-            raise InvalidModelOutput("Expected complete, uniquely identified native tool calls")
+        if diagnostics := native_rejection(response, names):
+            diagnostics.update(model=self.config.model, provider=self.provider)
+            logger.warning("cur.model.rejected %s", json.dumps(dict(
+                diagnostics, delegation_id=context.delegation_id, decision=context.decision_number,
+            )))
+            raise InvalidModelOutput("Expected complete, uniquely identified native tool calls", diagnostics=diagnostics)
         reason = response.text.strip()[:1000] or " → ".join(c["name"] for c in calls)
         first = calls[0]
         if any(c["name"] in (*QUERIES, "finish") for c in calls):

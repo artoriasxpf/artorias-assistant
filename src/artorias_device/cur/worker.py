@@ -17,9 +17,10 @@ from artorias_shared.cur.contracts import (
     PointTarget,
     Receipt,
 )
-from artorias_shared.cur.history import ContextTooLarge, History
-from artorias_shared.cur.model import DecisionContext, InvalidModelOutput
+from artorias_device.cur.history import ContextTooLarge, History
+from artorias_device.cur.model import DecisionContext, InvalidModelOutput
 
+from .file_delivery import missing_screenshots
 from .policy import POLICIES, delay_ms
 from .queue import CurBudgetExceeded
 from .recovery import REFRESH, backoff, diagnostic, transient
@@ -45,6 +46,7 @@ class Outcome:
     receipt: Receipt
     images: tuple[bytes, ...] = ()
     surface_id: str | None = None
+    approval: dict | None = None
 
 
 class CurWorker:
@@ -87,11 +89,12 @@ class CurWorker:
         key = job.delegation_id
         valid = lambda: self.valid(job)
         visual = self.driver.capabilities.visual_only
-        available = job.request.available_actions(self.driver.capabilities.actions)
+        available = job.available_actions(self.driver.capabilities.actions)
         saved = self.queue.checkpoint(key)
         progress = saved.get("progress", [])
         evidence = saved.get("evidence", [])
         artifacts = saved.get("artifacts", [])
+        published = saved.get("published", [])
         history = History()
         latest = None
         images = ()
@@ -106,17 +109,25 @@ class CurWorker:
             for item in progress
         )
         failures = 0
+        missing_delivery_attempts = 0
         unchanged = 0
         startup_retry = False
+        bound_workspace_root = None
         pending = False
         paused = False
         result = None
+
+        def missing_files(*claims):
+            return missing_screenshots(
+                job.request, published, *claims, workspace_root=bound_workspace_root,
+            )
 
         def checkpoint():
             return dict(
                 progress=progress[-32:],
                 evidence=evidence[-100:],
                 artifacts=artifacts,
+                published=published,
                 pending_action_id=history.pending_id or (restored_pending if verify_input else None),
                 recovery=recovery,
                 require_check=require_check,
@@ -128,9 +139,9 @@ class CurWorker:
             notice = "请在专用浏览器中完成人工操作。" if interactive else "当前无法直接接管窗口，请先解决阻塞。"
             pause("handoff", notice + reason + " 完成后允许继续，或拒绝以停止。")
 
-        def pause(reason, notice):
+        def pause(reason, notice, *, target=None):
             nonlocal paused
-            self.queue.pause(job, epoch, reason, notice, checkpoint())
+            self.queue.pause(job, epoch, reason, notice, checkpoint(), target=target)
             paused = True
 
         number = position = seq = 0
@@ -142,12 +153,14 @@ class CurWorker:
             return {"route": name if valid() and not paused and not result else END}
 
         async def initialize(state):
-            nonlocal latest, images, correction, recovery, result, require_check
+            nonlocal latest, images, correction, recovery, result, require_check, bound_workspace_root
             if not valid():
                 return route(END)
             if job.request.surface.kind not in self.driver.capabilities.surfaces:
                 result = CurResult(status="blocked", reason="Unsupported CUR surface")
                 return route(END)
+            if job.dynamic_files and (get_root := getattr(self.driver, 'workspace_root', None)):
+                bound_workspace_root = get_root(job)
             missed = self.queue.interrupted_sample(key) if saved else None
             if missed:
                 due = (missed["receipt_ms"] + missed["delay_ms"]) / 1000
@@ -202,6 +215,7 @@ class CurWorker:
         async def decide(state):
             nonlocal number, decision, calls, position, native, batch_input, correction, recovery
             nonlocal verify_input, failures, result, startup_retry, action
+            nonlocal missing_delivery_attempts
             if not valid():
                 return route(END)
             number = self.queue.reserve(job, epoch, media=sum(map(len, images)))
@@ -224,6 +238,8 @@ class CurWorker:
                 trace=self.queue,
                 epoch=epoch,
                 authorized=valid,
+                dynamic_files=job.dynamic_files,
+                published=tuple(published),
             )
             try:
                 reply = await self.model.decide(context, images)
@@ -247,7 +263,8 @@ class CurWorker:
                 )
                 issues = recovery["errors"]
                 self.queue.model_failed(
-                    job, epoch, number, type(exc).__name__, sorted({i["type"] for i in issues}), issues=issues
+                    job, epoch, number, type(exc).__name__, sorted({i["type"] for i in issues}), issues=issues,
+                    diagnostics=exc.diagnostics if isinstance(exc, InvalidModelOutput) else None,
                 )
                 correction = "; ".join(f"{i['path']}: {i['message']}" for i in issues)
                 correction += ". Correct the decision. No action was executed."
@@ -283,6 +300,24 @@ class CurWorker:
                         [],
                         issues=[dict(path="kind", message=correction)],
                     )
+                    return route("decide")
+            if decision.kind == "done":
+                missing = [
+                    *decision.missing_outputs,
+                    *missing_files(decision.reason, *decision.facts),
+                ]
+                unknown = set(decision.artifact_ids) - set(artifacts)
+                if missing or unknown:
+                    missing = list(dict.fromkeys(missing))
+                    description = ", ".join(missing) if missing else "unverified artifact IDs"
+                    message = f"Completion has no matching file publication receipt for {description}."
+                    correction = message + " Publish the missing file or report it as blocked."
+                    self.queue.model_failed(job, epoch, number, "MissingArtifactReceipt", [],
+                                            issues=[dict(path="finish", message=message)])
+                    missing_delivery_attempts += 1
+                    if missing_delivery_attempts >= 2:
+                        result = CurResult(status="blocked", reason=message, missing_outputs=missing)
+                        return route(END)
                     return route("decide")
             if decision.kind == "done" and visual and (not images or not latest or not latest.media_refs):
                 correction = (
@@ -359,6 +394,7 @@ class CurWorker:
                     if decision.kind != "done" or evidence
                     else "Completion lacks observation evidence",
                     facts=decision.facts,
+                    missing_outputs=decision.missing_outputs or missing_files(),
                 )
                 return route(END)
 
@@ -393,10 +429,7 @@ class CurWorker:
                 if getattr(action, "observation_id", None) == batch_input.observation_id:
                     action = action.model_copy(update={"observation_id": latest.observation_id})
             if action:
-                path = getattr(action, "path", None)
-                if action.type not in available or (
-                    path is not None and path not in getattr(job.request, action.type + "_paths")
-                ):
+                if action.type not in available or not job.permits_file_action(action):
                     self.queue.end_step(key, epoch, number, "rejected", latest)
                     result = CurResult(status="blocked", reason="Action outside authorized scope")
                     return route(END)
@@ -482,6 +515,11 @@ class CurWorker:
             outcome = await self.run_action(job, epoch, seq, action)
             receipt = outcome.receipt
             artifacts.extend(receipt.artifact_ids)
+            if receipt.artifact_path:
+                published.extend(
+                    dict(artifact_id=ref, path=receipt.artifact_path, action=action.type)
+                    for ref in receipt.artifact_ids
+                )
             if receipt.execution == "returned":
                 progress.append(
                     dict(
@@ -494,6 +532,15 @@ class CurWorker:
                 )
             self.queue.record(job, epoch, seq, receipt, checkpoint=checkpoint())
             pending = False
+            if outcome.approval:
+                self.queue.end_step(key, epoch, number, "not_executed", latest)
+                if job.dispatch != "execution_unit" or not valid():
+                    result = CurResult(status="blocked", reason="File publication or transfer needs approval")
+                    return route(END)
+                target = outcome.approval
+                pause("file_transfer", f"允许本次 {target['operation']} 操作？工作区路径：{target['path']}",
+                      target=target)
+                return route(END)
             if receipt.execution == "returned":
                 return route("sample")
             if (
@@ -535,6 +582,9 @@ class CurWorker:
                 return route(END)
             if receipt.execution == "not_executed":
                 code = receipt.detail.split(";")[0]
+                if code in ("file_approval_denied", "file_access_denied"):
+                    correction = receipt.detail + ". Continue within scope or report the missing file."
+                    return route("decide")
                 if code == "sensitive_element" and job.dispatch == "execution_unit" and valid():
                     await handoff_to_user("敏感字段需要本人填写。")
                     return route(END)
@@ -677,6 +727,7 @@ class CurWorker:
                     update={
                         "evidence_refs": list(dict.fromkeys(evidence)),
                         "artifact_ids": list(dict.fromkeys(artifacts)),
+                        "missing_outputs": result.missing_outputs or missing_files(),
                     }
                 )
                 self.queue.finish(key, epoch, result)

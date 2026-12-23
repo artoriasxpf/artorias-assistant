@@ -73,7 +73,7 @@ class BrowserDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_changed_target_is_refused_after_approval_and_returns_a_new_observation(self):
         from artorias_runtime.permissions import tool_call
         from artorias_runtime.storage.sqlite import Store
-        from artorias_runtime.tools.browser import BrowserService
+        from artorias_local_app.browser_service import BrowserService
 
         button, state = self.button('Open link')
         state['href'] = URL+'old?private=one'
@@ -88,7 +88,7 @@ class BrowserDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
 
         token = tool_call.set('call')
         try:
-            with patch.object(service, 'assert_live'), patch('artorias_runtime.tools.browser.interrupt', side_effect=approve):
+            with patch.object(service, 'assert_live'), patch('artorias_local_app.browser_service.interrupt', side_effect=approve):
                 result = await tool.ainvoke(dict(tab_id=tab.ref, observation_id=observation['observation_id'], element_ref='e1'))
         finally:
             tool_call.reset(token)
@@ -200,7 +200,7 @@ class BrowserDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_download_retains_its_reason(self):
         from artorias_runtime.permissions import fingerprint, tool_call
         from artorias_runtime.storage.sqlite import Store
-        from artorias_runtime.tools.browser import BrowserService, Transfer
+        from artorias_local_app.browser_service import BrowserService, Transfer
 
         store = Store(self.driver.root/'app.sqlite')
         service = BrowserService(store, self.driver)
@@ -210,7 +210,7 @@ class BrowserDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         async def failed():
             raise BrowserError('download_too_large')
 
-        with store.tx() as db:
+        with service.state.transaction() as db:
             db.execute('''INSERT INTO browser_download_jobs
                        (id,session_id,run_id,unit_id,call_id,intent_hash,status,result)
                        VALUES(?,?,?,?,?,?,?,?)''',

@@ -5,10 +5,6 @@ READ_TOOLS = frozenset({'project_tree', 'project_list', 'project_read', 'project
 WRITE_TOOLS = frozenset({'project_write', 'project_edit', 'project_delete', 'project_move',
                          'project_mkdir', 'project_change_apply'})
 EXECUTION_TOOLS = frozenset({'run_python', 'run_command'})
-BROWSER_READ_TOOLS = frozenset({'browser_tabs','browser_observe','browser_wait'})
-BROWSER_EFFECT_TOOLS = frozenset({'browser_screenshot','browser_open','browser_click','browser_fill','browser_select',
-                                  'browser_scroll','browser_download','browser_upload','browser_handoff','browser_close'})
-BROWSER_TOOLS = BROWSER_READ_TOOLS | BROWSER_EFFECT_TOOLS
 CUR_TOOLS = frozenset({"delegate_computer_use"})
 
 
@@ -23,9 +19,7 @@ def step_tools(tools, groups):
         allowed.update(WRITE_TOOLS)
     if 'execution' in groups:
         allowed.update(EXECUTION_TOOLS)
-    if 'browser' in groups:
-        allowed.update(BROWSER_TOOLS)
-    if groups & {'computer_use','browser'}:
+    if 'computer_use' in groups:
         allowed.update(CUR_TOOLS)
     if groups & {'computer_use','browser','execution','project_write','project_read'}:
         allowed.add('artifact_read')

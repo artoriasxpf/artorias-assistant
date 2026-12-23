@@ -11,9 +11,9 @@ from pydantic import ValidationError
 from artorias_device.browser.driver import BrowserDriver, Tab, Session
 from artorias_device.cur.queue import DeviceQueue
 from artorias_device.cur.worker import CurWorker
-from artorias_local_app.cur_browser import BrowserCurDriver
+from artorias_device.cur.browser import BrowserCurDriver
 from artorias_shared.cur.contracts import Action, decision_schema
-from artorias_shared.cur.model import ScriptedModel
+from artorias_device.cur.model import ScriptedModel
 from test_cur_queue import job
 from test_browser_use import browser, website
 
@@ -174,7 +174,7 @@ def test_interrupted_drag_cleanup(tmp_path):
 def test_provider_visual_schema_tracks_frame_availability():
     import httpx
     from artorias_shared.cur.contracts import Observation
-    from artorias_shared.cur.model import DecisionContext, ModelConfig, OpenAICompatibleCurModel
+    from artorias_device.cur.model import DecisionContext, ModelConfig, OpenAICompatibleCurModel
 
     payloads = []
     def handler(request):

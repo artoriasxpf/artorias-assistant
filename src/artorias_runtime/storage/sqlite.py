@@ -60,7 +60,6 @@ class Store:
                 created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(session,thread,digest)
             );
-            CREATE TABLE IF NOT EXISTS changes(id TEXT PRIMARY KEY,session TEXT,run TEXT,path TEXT,before_hash TEXT,after_hash TEXT,reverts TEXT, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
             """)
         with self.tx() as c:
             c.executescript((Path(__file__).parents[1]/"work"/"schema.sql").read_text())
@@ -75,6 +74,7 @@ class Store:
         c=sqlite3.connect(self.path,timeout=5,factory=StoreConnection);c.row_factory=sqlite3.Row
         try:
             c.execute('BEGIN IMMEDIATE')
+            c.on_task_done = getattr(self, 'on_task_done', None)
             token = leases.current.get()
             if token:
                 leases.check(c, token)
@@ -140,9 +140,9 @@ class Store:
                     return None
             if owner:
                 leases.recover_expired(c)
-                if c.execute("SELECT 1 FROM sqlite_master WHERE name='gateway_commands'").fetchone():
+                if mailbox := getattr(self, 'device_mailbox', None):
                     from artorias_runtime.scheduler.device_wait import wake
-                    wake(c)
+                    wake(c, mailbox)
             if getattr(self, 'local_timers', False):
                 from artorias_runtime.scheduler.waits import wake as wake_timers
                 wake_timers(c)
@@ -196,12 +196,10 @@ class Store:
                             'task_id':pending.get('task_id'),
                             'request_ids':[item.get('request_id') for item in pending.get('requests',[])]})
                 c.execute('DELETE FROM runtime_leases WHERE run_id=?', (run['id'],))
-                if c.execute("SELECT 1 FROM sqlite_master WHERE name='gateway_commands'").fetchone():
-                    # A command already delivered may have acted. Prevent only unclaimed work.
-                    c.execute('''UPDATE gateway_commands SET deadline=0 WHERE next_delivery=0 AND receipt IS NULL
-                        AND EXISTS (SELECT 1 FROM device_dispatches d WHERE d.run_id=?
-                            AND d.location=gateway_commands.location AND d.request_id=gateway_commands.id)''',
-                        (run['id'],))
+                if mailbox := getattr(self, 'device_mailbox', None):
+                    requests = c.execute('SELECT location,request_id FROM device_dispatches WHERE run_id=?',
+                                         (run['id'],)).fetchall()
+                    mailbox.cancel_unsent(c, [(row[0], row[1]) for row in requests])
                 c.execute('DELETE FROM device_waits WHERE run_id=?', (run['id'],))
             if getattr(self, 'local_timers', False) and status in ('completed','cancelled','failed','interrupted'):
                 c.execute('DELETE FROM unit_timers WHERE run_id=?', (run['id'],))

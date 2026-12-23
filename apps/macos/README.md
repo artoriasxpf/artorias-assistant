@@ -21,14 +21,17 @@ open apps/macos/build/Artorias.app
 
 通过「助理 → 常驻与自动化」设置每日/每周/一次性或文件、进程退出和运行完成触发器。暂停派发、规则历史和服务健康在该页面管理。详见[本地常驻设计](../../docs/design/cua/03-resident.md)。
 
-## 浏览器工具
+## CUR 浏览器
 
-`build.sh` 会同步 `browser` extra 并安装 Playwright Chromium，因此 App 启动的本地服务具备 browser 工具运行条件。
+`build.sh` 会同步 `browser` extra 并安装 Playwright Chromium，供本地 CUR 执行浏览器工作单元。
 
 启用方式（写入仓库根 `.env` 后重启 App）：
 
 ```dotenv
-ARTORIAS_BROWSER_ENABLED=1
+ARTORIAS_CUR_ENABLED=1
+ARTORIAS_CUR_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+ARTORIAS_CUR_MODEL=qwen3.8-flash
+ARTORIAS_CUR_API_KEY=
 ARTORIAS_BROWSER_SECURITY_MODE=balanced
 ARTORIAS_BROWSER_ORIGINS=https://example.com
 # 需要可见窗口人工登录/接管时：
@@ -37,8 +40,8 @@ ARTORIAS_BROWSER_ORIGINS=https://example.com
 
 启用浏览器后默认使用 **balanced**。白名单管理主页面，新站点按工作单元审批，页面的公网 HTTPS 资源、iframe 和播放接口自动加载。**若需保持原来的全请求白名单，请显式设置 strict**。open 允许直接浏览公网 HTTPS，建议仅用于匿名浏览。三种模式均保留文件上传审批。详见阶段 2.1 设计。
 
-- 浏览器工具只在本机工作单元中注册；
-- 默认 headless；`browser_handoff` 接管时需要 `ARTORIAS_BROWSER_HEADLESS=0`；
+- 浏览器交互由本机的 `computer_use` 单元执行。
+- 默认无头运行。人工接管需要 `ARTORIAS_BROWSER_HEADLESS=0`。
 - 每个工作单元使用临时独立 Profile，不使用系统默认浏览器配置；
 - 目前仍属 CUA MVP，真实 Chromium 在 macOS 上的完整验收见 [浏览器设计与验收](../../docs/design/cua/02-browser.md)。
 

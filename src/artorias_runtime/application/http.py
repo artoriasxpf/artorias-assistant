@@ -75,29 +75,9 @@ def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identit
         def select_workspace(sid: str, body: WorkspaceSelection):
             return commands.select_workspace(sid,body.workspace_id)
 
-        @app.get('/sessions/{sid}/workspace')
-        def workspace(sid: str):
-            return commands.workspace(sid)
-
-        @app.get('/sessions/{sid}/changes')
-        def changes(sid: str):
-            return commands.changes(sid)
-
-        @app.post('/sessions/{sid}/changes/{cid}/revert')
-        def revert(sid: str, cid: str):
-            return commands.revert_change(sid,cid)
-
         @app.get('/sessions/{sid}/changes/{cid}/content/{version}')
         def content(sid: str,cid: str,version: str):
             return pack(commands.change_content(sid,cid,version))
-
-        @app.get('/sessions/{sid}/files')
-        def files(sid: str):
-            return commands.files(sid)
-
-        @app.get('/sessions/{sid}/file')
-        def file(sid: str, path: str):
-            return commands.file(sid, path)
 
         @app.get('/sessions/{sid}/permissions')
         def permissions(sid: str):
@@ -111,26 +91,46 @@ def command_app(commands: RuntimeCommands, token: str, *, lifespan=None, identit
         def review_evidence(sid: str, rid: str):
             return pack(commands.review_evidence(sid, rid))
 
-        @app.get('/sessions/{sid}/artifacts/{ref}')
-        def workspace_artifact(sid: str, ref: str):
-            return pack(commands.workspace_artifact(sid, ref))
-
         @app.get('/sessions/{sid}/executions/{eid}/artifacts/{aid}')
         def artifact(sid: str, eid: str, aid: str):
             return pack(commands.artifact(sid, eid, aid))
 
-        @app.get('/sessions/{sid}/timeline')
-        def timeline(sid: str, before: int | None = Query(None,ge=1), limit: int = Query(1,ge=1,le=10)):
-            return commands.timeline(sid, before, limit)
+    @app.get('/sessions/{sid}/workspace')
+    def workspace(sid: str):
+        return commands.workspace(sid)
 
-        @app.get('/sessions/{sid}/timeline/{rid}/events')
-        def turn_events(sid: str, rid: str, through: int = Query(ge=0),
-                        after: int = Query(0,ge=0), limit: int = Query(200,ge=1,le=500)):
-            return commands.turn_events(sid, rid, after, through, limit)
+    @app.get('/sessions/{sid}/changes')
+    def changes(sid: str):
+        return commands.changes(sid)
 
-        @app.get('/sessions/{sid}/events')
-        def events(sid: str, after: int = Query(0,ge=0)):
-            return commands.events(sid, after)
+    @app.post('/sessions/{sid}/changes/{cid}/revert')
+    def revert(sid: str, cid: str):
+        return commands.revert_change(sid,cid)
+
+    @app.get('/sessions/{sid}/files')
+    def files(sid: str):
+        return commands.files(sid)
+
+    @app.get('/sessions/{sid}/file')
+    def file(sid: str, path: str):
+        return commands.file(sid, path)
+
+    @app.get('/sessions/{sid}/artifacts/{ref}')
+    def workspace_artifact(sid: str, ref: str):
+        return pack(commands.workspace_artifact(sid, ref))
+
+    @app.get('/sessions/{sid}/timeline')
+    def timeline(sid: str, before: int | None = Query(None,ge=1), limit: int = Query(1,ge=1,le=10)):
+        return commands.timeline(sid, before, limit)
+
+    @app.get('/sessions/{sid}/timeline/{rid}/events')
+    def turn_events(sid: str, rid: str, through: int = Query(ge=0),
+                    after: int = Query(0,ge=0), limit: int = Query(200,ge=1,le=500)):
+        return commands.turn_events(sid, rid, after, through, limit)
+
+    @app.get('/sessions/{sid}/events')
+    def events(sid: str, after: int = Query(0,ge=0)):
+        return commands.events(sid, after)
 
     @app.post('/sessions')
     def create_session():

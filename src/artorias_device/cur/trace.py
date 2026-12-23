@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from artorias_shared.cur.budget import png_size
+from artorias_device.cur.budget import png_size
 
 
 class TraceStore:

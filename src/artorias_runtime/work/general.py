@@ -9,7 +9,7 @@ from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.tools import tool
 from langchain_core.messages import AIMessage, ToolMessage
 
-from artorias_runtime.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS, BROWSER_TOOLS, BROWSER_EFFECT_TOOLS, CUR_TOOLS
+from artorias_runtime.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS, CUR_TOOLS
 
 from artorias_runtime.tools.schemas.work import FinishWorkUnit, WorkProposal
 from artorias_runtime.agent.budget import ModelBudgetBoundary
@@ -105,11 +105,11 @@ class Execution(AgentMiddleware):
 
     async def awrap_tool_call(self, request, handler):
         name = request.tool_call['name']
-        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step', 'wait_for_retry'} or name in CUR_TOOLS or (self.guard and name in EXECUTION_TOOLS | BROWSER_TOOLS):
+        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step', 'wait_for_retry'} or name in CUR_TOOLS or (self.guard and name in EXECUTION_TOOLS):
             message = next((item for item in reversed(request.state['messages']) if isinstance(item, AIMessage)), None)
             if message and len(message.tool_calls) + len(message.invalid_tool_calls) > 1:
                 raise ValueError(f'{name} 必须单独调用，请先核对其他工具的结果')
-        effects = name in WRITE_TOOLS | EXECUTION_TOOLS | BROWSER_EFFECT_TOOLS | CUR_TOOLS
+        effects = name in WRITE_TOOLS | EXECUTION_TOOLS | CUR_TOOLS
         if not self.guard:
             if effects:
                 begin_side_effect(self.store, self.run)
@@ -122,7 +122,7 @@ class Execution(AgentMiddleware):
         try:
             self.guard.before(call)
             if effects:
-                journal.prepare(self.store, self.run, call, resumable=name in EXECUTION_TOOLS | CUR_TOOLS or name=='browser_download')
+                journal.prepare(self.store, self.run, call, resumable=name in EXECUTION_TOOLS | CUR_TOOLS)
                 begin_side_effect(self.store, self.run)
             try:
                 result = await handler(request)
@@ -166,7 +166,7 @@ class Execution(AgentMiddleware):
             key: Annotated[str, Field(description='Required direct dependency key from dependency_results.')],
             offset: Annotated[int, Field(description='Default 0. Character offset. Use 0 for outcome and handoff details, then resume at next_offset.')] = 0,
         ) -> dict:
-            """Read the result of a completed direct dependency when its preview omits text or handoff details."""
+            """Read a direct dependency's result when its preview omits the handoff. For CUR files, pass an ID from artifact_ids to artifact_read."""
             if key not in self.results or offset < 0:
                 raise ValueError('只能读取直接依赖的结果，请使用有效 key 和 offset')
             value = self.results[key]

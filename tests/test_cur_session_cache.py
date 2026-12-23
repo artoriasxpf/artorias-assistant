@@ -6,8 +6,8 @@ import httpx
 import pytest
 
 from artorias_shared.cur.contracts import Capabilities, DelegateRequest
-from artorias_shared.cur.inference import InferenceOptions, provider_for
-from artorias_shared.cur.model import DecisionContext, ModelConfig, OpenAICompatibleCurModel
+from artorias_device.cur.inference import InferenceOptions, provider_for
+from artorias_device.cur.model import DecisionContext, ModelConfig, OpenAICompatibleCurModel
 from cur_fixtures import tool_response
 
 PNG = b"\x89PNG\r\n\x1a\nfixture"

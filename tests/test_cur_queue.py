@@ -5,7 +5,7 @@ import pytest
 from artorias_device.cur.queue import DeviceQueue
 from artorias_device.cur.worker import CurWorker,Outcome
 from artorias_shared.cur.contracts import Delegation,Receipt,Capabilities,CurResult
-from artorias_shared.cur.model import ScriptedModel
+from artorias_device.cur.model import ScriptedModel
 
 def job():
     return Delegation(delegation_id='d',owner='o',session_id='s',run_id='r',task_id='t',unit_id='u',
@@ -159,7 +159,7 @@ def test_missing_action_field_retries_and_runs_corrected_action_once(tmp_path):
     ('open', 'needs_reconciliation', 'unknown'),
 ])
 def test_browser_error_reaches_result_with_correct_execution_state(tmp_path, kind, status, execution):
-    from artorias_local_app.cur_browser import BrowserCurDriver
+    from artorias_device.cur.browser import BrowserCurDriver
     from artorias_shared.browser import BrowserError
     import json
 

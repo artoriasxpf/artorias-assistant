@@ -86,6 +86,14 @@ class GatewayRunnerClient(WorkspaceRunnerPort, WorkspaceRunnerUpdatesPort):
             raise ValueError(f'Runner {method} 失败 ({response.status_code}): {response.text[:500]}')
         return response.json()
 
+    async def cur(self, operation, body):
+        # CUR owns its persistent delegation ID. Transport receipts can be retried
+        # independently without resuming a main-agent tool checkpoint.
+        async with httpx.AsyncClient(trust_env=False, timeout=25) as client:
+            response = await client.post(self.url + '/' + operation, headers=self.headers, json=body)
+            response.raise_for_status()
+            return response.json()
+
     async def prepare(self, job: WorkspaceJob) -> dict:
         return await self.rpc('prepare', job.model_dump(exclude_unset=True))
 

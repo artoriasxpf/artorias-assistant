@@ -25,7 +25,10 @@ def claim_scope(spec, rules):
 def _evidence_candidates(store, run, task_id, step_key):
     """Enumerate eligible receipts without opening file blobs."""
     tables = {row["name"] for row in store.query("SELECT name FROM sqlite_master WHERE type='table'")}
-    if {"resource_changes", "workspace_operations"} <= tables:
+    if evidence := getattr(store, "workspace_evidence", None):
+        for change in evidence(run["session"], run["id"], task_id, step_key):
+            yield change["id"], "change_id", change
+    elif {"resource_changes", "workspace_operations"} <= tables:
         changes = store.query(
             """SELECT o.id,o.path,o.after_hash,r.blob_root FROM workspace_operations o
                JOIN resource_changes r ON r.change_id=o.id
@@ -42,14 +45,12 @@ def _evidence_candidates(store, run, task_id, step_key):
             ORDER BY rowid""", (run["session"],run["id"],task_id,step_key)):
             yield change["id"], "change_id", change
 
-    if queue := getattr(store, "cur_queue", None):
-        for row in queue.evidence(run["session"],run["id"],task_id,step_key):
+    if evidence := getattr(store, "cur_evidence", None):
+        for row in evidence(run["session"],run["id"],task_id,step_key):
             yield row["id"], "browser_observation", row
 
-    if "browser_observations" in tables:
-        for row in store.query("""SELECT id,url,title,digest FROM browser_observations
-            WHERE session_id=? AND run_id=? AND task_id=? AND step_key=? ORDER BY rowid DESC LIMIT 100""",
-            (run["session"], run["id"], task_id, step_key)):
+    if state := getattr(store, 'browser_state', None):
+        for row in state.observations(run["session"], run["id"], task_id, step_key):
             yield row["id"], "browser_observation", row
 
     if "python_executions" not in tables:

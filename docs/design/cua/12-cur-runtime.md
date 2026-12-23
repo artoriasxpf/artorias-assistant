@@ -101,10 +101,10 @@ DIRECT 表示工具本身请求观察，IMMEDIATE 表示输入后立即观察。
 | --- | --- |
 | `src/artorias_local_app/bootstrap.py`、`cur_surfaces.py` | 创建模型、设备队列与按界面类型选择的驱动，注册授权及存活校验 |
 | `src/artorias_device/cur/worker.py` | LangGraph 节点 initialize、decide、dispatch、sample。sample 之后按批内位置回到 dispatch 或 decide |
-| `src/artorias_shared/cur/model.py`、`tool_context.py` | ChatOpenAI、bind_tools、工具校验、历史消息、图像和无工具归纳 |
+| `src/artorias_device/cur/model.py`、`tool_context.py` | ChatOpenAI、bind_tools、工具校验、历史消息、图像和无工具归纳 |
 | `src/artorias_device/cur/policy.py`、`queue.py`、`trace.py` | 动作策略、任务租约、检查点、三张轨迹表、摘要、证据与取回 |
 | `src/artorias_local_app/cur_browser.py`、`src/artorias_device/browser/driver.py` | 浏览器启动、权限检查、分离动作和观察、焦点与画面校验 |
-| `src/artorias_runtime/cur/service.py` | 委派、同步进度、唤醒主任务。跨库通过本机 SQLite ATTACH 访问，不依赖远端设备直接读主库 |
+| `src/artorias_local_app/cur_service.py` | 委派、同步进度、唤醒主任务。跨库通过本机 SQLite ATTACH 访问，不依赖远端设备直接读主库 |
 
 设置 `ARTORIAS_CUR_ENABLED=1` 并配置上文三个模型连接参数。浏览器默认 DOM 模式，开启 `ARTORIAS_CUR_MEDIA_ENABLED=1` 允许图像，额外设置 `ARTORIAS_CUR_VISUAL_ONLY=1` 才会在每次有效操作后都提供画面并隐藏 DOM。空白页首帧只提供 open 和控制工具，授权 URL 用于限定来源。截图使用当前设备的 cur_media 目录，终态 24 小时后由常驻 worker 定期清理。
 

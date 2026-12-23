@@ -10,24 +10,29 @@ from artorias_runtime.storage.sqlite import Store
 from artorias_runtime.scheduler.service import Scheduler
 from artorias_runtime.tasks.executor import TaskRuntime
 from artorias_local_app.bootstrap import create_engine,build_registry
-from artorias_runtime.tools.browser import BrowserService
+from artorias_local_app.browser_service import BrowserService
 from artorias_runtime.workspace.factory import WorkspaceFactory
-from artorias_local_app.cur_browser import BrowserCurAuthorization,BrowserCurDriver
-from artorias_runtime.cur.service import CurService
+from artorias_local_app.cur_browser import BrowserCurAuthorization
+from artorias_device.cur.browser import BrowserCurDriver
+from artorias_local_app.cur_service import LocalComputerUse
 from artorias_device.cur.queue import DeviceQueue
 from artorias_device.cur.worker import CurWorker
-from artorias_shared.cur.model import ModelConfig,ScriptedModel
+from artorias_device.cur.model import ModelConfig,ScriptedModel
 
-@pytest.mark.parametrize('real,publish_capture',[(False,False),(False,True),(True,False)],ids=['simulated-driver','explicit-capture','chromium'])
-def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_capture):
+@pytest.mark.parametrize('real,publish_capture,explicit_path',
+    [(False,False,False),(False,True,True),(False,True,False),(True,False,False)],
+    ids=['simulated-driver','explicit-capture','managed-capture','chromium'])
+def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_capture,explicit_path):
     monkeypatch.delenv('ARTORIAS_CUR_ENABLED',raising=False)
     url,other,hits=website
     store=Store(tmp_path/'app.sqlite')
     sid=store.session()
     rid=store.submit(sid,'Inspect page','request')['id']
     args={'surface':{'kind':'browser','url':url},'goal':'Change fixture state','success_criteria':['changed']}
-    if publish_capture:
+    if explicit_path:
         args['capture_paths']=['fixture.png']
+    if publish_capture:
+        args['goal'] += ' and save a screenshot as fixture.png.'
     scope_args={k:v for k,v in args.items() if k not in ('goal','success_criteria')}
     proposal=dict(units=[dict(key='browse',executor_type='computer_use',computer_use=scope_args,
                              goal=args['goal'],output='changed')],combine='Report the result')
@@ -76,7 +81,7 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
     adapter=BrowserCurDriver(service,factory,True)
     auth=BrowserCurAuthorization(service,factory,config,adapter.capabilities)
     queue=DeviceQueue(tmp_path/'cur.sqlite')
-    cur=CurService(store,queue,'local-device',auth,auth.live)
+    cur=LocalComputerUse(store,queue,'local-device',auth,auth.live)
     adapter.live=cur.live
     def assessment(ctx):
         return dict(status='achieved',conclusion='Fixture state confirmed') if ctx.pending_action_id else None
@@ -116,12 +121,13 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
         return {'kind':'act','reason':'Wait for change','action':dict(type='wait',surface_id=ctx.observation.surface_id,duration_ms=100)}
     decisions.extend([wait, wait])
     if publish_capture:
-        decisions.append(lambda ctx:action('capture',ctx,observation_id=ctx.observation.observation_id,path='fixture.png'))
+        destination = {'path' if explicit_path else 'filename': 'fixture.png'}
+        decisions.append(lambda ctx:action('capture',ctx,observation_id=ctx.observation.observation_id,**destination))
     stub=ScriptedModel([*decisions,done])
     worker=CurWorker(queue,stub,adapter,cur.live)
     async def planner(_):
         return Plan(kind='tasks',items=[plan_item('a','Change fixture',allowed_tool_groups=['computer_use'],work_proposal=None if publish_capture else proposal)])
-    engine=create_engine(tmp_path,store,model_factory=lambda:main,browser_service=service,workspace_factory=factory,cur_service=cur)
+    engine=create_engine(tmp_path,store,model_factory=lambda:main,workspace_factory=factory,computer_use=cur)
     scheduler=Scheduler(store,TaskRuntime(tmp_path,store,engine,planner))
     async def drive():
         for _ in range(12):
@@ -135,8 +141,9 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
             item,=json.loads(approval['payload'])['requests']
             assert item['tool']=='computer_use'
             assert 'list_surfaces' in item['target']['allowed_actions']
-            assert ('capture' in item['target']['allowed_actions']) == publish_capture
-            assert 'upload' not in item['target']['allowed_actions']
+            assert 'capture' in item['target']['allowed_actions']
+            assert item['target']['capture_paths'] == (['fixture.png'] if explicit_path else [])
+            assert 'upload' in item['target']['allowed_actions']
             assert not queue.query('SELECT * FROM cur_delegations')
             assert not any('delegate_computer_use' in tools for tools in bound)
             assert len(bound)==int(publish_capture)
@@ -190,7 +197,13 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
             if publish_capture:
                 from artorias_runtime.workspace.artifacts import read
                 ref,=result['artifact_ids']
-                assert read(store,registry,sid,ref)['content']==b'\x89PNG\r\n\x1a\nfixture'
+                receipt = read(store,registry,sid,ref)
+                assert receipt['content']==b'\x89PNG\r\n\x1a\nfixture'
+                if explicit_path:
+                    assert receipt['path']=='fixture.png'
+                else:
+                    assert receipt['path'].startswith('.artorias/cur/')
+                    assert receipt['path'].endswith('/fixture.png')
             else:
                 assert not result['artifact_ids']
             # If CUR finishes before the wait is parked, parking must keep it ready to wake.
@@ -200,8 +213,11 @@ def test_main_cur_browser_roundtrip(tmp_path,website,monkeypatch,real,publish_ca
             await drive()
             assert store.query('SELECT status FROM runs')[0]['status']=='completed',store.query("SELECT payload FROM events WHERE kind='run.failed'")
             assert len(queue.query('SELECT * FROM cur_delegations'))==1
+            handoff = json.loads(store.query("SELECT result FROM execution_units WHERE name='browse'")[0]['result'])
+            assert handoff['artifact_ids'] == result['artifact_ids']
+            assert 'evidence_refs' not in handoff
             assert len(store.query("SELECT seq FROM events WHERE kind='condition.resumed'")) == 1
-            assert not store.query('SELECT * FROM browser_captures')
+            assert not service.state.query('SELECT * FROM browser_captures')
             if not real and not publish_capture:
                 units={r['name']:r for r in store.query('SELECT * FROM execution_units')}
                 assert json.loads(units['analyze']['dependencies'])==['browse']
@@ -248,8 +264,8 @@ def test_child_discovers_browser_and_resumes_after_budget_pause(tmp_path,monkeyp
     def auth(run,ws,request,*,ask):
         return ask(dict(kind='browser_action',tool='computer_use',notice='authorize',allow_remember=False))=='approve'
     queue=DeviceQueue(tmp_path/'cur.sqlite')
-    service=CurService(store,queue,'device',auth,lambda _:True)
-    engine=create_engine(tmp_path,store,model_factory=lambda:model,cur_service=service)
+    service=LocalComputerUse(store,queue,'device',auth,lambda _:True)
+    engine=create_engine(tmp_path,store,model_factory=lambda:model,computer_use=service)
     scheduler=Scheduler(store,TaskRuntime(tmp_path,store,engine,planner))
     driver=Driver()
     stub=ScriptedModel([OPEN,assessed(OBS),OBS,DONE])

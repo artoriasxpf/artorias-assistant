@@ -27,13 +27,10 @@ CREATE TABLE IF NOT EXISTS session_workspaces(session TEXT PRIMARY KEY, workspac
 CREATE TABLE IF NOT EXISTS task_workspaces(task TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, access TEXT NOT NULL DEFAULT 'write' CHECK(access IN ('read','write')));
 CREATE TABLE IF NOT EXISTS run_workspace_bindings(run TEXT NOT NULL, task TEXT NOT NULL DEFAULT '', workspace_id TEXT NOT NULL, access TEXT NOT NULL DEFAULT 'write' CHECK(access IN ('read','write')), PRIMARY KEY(run,task));
 CREATE TABLE IF NOT EXISTS workspace_grants(id TEXT PRIMARY KEY, location_id TEXT NOT NULL, scope_run TEXT NOT NULL DEFAULT '', root TEXT NOT NULL, access TEXT NOT NULL CHECK(access IN ('read','write')));
-CREATE TABLE IF NOT EXISTS resource_changes(change_id TEXT PRIMARY KEY, task_id TEXT, workspace_id TEXT, location_id TEXT NOT NULL, backend TEXT NOT NULL, root TEXT NOT NULL, blob_root TEXT NOT NULL);
 ''')
             for table in ('session_workspaces', 'task_workspaces', 'run_workspace_bindings'):
                 if 'access' not in {row[1] for row in c.execute(f'PRAGMA table_info({table})')}:
                     c.execute(f"ALTER TABLE {table} ADD COLUMN access TEXT NOT NULL DEFAULT 'write' CHECK(access IN ('read','write'))")
-            if 'step_key' not in {row[1] for row in c.execute('PRAGMA table_info(resource_changes)')}:
-                c.execute('ALTER TABLE resource_changes ADD COLUMN step_key TEXT')
             # Stable device identity survives process restarts; use explicit configuration for deployments.
             device=c.execute("SELECT id FROM workspace_locations WHERE kind='device_fs' AND device_id IS NULL AND blob_root<>'' LIMIT 1").fetchone()
             self.device_id=device[0] if device else os.getenv('ARTORIAS_DEVICE_ID') or 'device_'+uid()
@@ -146,9 +143,13 @@ CREATE TABLE IF NOT EXISTS resource_changes(change_id TEXT PRIMARY KEY, task_id 
         if self.owner(session) is not None:
             raise PermissionError('当前账户会话尚未绑定工作空间')
         # Import v0.4 binding exactly, without moving any files or backups.
-        tables=self.store.query("SELECT name FROM sqlite_master WHERE type='table' AND name='workspace_bindings'")
-        legacy=self.store.query('SELECT root FROM workspace_bindings WHERE session=?',(session,)) if tables else []
-        root=legacy[0]['root'] if legacy else os.getenv('ARTORIAS_WORKSPACE')
+        legacy = None
+        if lookup := getattr(self.store, 'legacy_workspace_binding', None):
+            legacy = lookup(session)
+        elif self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_bindings'"):
+            rows = self.store.query('SELECT root FROM workspace_bindings WHERE session=?', (session,))
+            legacy = rows[0]['root'] if rows else None
+        root = legacy or os.getenv('ARTORIAS_WORKSPACE')
         if root:
             w=self.register('本地工作空间',root,_legacy=bool(legacy))
         else:
@@ -162,8 +163,6 @@ CREATE TABLE IF NOT EXISTS resource_changes(change_id TEXT PRIMARY KEY, task_id 
             w=self.get(wid)
         with self.store.tx() as c:
             c.execute('INSERT OR IGNORE INTO session_workspaces(session,workspace_id) VALUES(?,?)',(session,w['id']))
-            c.execute('CREATE TABLE IF NOT EXISTS workspace_bindings(session TEXT PRIMARY KEY, root TEXT NOT NULL)')
-            c.execute('INSERT OR IGNORE INTO workspace_bindings(session,root) VALUES(?,?)',(session,root))
         return self._binding(self.store.query('SELECT workspace_id,access FROM session_workspaces WHERE session=?',(session,))[0])
 
     def select(self, session, wid, access=None):

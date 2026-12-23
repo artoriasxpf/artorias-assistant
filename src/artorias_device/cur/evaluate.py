@@ -10,7 +10,7 @@ import asyncio
 import json
 import math
 from pathlib import Path
-from .contracts import DelegateRequest,LegacyDelegateRequest,Capabilities,Observation
+from artorias_shared.cur.contracts import DelegateRequest,LegacyDelegateRequest,Capabilities,Observation
 from .model import DecisionContext,ModelConfig,OpenAICompatibleCurModel,ScriptedModel
 
 def matches(expected,actual):

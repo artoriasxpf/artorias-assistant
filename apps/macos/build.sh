@@ -29,4 +29,4 @@ if [[ -d build/Artorias.app ]]; then
 fi
 mv "$stage/Artorias.app" build/
 echo "已生成 $desktop/build/Artorias.app"
-echo "浏览器依赖已安装；在 .env 设置 ARTORIAS_BROWSER_ENABLED=1 与 ARTORIAS_BROWSER_ORIGINS 后重启 App 即可启用 browser 工具。"
+echo "浏览器依赖已安装。在 .env 配置 CUR 模型并设置 ARTORIAS_CUR_ENABLED=1 后重启 App，即可启用本地浏览器执行。"

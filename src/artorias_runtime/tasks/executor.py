@@ -287,12 +287,12 @@ class TaskRuntime:
                 requested = ['project_read']
             scoped['allowed_tool_groups'] = [name for name in requested if groups is None or name in groups]
         if run.get('computer_unit'):
-            service = getattr(self.engine,'cur_service',None)
-            if not service or self.engine.runtime_location!='local' or 'computer_use' not in scoped['allowed_tool_groups']:
+            service = getattr(self.engine, 'computer_use', None)
+            if not service or 'computer_use' not in scoped['allowed_tool_groups']:
                 raise ValueError('Computer use is unavailable or outside the step scope')
             ws = self.engine.workspace_factory(scoped)
             ws.unit = run['unit_id']
-            final = service.execute_unit(scoped, ws, run['computer_unit'])
+            final = await service.execute_unit(scoped, ws, run['computer_unit'])
             return self._settle_unit(run, step, final)
         final = None
         async with aclosing(self.engine.execute(scoped)) as events:

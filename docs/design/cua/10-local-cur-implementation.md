@@ -83,7 +83,7 @@ ARTORIAS_BROWSER_TEST_EXECUTABLE=/path/to/chromium python -m pytest -q tests/tes
 取消/撤权阻止后续派发，但不能撤销已经进入浏览器/网站的动作。
 生产安全与 72 小时测试、云端配对均留到后续阶段。
 
-B 评测入口（不执行任何动作）：`python -m artorias_shared.cur.evaluate corpus.jsonl`，
+B 评测入口（不执行任何动作）：`python -m artorias_device.cur.evaluate corpus.jsonl`，
 默认使用样本的 scripted_decision；加 `--live` 才真实调用配置好的模型。
 每条 JSONL 的 schema 见模块文档字符串；按 mode 汇总合法率、目标首次命中率、
 拒绝集误派发次数、P50/P95、可用 token 统计。提供账号实际费率后才能估算费用。

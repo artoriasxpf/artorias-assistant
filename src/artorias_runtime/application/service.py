@@ -1,8 +1,9 @@
 """Application use cases independent of FastAPI and model vendors."""
 class AssistantService:
-    def __init__(self,repository,scheduler=None,search=None,*,event_intake=None):
+    def __init__(self,repository,scheduler=None,search=None,*,event_intake=None,workspace_queries=None):
         self.search = search
         self.event_intake = event_intake
+        self.workspace_queries = workspace_queries
         self.repository,self.scheduler=repository,scheduler
     def create_session(self):return {"id":self.repository.session()}
     def submit_message(self,session,text,request_key):
@@ -28,6 +29,42 @@ class AssistantService:
             raise ConnectorUnavailable('当前部署未配置 Task 验收服务')
         from artorias_runtime.tasks.reviews import decide
         return decide(self.repository, self.search, session, review_id, decision)
+
+    def _workspace_queries(self):
+        if self.workspace_queries is None:
+            from artorias_shared.workspace import ConnectorUnavailable
+            raise ConnectorUnavailable('未配置工作空间适配器')
+        return self.workspace_queries
+
+    def workspace(self, session):
+        return self._workspace_queries().workspace(session).describe()
+
+    def files(self, session):
+        return self._workspace_queries().files(session)
+
+    def file(self, session, path):
+        return {'content': self._workspace_queries().workspace(session).read(path)}
+
+    def changes(self, session):
+        return self._workspace_queries().changes(session)
+
+    def revert_change(self, session, ref):
+        return {'id': self._workspace_queries().workspace(session).revert(ref)}
+
+    def workspace_artifact(self, session, ref):
+        return self._workspace_queries().artifact(session, ref)
+
+    def timeline(self, session, before, limit):
+        from artorias_runtime.storage.timeline import page
+        return page(self.repository, session, before, limit)
+
+    def turn_events(self, session, run, after, through, limit):
+        from artorias_runtime.storage.timeline import process_page
+        return process_page(self.repository, session, run, after, through, limit)
+
+    def events(self, session, after):
+        self.repository.require(session)
+        return self.repository.events(session, after)
 
     def resume_execution(self, sid, step_id, generation, additional_calls, request_key):
         with self.repository.tx() as db:

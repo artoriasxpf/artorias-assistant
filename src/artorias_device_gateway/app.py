@@ -15,8 +15,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from artorias_shared.schema import rename_table
+from artorias_shared.device_channel import CUR_OPERATIONS
 
-OPERATIONS = {'prepare', 'start', 'cancel', 'status', 'workspace'}
+OPERATIONS = {'prepare', 'start', 'cancel', 'status', 'workspace'} | CUR_OPERATIONS
 
 
 class Receipt(BaseModel):
@@ -33,6 +34,8 @@ class Mailbox:
     def __init__(self, path, *, store: MailboxStore | None = None):
         self.path = path
         self.store = store
+        if store is not None:
+            store.device_mailbox = self
         with self.transaction() as db:
             rename_table(db, 'gateway_devices', 'device_presence')
             rename_table(db, 'gateway_capabilities', 'device_capabilities')
@@ -47,6 +50,9 @@ class Mailbox:
 
             db.execute("""CREATE TABLE IF NOT EXISTS device_capabilities (
                 location TEXT PRIMARY KEY, bash INTEGER NOT NULL, live INTEGER NOT NULL)""")
+            columns = {row[1] for row in db.execute('PRAGMA table_info(device_capabilities)')}
+            if 'cur_browser' not in columns:
+                db.execute('ALTER TABLE device_capabilities ADD COLUMN cur_browser INTEGER NOT NULL DEFAULT 0')
 
     @contextmanager
     def transaction(self):
@@ -86,16 +92,16 @@ class Mailbox:
         if row['deadline'] <= time.time():
             return {'status':409,'body':{'detail':'设备等待已过期，请按请求 ID 核对','request_id':key}}
 
-    def presence(self, location, bash, live):
+    def presence(self, location, bash, live, cur_browser=False):
         with self.transaction() as db:
             db.execute("""INSERT INTO device_presence(location,last_seen) VALUES(?,?)
                 ON CONFLICT(location) DO UPDATE SET last_seen=excluded.last_seen""", (location,time.time()))
-            db.execute('INSERT INTO device_capabilities(location,bash,live) VALUES(?,?,?) '
-                       'ON CONFLICT(location) DO UPDATE SET bash=excluded.bash,live=excluded.live',
-                       (location,int(bash),int(live)))
+            db.execute('INSERT INTO device_capabilities(location,bash,live,cur_browser) VALUES(?,?,?,?) '
+                       'ON CONFLICT(location) DO UPDATE SET bash=excluded.bash,live=excluded.live,cur_browser=excluded.cur_browser',
+                       (location,int(bash),int(live),int(cur_browser)))
 
-    def poll(self, location, bash=False, live=False):
-        self.presence(location, bash, live)
+    def poll(self, location, bash=False, live=False, cur_browser=False):
+        self.presence(location, bash, live, cur_browser)
         return self.claim(location)
 
     def claim(self, location, in_flight=(), *, allow_wait=True):
@@ -117,10 +123,13 @@ class Mailbox:
         # Advertise the last reported capabilities. A disconnected device may
         # still accept queued jobs once it reconnects.
         with self.transaction() as db:
-            row = db.execute('SELECT bash,live FROM device_capabilities WHERE location=?',
+            row = db.execute('SELECT bash,live,cur_browser FROM device_capabilities WHERE location=?',
                              (location,)).fetchone()
-        return {'commands': ['bash'] if row and row[0] else [],
-                'live_modes': ['workspace_ro', 'workspace_rw'] if row and row[1] else []}
+        capabilities = {'commands': ['bash'] if row and row[0] else [],
+                        'live_modes': ['workspace_ro', 'workspace_rw'] if row and row[1] else []}
+        if row and row[2]:
+            capabilities['cur_surfaces'] = ['browser']
+        return capabilities
 
     def result(self, location, key):
         with self.transaction() as db:
@@ -129,6 +138,24 @@ class Mailbox:
         if not row:
             raise HTTPException(404)
         return json.loads(row[0]) if row[0] else None
+
+    @staticmethod
+    def ready(db, requests):
+        ready = set()
+        for offset in range(0, len(requests), 100):
+            batch = requests[offset:offset+100]
+            pairs = ','.join('(?,?)' for _ in batch)
+            args = tuple(value for pair in batch for value in pair)
+            rows = db.execute(f"""SELECT location,id FROM gateway_commands
+                WHERE (location,id) IN ({pairs}) AND (receipt IS NOT NULL OR deadline<=unixepoch())""", args)
+            ready.update((row[0], row[1]) for row in rows)
+        return ready
+
+    @staticmethod
+    def cancel_unsent(db, requests):
+        # Commands already delivered may have acted and still need reconciliation.
+        db.executemany("""UPDATE gateway_commands SET deadline=0
+            WHERE location=? AND id=? AND next_delivery=0 AND receipt IS NULL""", requests)
 
     def confirm(self, location, key, receipt):
         raw = json.dumps(receipt.model_dump(),sort_keys=True)
@@ -267,13 +294,13 @@ def gateway_app(mailbox, credentials, *, timeout=20, authenticate_registered=Non
             if hello['type'] != 'hello':
                 raise ValueError('Expected device hello')
             bash, live = hello.get('bash') is True, hello.get('live') is True
-            await asyncio.to_thread(mailbox.presence, location, bash, live)
+            await asyncio.to_thread(mailbox.presence, location, bash, live, hello.get('cur_browser') is True)
 
             async def receive_receipts():
                 while True:
                     frame = await asyncio.wait_for(socket.receive_json(), 25)
                     if frame['type'] == 'heartbeat':
-                        await asyncio.to_thread(mailbox.presence, location, bash, live)
+                        await asyncio.to_thread(mailbox.presence, location, bash, live, hello.get('cur_browser') is True)
                         continue
                     if frame['type'] != 'receipt':
                         raise ValueError('Invalid device frame')
@@ -332,9 +359,9 @@ def gateway_app(mailbox, credentials, *, timeout=20, authenticate_registered=Non
         return mailbox.capabilities(location)
 
     @app.get('/devices/{location}/next')
-    def poll(location: str,request: Request, bash: bool=False, live: bool=False):
+    def poll(location: str, request: Request, bash: bool=False, live: bool=False, cur_browser: bool=False):
         authorize(location,'device',request)
-        return mailbox.poll(location,bash,live)
+        return mailbox.poll(location,bash,live,cur_browser)
 
     @app.post('/devices/{location}/receipts/{key}')
     async def confirm(location: str,key: UUID,receipt: Receipt,request: Request):

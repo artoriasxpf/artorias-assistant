@@ -11,7 +11,8 @@ from pydantic import Field
 
 from artorias_shared.token_budget import estimate_tokens
 
-from .contracts import Strict, decision_schema
+from artorias_shared.cur.contracts import Strict, decision_schema
+from .file_delivery import screenshot_directory
 from .history import ContextTooLarge
 
 
@@ -40,6 +41,10 @@ class Finish(Strict):
         max_length=1000,
         description="Required short outcome or blocker. Omit secrets.",
     )
+    artifact_ids: list[str] = Field(default_factory=list,max_length=16,
+        description="Optional IDs from actual publication receipts. Include each file you report as delivered.")
+    missing_outputs: list[str] = Field(default_factory=list,max_length=8,
+        description="Optional required outputs that could not be produced. Use kind=blocked if any are missing.")
     facts: list[str] = Field(
         default_factory=list,
         max_length=12,
@@ -55,11 +60,13 @@ Use open on the approved origin when starting from about:blank. Use 0..1000 coor
 Send an ordered batch only for compatible inputs, e.g. click, type, keypress. Use the original frame ID throughout a batch.
 Stop planning at navigation or an uncertain target. Use wait with duration_ms when loading. Every action is sampled automatically.
 Use a single get_step_detail or get_observation to recall history. Use historical_summary.start_seq and end_seq to select a covered step. Historical frames are never valid targets.
+Use capture to publish a screenshot as a workspace artifact. screenshot only observes. Use filename for the task artifact directory. If the goal requires the workspace root, set path to the basename, such as result.png. Other exact paths are relative to the bound workspace root.
+When a file transfer needs approval, wait for the runtime to resume and use a fresh observation. Report saved files only after a publication receipt. Return its ID in finish.artifact_ids. Report unfinished deliveries in missing_outputs.
 Never repeat uncertain writes. Use finish alone to report done, blocked or handoff. Do not include credentials in messages."""
 
 
 def tools_for(ctx, images, *, stable=False):
-    actions = ctx.request.available_actions(ctx.capabilities.actions) if stable else ctx.actions()
+    actions = ctx.authorized_actions() if stable else ctx.actions()
     points = ctx.capabilities.coordinate_click if stable else ctx.point_ready(images)
     if not stable and ctx.capabilities.visual_only and not points:
         actions = [
@@ -93,6 +100,10 @@ def tools_for(ctx, images, *, stable=False):
             desc = 'Wait for a pending UI response. Example: {"surface_id":"tab","duration_ms":500}. Do not send a target.'
         if name == "open":
             desc = "Navigate to a page within the approved origin. Use a full URL."
+        if name == "capture":
+            desc = ('Publish the current screenshot as a workspace artifact. Call alone. Use capture for a file delivery '
+                    'and screenshot to refresh observation. Example: '
+                    '{"surface_id":"tab","observation_id":"frame","filename":"result.png"}.')
         if name == "click":
             desc += " Use only a current target, e.g. " + (
                 '{"kind":"point","x":500,"y":200}.' if points else '{"kind":"element","element_ref":"e1"}.'
@@ -162,11 +173,17 @@ async def build_messages(ctx, images, tools, summarize, *, budget, available=Non
     rows = trace.steps(job, summary["end_seq"]) if trace else []
     limit = budget.limit
     keep = max(1, int(os.getenv("ARTORIAS_CUR_KEEP_STEPS", "10")))
-    task = HumanMessage(content=encode(dict(task=ctx.request.model_dump(), dependencies=ctx.dependencies)))
+    scope = ctx.request.model_dump()
+    if ctx.dynamic_files:
+        for field in ("capture_paths", "upload_paths", "download_paths"):
+            if not scope.get(field):
+                scope.pop(field, None)
+    task = HumanMessage(content=encode(dict(task=scope, dependencies=ctx.dependencies)))
     latest = dict(
         observation=ctx.observation.model_dump() if ctx.observation else None,
         recovery=ctx.recovery,
         correction=ctx.correction,
+        published_artifacts=ctx.published,
         restored_progress=ctx.progress,
         available_actions=[t["function"]["name"] for t in (available if available is not None else tools)],
         point_ready=ctx.point_ready(images),
@@ -175,6 +192,8 @@ async def build_messages(ctx, images, tools, summarize, *, budget, available=Non
         else ctx.startup_action(images),
         capabilities=ctx.capabilities.model_dump(),
     )
+    if ctx.dynamic_files and ctx.delegation_id:
+        latest["workspace"] = {"path_base": ".", "screenshot_artifact_directory": screenshot_directory(ctx.delegation_id)}
     # Explicit recalls are forwarded for one turn. Never replace the current frame.
     historical = []
     if rows and rows[-1]["kind"] == "query":

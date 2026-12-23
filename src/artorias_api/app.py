@@ -9,7 +9,6 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from artorias_shared.reviews import Decision
 from artorias_shared.runtime_commands import RuntimeCommands
-from artorias_runtime.workspace.routing import WorkspaceService
 from artorias_runtime.workspace.catalog import WorkspaceCatalog
 from artorias_shared.workspace import ConnectorUnavailable
 
@@ -49,9 +48,13 @@ def web_revision(web_root):
                 continue
     return hashlib.sha1(repr(sorted(entries)).encode('utf-8')).hexdigest()
 
-def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=None, web_root=None, lifespan=None, folder_picker=None):
+def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=None, workspace_client=None, runner_for=None, web_root=None, lifespan=None, folder_picker=None):
     from artorias_runtime.workspace.connectors import ConnectorRegistry
     registry = workspace_registry if workspace_registry is not None else ConnectorRegistry()
+    from artorias_runtime.application.workspace import WorkspaceQueries
+    from artorias_runtime.application.executions import ExecutionQueries
+    workspaces = WorkspaceQueries(store, registry)
+    executions = ExecutionQueries(store, data, workspaces, runner_for)
     token=secrets.token_urlsafe(32)
     catalog=WorkspaceCatalog(store)
     app=FastAPI(title='Artorias Assistant',lifespan=lifespan)
@@ -113,23 +116,13 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
 
     @app.get('/api/sessions/{sid}/artifacts/{ref}')
     def workspace_artifact(sid: str, ref: str):
-        from artorias_runtime.workspace.artifacts import read
-        store.require(sid)
-        return artifact_response(read(store,registry,sid,ref))
+        item = workspace_client.workspace_artifact(sid, ref) if workspace_client else workspaces.artifact(sid, ref)
+        return artifact_response(item)
 
     @app.get('/api/sessions/{sid}/browser-screenshots/{ref}')
     def browser_screenshot(sid: str, ref: str):
-        store.require(sid)
-        if not getattr(store, 'local_timers', False):
-            raise KeyError(ref)
-        if store.query("SELECT 1 FROM sqlite_master WHERE name='browser_captures'") and store.query(
-                'SELECT 1 FROM browser_captures WHERE session_id=? AND id=?',(sid,ref)):
-            return workspace_artifact(sid,ref)
-        exists = store.query("SELECT 1 FROM sqlite_master WHERE name='browser_screenshots'")
-        rows = store.query('SELECT png FROM browser_screenshots WHERE session_id=? AND id=?',(sid,ref)) if exists else []
-        if not rows:
-            raise KeyError(ref)
-        return Response(rows[0]['png'], media_type='image/png', headers={'Cache-Control':'no-store'})
+        return Response(workspaces.browser_screenshot(sid, ref), media_type='image/png',
+                        headers={'Cache-Control': 'no-store'})
 
     @app.get('/api/sessions/{sid}/actions')
     def actions(sid: str, limit: int = Query(default=100, ge=1, le=500)):
@@ -146,20 +139,18 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
     @app.get('/api/sessions/{sid}/timeline')
     def timeline(sid: str, before: int | None = Query(default=None, ge=1),
                  limit: int = Query(default=1, ge=1, le=10)):
-        from artorias_runtime.storage.timeline import page
-        return page(store, sid, before, limit)
+        return commands.timeline(sid, before, limit)
 
     @app.get('/api/sessions/{sid}/timeline/{rid}/events')
     def turn_events(sid: str, rid: str, through: int = Query(ge=0),
                     after: int = Query(default=0, ge=0), limit: int = Query(default=200, ge=1, le=500)):
-        from artorias_runtime.storage.timeline import process_page
-        return process_page(store, sid, rid, after, through, limit)
+        return commands.turn_events(sid, rid, after, through, limit)
 
     @app.get('/api/sessions/{sid}/events')
     async def events(sid:str,request:Request,after:int=0):
         store.require(sid)
         from artorias_api.sse.events import stream_events
-        return StreamingResponse(stream_events(store,sid,request,after),media_type='text/event-stream',headers={'Cache-Control':'no-cache','X-Accel-Buffering':'no'})
+        return StreamingResponse(stream_events(commands,sid,request,after),media_type='text/event-stream',headers={'Cache-Control':'no-cache','X-Accel-Buffering':'no'})
     @app.post('/api/runs/{rid}/cancel')
     def cancel(rid:str):return commands.cancel_run(rid)
     @app.post('/api/runs/{rid}/decision')
@@ -180,23 +171,18 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
 
     @app.get('/api/sessions/{sid}/reviews/{rid}/evidence')
     def review_evidence(sid:str,rid:str):
-        from artorias_runtime.application.review_evidence import review_delivery
-        row, evidence = review_delivery(store, sid, rid)
+        row, evidence = workspaces.review_delivery(sid, rid)
         aid=row['evidence_ref']
         if aid=='response':
             from fastapi.responses import PlainTextResponse
             return PlainTextResponse(row['result'],headers={'X-Content-Type-Options':'nosniff'})
         if evidence.get('change_id') and evidence.get('workspace_id'):
-            from artorias_runtime.workspace.artifacts import read
-            return artifact_response(read(store,registry,sid,evidence['change_id'],
-                                          expected=row['evidence_version'],workspace_id=evidence['workspace_id']))
+            return artifact_response(workspaces.artifact(sid, evidence['change_id'],
+                                     expected=row['evidence_version'], workspace_id=evidence['workspace_id']))
         if evidence.get('execution_id'):
             return artifact(sid,evidence['execution_id'],aid)
-        changes=store.query("""SELECT r.blob_root FROM resource_changes r JOIN changes c ON c.id=r.change_id
-            WHERE c.session=? AND c.id=? AND c.after_hash=?""",(sid,aid,row['evidence_version']))
-        if not changes:
-            raise KeyError(aid)
-        return FileResponse(Path(changes[0]['blob_root'])/row['evidence_version'],
+        change = workspaces.legacy_review_change(sid, aid, row['evidence_version'])
+        return FileResponse(Path(change['blob_root'])/row['evidence_version'],
                             filename=Path(evidence['path']).name,headers={'X-Content-Type-Options':'nosniff'})
 
     @app.post('/api/sessions/{sid}/reviews/{rid}/decision')
@@ -205,25 +191,24 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
 
     @app.get('/api/sessions/{sid}/workspace')
     def workspace(sid:str):
-        store.require(sid)
-        return WorkspaceService(store,sid,registry=registry).describe()
+        return workspace_client.workspace(sid) if workspace_client else workspaces.workspace(sid).describe()
+
     @app.get('/api/sessions/{sid}/files')
     def files(sid:str):
-        store.require(sid);ws=WorkspaceService(store,sid,registry=registry)
-        result=[]
-        for p in ws.files():
-            try:version=ws.head(p)
-            except ValueError:version=None
-            result.append({'path':p,'version':version})
-        return result
+        return workspace_client.files(sid) if workspace_client else workspaces.files(sid)
+
     @app.get('/api/sessions/{sid}/file')
     def file(sid:str,path:str):
-        store.require(sid);return {'content':WorkspaceService(store,sid,registry=registry).read(path)}
+        return workspace_client.file(sid, path) if workspace_client else {'content': workspaces.workspace(sid).read(path)}
+
     @app.get('/api/sessions/{sid}/changes')
-    def changes(sid:str):store.require(sid);return registry.list_changes(sid)
+    def changes(sid:str):
+        return workspace_client.changes(sid) if workspace_client else workspaces.changes(sid)
+
     @app.post('/api/sessions/{sid}/changes/{cid}/revert')
     def revert(sid:str,cid:str):
-        store.require(sid);return {'id':WorkspaceService(store,sid,registry=registry).revert(cid)}
+        return workspace_client.revert_change(sid, cid) if workspace_client else {'id': workspaces.workspace(sid).revert(cid)}
+
     @app.post('/api/sessions/{sid}/executions/{eid}/acknowledge-unknown')
     def acknowledge_unknown(sid: str, eid: str, body: dict):
         store.require(sid)
@@ -233,70 +218,28 @@ def create_http_app(data,store,commands: RuntimeCommands, *, workspace_registry=
         return acknowledge_unknown_execution(store, sid, eid)
 
     @app.get('/api/sessions/{sid}/executions/{eid}')
-    async def execution(sid:str,eid:str):
-        from artorias_runtime.storage.executions import ExecutionRepository
-        store.require(sid)
-        row=ExecutionRepository(store).get(eid)
-        if not row or row['session_id']!=sid:raise KeyError(eid)
-        if row['status']=='running' and 'runner' in row['plan']:
-            from artorias_runtime.workspace.connectors.runner import configured_runners
-            import httpx
-            plan = row['plan']
-            client = configured_runners().get((plan['kind'],plan['location_id']))
-            if client:
-                try:
-                    result = await client.status(eid)
-                except (httpx.HTTPError,KeyError,PermissionError,ValueError):
-                    return {'id':eid,'status':'unknown','result':{'error':'暂时无法联系执行器'}}
-                finally:
-                    await client.close()
-                if result['execution_status'] not in ('running','prepared','unknown'):
-                    ExecutionRepository(store).save(eid,'completed',result)
-                    return {'id':eid,'status':'completed','result':result}
-                return {'id':eid,'status':result['execution_status'],'result':result}
-        return {'id':eid,'status':row['status'],'result':row['result']}
-
-    def runner_file(row, resource):
-        from artorias_runtime.workspace.connectors.runner import configured_runners
-        plan = row['plan']
-        runner = configured_runners().get((plan['kind'],plan['location_id']))
-        if not runner:
-            raise ConnectorUnavailable('执行器未连接')
-        return runner.fetch(row['id'],resource)
+    async def execution(sid: str, eid: str):
+        return await executions.status(sid, eid)
 
     @app.get('/api/sessions/{sid}/executions/{eid}/logs')
-    def execution_logs(sid:str,eid:str):
-        from artorias_runtime.storage.executions import ExecutionRepository
-        store.require(sid)
-        row=ExecutionRepository(store).get(eid)
-        if not row or row['session_id']!=sid:raise KeyError(eid)
-        if 'runner' in row['plan']:
-            result = row['result'] or {}
-            return PlainTextResponse('STDOUT\n'+result.get('stdout_tail','')+'\nSTDERR\n'+result.get('stderr_tail',''))
-        path=Path(data)/'executions'/row['id']/'logs.txt'
-        if not path.is_file():raise FileNotFoundError(eid)
-        return FileResponse(path,filename='python-logs.txt',media_type='text/plain',headers={'X-Content-Type-Options':'nosniff'})
+    def execution_logs(sid: str, eid: str):
+        item = executions.logs(sid, eid)
+        if 'text' in item:
+            return PlainTextResponse(item['text'])
+        return FileResponse(item['path'], filename='python-logs.txt', media_type='text/plain',
+                            headers={'X-Content-Type-Options': 'nosniff'})
 
     @app.get('/api/sessions/{sid}/executions/{eid}/artifacts/{aid}')
-    def artifact(sid:str,eid:str,aid:str):
-        from artorias_runtime.storage.executions import ExecutionRepository
-        store.require(sid)
-        row=ExecutionRepository(store).get(eid)
-        if not row or row['session_id']!=sid:raise KeyError(eid)
-        items=(row['result'] or {}).get('artifacts',[])
-        item=next((x for x in items if x['id']==aid and x['action']=='write'),None)
-        if item is None:raise KeyError(aid)
-        if any(p['artifact_id']==aid for p in row['result'].get('published', [])):
-            from artorias_runtime.workspace.artifacts import read
-            return artifact_response(read(store,registry,sid,aid,expected=item['sha256']))
-        if 'runner' in row['plan']:
-            content = runner_file(row, 'artifacts/'+item['id'])
-            if hashlib.sha256(content).hexdigest() != item['sha256']:
-                raise ValueError('远程产物校验失败')
-            return Response(content,media_type='application/octet-stream',
-                            headers={'X-Content-Type-Options':'nosniff','Content-Disposition':'attachment'})
-        path=Path(data)/'executions'/row['id']/'artifacts'/item['id']
-        return FileResponse(path,filename=Path(item['path']).name,media_type='application/octet-stream',headers={'X-Content-Type-Options':'nosniff'})
+    def artifact(sid: str, eid: str, aid: str):
+        item = executions.artifact(sid, eid, aid)
+        headers = {'X-Content-Type-Options': 'nosniff'}
+        if 'published' in item:
+            return artifact_response(item['published'])
+        if 'content' in item:
+            return Response(item['content'], media_type='application/octet-stream',
+                            headers=dict(headers, **{'Content-Disposition': 'attachment'}))
+        return FileResponse(item['path'], filename=item['filename'], media_type='application/octet-stream',
+                            headers=headers)
 
     @app.get('/api/workspaces')
     def list_workspaces():

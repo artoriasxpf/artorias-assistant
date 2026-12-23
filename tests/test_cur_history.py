@@ -1,7 +1,7 @@
 import pytest
 
 from artorias_shared.cur.contracts import Action, Decision, Observation, Receipt
-from artorias_shared.cur.history import History
+from artorias_device.cur.history import History
 
 
 def append(history, kind, text, assessment=None):

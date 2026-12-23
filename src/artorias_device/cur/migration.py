@@ -5,7 +5,27 @@ import json
 import sqlite3
 from pathlib import Path
 
+from artorias_device.browser.schema import TABLES as BROWSER_TABLES, initialize_browser_tables
+
 from .trace import TraceStore
+
+
+def move_browser_tables(db):
+    initialize_browser_tables(db)
+    for table in BROWSER_TABLES:
+        source = [row[1] for row in db.execute(f"PRAGMA agent.table_info({table})")]
+        if not source:
+            continue
+        target = {row[1] for row in db.execute(f"PRAGMA main.table_info({table})")}
+        if set(source) - target:
+            raise ValueError(f"Unsupported browser schema for {table}. Original data preserved.")
+        columns = ",".join(f'"{column}"' for column in source)
+        db.execute(f"""INSERT OR IGNORE INTO main.{table} ({columns})
+                       SELECT {columns} FROM agent.{table} ORDER BY rowid""")
+        if db.execute(f"""SELECT {columns} FROM agent.{table}
+                          EXCEPT SELECT {columns} FROM main.{table}""").fetchone():
+            raise ValueError(f"Conflicting browser migration for {table}. Original data preserved.")
+        db.execute(f"DROP TABLE agent.{table}")
 
 
 def migrate(device, main=None):
@@ -20,7 +40,8 @@ def migrate(device, main=None):
             db.execute("ATTACH DATABASE ? AS agent", (str(Path(main).resolve(strict=True)),))
         with db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='cur_jobs'").fetchone():
+            if not db.execute("""SELECT 1 FROM main.sqlite_master WHERE type='table'
+                                 AND name IN ('cur_jobs','browser_site_grants')""").fetchone():
                 raise ValueError("Expected device cur.sqlite")
             if main:
                 if db.execute("SELECT 1 FROM agent.sqlite_master WHERE name='action_journal'").fetchone():
@@ -52,6 +73,7 @@ def migrate(device, main=None):
                         if saved != row:
                             raise ValueError("Conflicting CUR migration. Original data preserved.")
                     db.execute(f"DROP TABLE agent.{table}")
+                move_browser_tables(db)
             for table, fields in (
                 ("cur_model_calls", ["metrics TEXT NOT NULL DEFAULT '{}'"]),
                 (

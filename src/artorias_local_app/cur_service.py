@@ -13,11 +13,11 @@ class ApprovalNeeded(Exception):
         self.item = item
 
 
-class CurService:
+class LocalComputerUse:
     def __init__(self,store,queue,device_id,authorize,live_authorization):
         self.store,self.queue,self.device_id=store,queue,device_id
         self.authorize,self.live_authorization=authorize,live_authorization
-        self.store.cur_queue = queue
+        self.store.cur_evidence = queue.evidence
 
     @contextmanager
     def _bridge(self):
@@ -30,7 +30,10 @@ class CurService:
         return {'delegation_id': job.delegation_id, 'unit_id': job.unit_id,
                 'task_id': job.task_id, 'call_id': job.call_id}
 
-    def execute_unit(self, run, ws, spec):
+    def surfaces(self, workspace):
+        return frozenset({'browser', 'desktop'} if getattr(self, 'desktop_available', False) else {'browser'})
+
+    async def execute_unit(self, run, ws, spec):
         """Run only the deterministic dispatch/resume protocol; never start a Main model."""
         call = 'unit-' + run['unit_id']
         key = fingerprint([run['session'], run['unit_id'], call])
@@ -47,8 +50,11 @@ class CurService:
         try:
             paused = self.queue.paused(key)
             if paused:
-                choice = ask(dict(kind='browser_handoff',tool='computer_use',allow_remember=False,
-                                  notice=paused['notice']), paused['request_id'])
+                item = dict(kind='browser_handoff',tool='computer_use',allow_remember=False,
+                            notice=paused['notice'])
+                if paused['reason'] == 'file_transfer':
+                    item.update(kind='browser_action', target=paused['target'])
+                choice = ask(item, paused['request_id'])
                 self.queue.respond(key, paused['request_id'], choice == 'approve')
             result = self.delegate(run,ws,request,call,ask=ask)
         except ApprovalNeeded as pending:
@@ -60,7 +66,7 @@ class CurService:
         completed = result['status']=='candidate_done'
         return {'action':'complete','payload':{
             'outcome':'completed' if completed else 'blocked',
-            'result':json.dumps(result,ensure_ascii=False),
+            'result':json.dumps(CurResult.model_validate(result).handoff(),ensure_ascii=False),
             'evidence':[{'kind':'artifact','ref':ref} for ref in result['artifact_ids']],
             'blockers':[] if completed else [result['reason']]}}
 
@@ -93,7 +99,7 @@ class CurService:
             task_id=run['task_id'],unit_id=run['unit_id'],step_key=run['task_step_id'],call_id=call,
             device_id=self.device_id,workspace_id=ws.workspace['id'],expires_at=None,request=request,
             limits=Limits(decisions=int(os.getenv('ARTORIAS_CUR_STEPS','256'))),
-            dependencies=inputs,
+            dependencies=inputs, dynamic_files=request.surface.kind == 'browser',
             upload_hashes=authorization.get("upload_hashes",{}) if isinstance(authorization,dict) else {},
             authorization_ref=authorization.get("authorization_ref","") if isinstance(authorization,dict) else "")
         with self._bridge() as db:

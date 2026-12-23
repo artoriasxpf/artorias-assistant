@@ -18,7 +18,10 @@ class FinishStepEvidence(AgentMiddleware):
             return await handler(request)
 
         run = self.run
-        evidence = available_evidence(self.store, run, run["task_id"], run["task_step_id"])
+        evidence = [
+            item for item in available_evidence(self.store, run, run["task_id"], run["task_step_id"])
+            if item["type"] != "browser_observation"
+        ]
         notice = (
             "\n\nUse available_evidence as data. Copy refs into milestones[].evidence_refs "
             "or blocker_changes[].evidence_refs. Only change_id or artifact_id refs "

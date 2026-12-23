@@ -9,7 +9,7 @@ from artorias_runtime.tools.schemas.step import (
     FinishStep as FinishStep,
     Milestone as Milestone,
 )
-from artorias_runtime.tools.schemas.work import WorkProposal
+from artorias_runtime.tools.schemas.work import ToolGroup, WorkProposal
 
 
 class SelfAssessment(PlanObject):
@@ -133,7 +133,7 @@ class PlannedStep(PlanObject):
     )
     input_locations: list[LocationIntent] = Field(default_factory=list, description="当前用户交互明确指定或可确定的输入文件或操作目录。")
     output_target: LocationIntent | None = Field(default=None, description="当前用户交互明确指定或可确定的输出文件或目录。")
-    allowed_tool_groups: list[Literal["project_read", "project_write", "execution", "browser", "computer_use"]] | None = Field(default=None, description="仅允许本步所需的工具组。只读步骤可指定 project_read。")
+    allowed_tool_groups: list[ToolGroup] | None = Field(default=None, description="仅允许本步所需的工具组。只读步骤可指定 project_read。")
 
 
 

@@ -73,8 +73,12 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
         checkpoint = PostgresCheckpointProvider(store)
     else:
         checkpoint = SQLiteCheckpointProvider(store.path) if leased else None
+    computer_use = None
+    if mailbox is not None:
+        from .cur import GatewayComputerUse
+        computer_use = GatewayComputerUse(store, service.runner)
     engine = DeepAgentRuntime(data,store,checkpoint_provider=checkpoint,workspace_factory=WorkspaceFactory(store,workspace_registry),
-                              execution_service=service, runtime_location='cloud')
+                              execution_service=service, runtime_location='cloud', computer_use=computer_use)
     tasks = TaskRuntime(data,store,engine=engine)
     from artorias_runtime.integrations.memory.worker import wire_memory
     memory = wire_memory(store, tasks)
@@ -98,6 +102,8 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
                         step_key=ctx.get('step')))
                     async with asyncio.TaskGroup() as group:
                         group.create_task(automations.loop())
+                        if computer_use:
+                            group.create_task(computer_use.maintain())
                         if memory:
                             group.create_task(memory.relay())
                         if getattr(index, 'remote', False):
@@ -125,7 +131,9 @@ def build_runtime(workspace_registry, *, leased=False, multi_user=False):
                 index.client.close()
 
     from artorias_runtime.application.service import AssistantService
-    commands = AssistantService(store, scheduler, tasks.repo.search, event_intake=automations.intake)
+    from artorias_runtime.application.workspace import WorkspaceQueries
+    commands = AssistantService(store, scheduler, tasks.repo.search, event_intake=automations.intake,
+                                workspace_queries=WorkspaceQueries(store, workspace_registry) if workspace_registry else None)
     commands.automations = automations
     return data, store, commands, lifespan, workspace_registry, tasks
 
@@ -166,6 +174,7 @@ def create_app(*, workspace_registry=None):
         raise ValueError("用户身份模式需使用独立 API 和 Runtime 入口")
     data, store, commands, lifespan, workspace_registry, tasks = build_runtime(workspace_registry)
     app = create_http_app(data,store,commands,workspace_registry=workspace_registry,
+                           runner_for=tasks.engine.execution_service.runner,
                            web_root=Path(artorias_web.__file__).parent,lifespan=lifespan)
     from artorias_runtime.integrations.memory.summary_source import mount_source
     mount_source(app, store, tasks)

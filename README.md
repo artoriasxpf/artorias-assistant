@@ -8,13 +8,13 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 云端同机双 Runtime、设备连接方式与验收命令见[拆分部署手册](deploy/cloud/README.md)。
 
-## 本地浏览器（CUA 阶段二，MVP）
+## 本地浏览器（CUR）
 
 默认关闭。安装 Chromium 并在 .env 中配置站点白名单：
 
 ```bash
 uv run --locked --extra browser playwright install chromium
-# .env: ARTORIAS_BROWSER_ENABLED=1
+# .env: ARTORIAS_CUR_ENABLED=1，另设 ARTORIAS_CUR_BASE_URL、ARTORIAS_CUR_MODEL、ARTORIAS_CUR_API_KEY
 # .env: ARTORIAS_BROWSER_SECURITY_MODE=balanced
 # .env: ARTORIAS_BROWSER_ORIGINS=https://example.com
 uv run --locked --extra memory --extra browser --env-file .env artorias-assistant --memory managed
@@ -22,9 +22,9 @@ uv run --locked --extra memory --extra browser --env-file .env artorias-assistan
 
 启用浏览器后默认使用 **balanced**。白名单管理主页面，新站点按工作单元审批，页面的公网 HTTPS 资源、iframe 和播放接口自动加载。**若需保持原来的全请求白名单，请显式设置 strict**。open 允许直接浏览公网 HTTPS，建议仅用于匿名浏览。三种模式均保留文件上传审批。详见阶段 2.1 设计。
 
-仅在本地任务执行中提供 browser 工具组。每个工作单元使用临时独立 Profile，网页文本与元素观察供普通文本模型使用；截图只供用户查看。需要登录时设置 `ARTORIAS_BROWSER_HEADLESS=0`，通过接管审批在专用窗口手动操作。不要在 MVP 中使用敏感账户或执行高风险操作。详见[浏览器设计与验收](docs/design/cua/02-browser.md)。
+网页交互由本地 CUR 的 `computer_use` 单元执行。每个工作单元使用独立浏览器 Profile。需要手动登录时设置 `ARTORIAS_BROWSER_HEADLESS=0`，通过接管审批进入专用窗口。详见 [CUR 本地配置](docs/design/cua/10-local-cur-implementation.md)。
 
-使用 macOS App（`apps/macos/build.sh`）时，构建脚本会同步 `browser` extra 并安装 Playwright Chromium；在 `.env` 中设置 `ARTORIAS_BROWSER_ENABLED=1` 与 `ARTORIAS_BROWSER_ORIGINS` 后重启 App 即可启用。
+使用 macOS App（`apps/macos/build.sh`）时，构建脚本会同步 `browser` extra 并安装 Playwright Chromium；配置 CUR 模型、`ARTORIAS_CUR_ENABLED=1` 和站点白名单后重启 App。
 
 在 macOS 上，新浏览器会话自动读取系统的安全网页代理（HTTPS）或 SOCKS 代理。系统未启用这两类代理时直连。PAC 和自动代理发现当前会返回明确错误。三种模式均保留检测到的固定系统代理和绕过列表，代理请求保留目标域名，由代理决定解析和分流。此时最终出口由代理控制。仅在未检测到系统代理的 Balanced/Open 模式下使用本地 CONNECT 检查。
 

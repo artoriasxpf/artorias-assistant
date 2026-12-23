@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 from artorias_shared.cur.contracts import DelegateRequest,Capabilities
-from artorias_shared.cur.model import DecisionContext,ModelConfig,OpenAICompatibleCurModel,ScriptedModel
+from artorias_device.cur.model import DecisionContext,ModelConfig,OpenAICompatibleCurModel,ScriptedModel
 
 def context():
     return DecisionContext(DelegateRequest(surface={'kind':'browser','url':'https://example.com'},goal='Inspect',success_criteria=['read']),
@@ -40,7 +40,7 @@ def test_no_media_by_default_and_scripted():
     assert asyncio.run(stub.decide(context())).decision.kind=='blocked'
 
 def test_labeled_replay_scoring(tmp_path):
-    from artorias_shared.cur.evaluate import evaluate
+    from artorias_device.cur.evaluate import evaluate
     ctx=context()
     base={'request':ctx.request.model_dump(),'capabilities':ctx.capabilities.model_dump()}
     corpus=tmp_path/'sample.jsonl'
@@ -77,3 +77,50 @@ def test_opt_in_logs_raw_invalid_decision(monkeypatch, caplog):
         'delegation_id': 'fixture-delegation', 'decision': 23, 'model': 'test', 'content': raw,
     }
     assert 'credential-for-test' not in caplog.text
+
+
+def test_rejected_native_calls_log_only_safe_diagnostics(caplog):
+    from artorias_device.cur.model import InvalidModelOutput
+
+    response = tool_response(
+        ('keypress', {'keys': ['Control', 'r'], 'text': 'sensitive-value'}),
+        ('wait', {'duration_ms': 500}),
+    )
+    model = OpenAICompatibleCurModel(
+        ModelConfig('https://example.com', 'test', 'test'), transport=httpx.MockTransport(lambda _: response),
+    )
+    with pytest.raises(InvalidModelOutput) as failure:
+        asyncio.run(model.decide(context()))
+    report = failure.value.diagnostics
+    assert report['reasons'] == ['unavailable_tool']
+    assert report['tool_calls'][0]['name'] == 'keypress'
+    assert report['tool_calls'][0]['action_parameters'] == {'keys': ['Control', 'r']}
+    assert report['tool_calls'][1]['action_parameters'] == {'duration_ms': 500}
+    assert 'sensitive-value' not in caplog.text
+
+
+def test_rejected_model_diagnostics_are_saved_in_cur_progress(tmp_path):
+    from artorias_device.cur.queue import DeviceQueue
+    from artorias_device.cur.worker import CurWorker
+    from test_cur_queue import job
+    from test_cur_recovery import Driver
+
+    queue = DeviceQueue(tmp_path / 'cur.sqlite')
+    delegated = job()
+    delegated.limits.decisions = 1
+    queue.submit(delegated)
+    model = OpenAICompatibleCurModel(
+        ModelConfig('https://example.com', 'test', 'test'),
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+            'id': 'test-response', 'choices': [{'finish_reason': 'stop', 'message': {
+                'role': 'assistant', 'content': 'Intent without a tool call',
+            }}],
+        })),
+    )
+    asyncio.run(CurWorker(queue, model, Driver(), lambda _: True).execute(*queue.claim()))
+    row, = queue.query("SELECT payload FROM cur_progress WHERE kind='cur.model.failed'")
+    diagnostics = json.loads(row['payload'])['diagnostics']
+    assert diagnostics['reasons'] == ['no_tool_calls']
+    assert diagnostics['response_id'] == 'test-response'
+    assert diagnostics['finish_reason'] == 'stop'
+    assert 'Intent without a tool call' not in row['payload']

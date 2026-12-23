@@ -8,7 +8,7 @@ from unittest.mock import patch
 import httpx
 
 from artorias_shared.cur.contracts import DelegateRequest, Capabilities
-from artorias_shared.cur.model import DecisionContext, ModelConfig, OpenAICompatibleCurModel
+from artorias_device.cur.model import DecisionContext, ModelConfig, OpenAICompatibleCurModel
 
 
 class CurProviderTests(unittest.TestCase):
