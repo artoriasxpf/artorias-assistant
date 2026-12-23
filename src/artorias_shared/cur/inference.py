@@ -26,19 +26,35 @@ class InferenceOptions:
         )
 
 
-# Explicitly gate the Responses protocol to supported native hosts and model families.
+QWEN_COMPATIBLE_GATEWAY = "maas.qianwenaiapi.com"
+QWEN_MODEL_PREFIXES = ("qwen3.5-", "qwen3.6-", "qwen3.7-", "qwen3.8-", "qwen4-")
+
+
+def is_native_dashscope(host: str) -> bool:
+    return host in (
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "dashscope-us.aliyuncs.com",
+    ) or host.endswith(".maas.aliyuncs.com")
+
+
 def provider_for(config):
     host = httpx.URL(config.base_url).host or ""
-    if host in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com") or host.endswith(".maas.aliyuncs.com"):
-        if config.model.startswith(("qwen3.5-", "qwen3.6-", "qwen3.7-", "qwen3.8-", "qwen4-")):
-            return "qwen"
+    if config.model.startswith(QWEN_MODEL_PREFIXES) and (
+        is_native_dashscope(host) or host == QWEN_COMPATIBLE_GATEWAY
+    ):
+        return "qwen"
     if host == "api.deepseek.com" and config.model.startswith(("deepseek-flash", "deepseek-v4")):
         return "deepseek"
     return "generic"
 
 
 def session_enabled(config):
-    return config.inference.session_cache and provider_for(config) == "qwen"
+    return (
+        config.inference.session_cache
+        and config.model.startswith(QWEN_MODEL_PREFIXES)
+        and is_native_dashscope(httpx.URL(config.base_url).host or "")
+    )
 
 
 def fingerprint(value):

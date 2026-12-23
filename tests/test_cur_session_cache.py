@@ -123,6 +123,33 @@ def test_disabled_and_generic_are_stateless():
         asyncio.run(run())
 
 
+@pytest.mark.parametrize("disable_thinking", [True, False])
+def test_qianwen_gateway_uses_chat_with_qwen_inference_options(disable_thinking):
+    cfg = replace(config(disable_thinking=disable_thinking),
+                  base_url="https://maas.qianwenaiapi.com/compatible-mode/v1")
+
+    def handler(req):
+        assert req.url.path == "/compatible-mode/v1/chat/completions"
+        assert "x-dashscope-session-cache" not in req.headers
+        body = json.loads(req.content)
+        if disable_thinking:
+            assert body["enable_thinking"] is False
+        else:
+            assert "enable_thinking" not in body
+        return tool_response(("wait", {"surface_id": "tab", "duration_ms": 500}))
+
+    async def run():
+        model = OpenAICompatibleCurModel(cfg, transport=httpx.MockTransport(handler))
+        try:
+            reply = await model.decide(context(Trace()))
+            assert reply.metrics["provider"] == "qwen"
+            assert reply.metrics["session_cache"] is False
+        finally:
+            await model.aclose()
+
+    asyncio.run(run())
+
+
 def test_unsupported_endpoint_falls_back_to_chat():
     paths = []
     trace = Trace()
