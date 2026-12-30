@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Artorias · 常驻与自动化</title>
+<style>
+:root{color-scheme:light dark;font-family:system-ui,sans-serif}body{max-width:900px;margin:32px auto;padding:0 20px}h1{font-size:24px}section{border:1px solid #8885;border-radius:12px;padding:20px;margin:18px 0}label{display:block;margin:10px 0 4px}input,textarea,select,button{font:inherit;padding:8px;border:1px solid #8887;border-radius:7px}textarea,input.full,select.full{box-sizing:border-box;width:100%}button{cursor:pointer;margin:6px 8px 6px 0}button.primary{background:#087e73;color:white}article{padding:12px 0;border-top:1px solid #8885}p{white-space:pre-wrap}small{color:gray}#error{color:#cf4435;white-space:pre-wrap}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:end}[hidden]{display:none!important}
+</style></head>
+<body>
+<a href="/">返回会话</a><h1>常驻与自动化</h1>
+<p>规则通过 Main Agent 的普通任务队列运行。暂停派发不会中止已经开始的动作，也不会授予额外权限。</p>
+<section id="dispatchControls" hidden><h2>服务调度</h2><p id="status">正在连接…</p><button id="pause">暂停新任务</button><button id="resume">恢复派发</button></section>
+<section><h2>新建委托</h2><form id="rule">
+<label for="session">从现有会话选择工作空间</label><select class="full" id="session" required></select>
+<label for="goal">任务目标与约束</label><textarea id="goal" rows="4" maxlength="24000" required placeholder="例如每周收集空间应用资讯并输出 Markdown 报告"></textarea>
+<label for="kind">触发方式</label><select id="kind"><option value="manual">手动</option><option value="once">指定时间</option><option value="daily">每日定时</option><option value="weekly">每周定时</option><option value="file">新建或变更文件</option><option value="process_exit">指定进程退出</option><option value="run_finished">指定运行结束</option></select>
+<div id="event" hidden><label for="eventType">事件类型</label><select id="eventType" class="full"></select><label for="topic">事件主题（精确匹配）</label><input id="topic" class="full" maxlength="128" placeholder="repo.push"></div>
+<div id="once" hidden><label for="at">本机时间（一次）</label><input type="datetime-local" id="at"></div>
+<div id="weekly" hidden><div class="row"><div><label for="weekday">星期</label><select id="weekday"><option value="0">一</option><option value="1">二</option><option value="2">三</option><option value="3">四</option><option value="4">五</option><option value="5">六</option><option value="6">日</option></select></div><div><label for="time">时间</label><input id="time" type="time" value="08:00"></div><div><label for="tz">时区</label><input id="tz" value="Asia/Shanghai"></div></div></div>
+<div id="source" hidden><label for="sourceId">所选会话中的 Execution ID / Run ID</label><input class="full" id="sourceId"></div><div id="file" hidden><label for="dir">工作空间内输入子目录</label><input class="full" id="dir" placeholder="incoming"><label for="suffix">扩展名</label><input id="suffix" placeholder=".mp4"><label for="stable">稳定等待秒数</label><input id="stable" type="number" value="10" min="2" max="3600"><p><small>仅监听指定目录直接包含的文件。已有文件作为基线，后续新增或变更触发；输出保存在其他目录。</small></p></div>
+<button class="primary" type="submit">保存规则</button></form></section>
+<div id="error" role="alert"></div><section><h2>委托与运行记录</h2><button id="refresh">刷新</button><div id="rules"></div></section>
+<script type="module" src="/static/js/automations.js"></script>
+</body></html>

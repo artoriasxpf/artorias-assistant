@@ -26,6 +26,7 @@ class StoreConnection(sqlite3.Connection):
 class Store:
     def __init__(self, path):
         self.path = str(path)
+        self.local_timers = True
         self._schema_version = None
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             if db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
@@ -59,7 +60,6 @@ class Store:
                 created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(session,thread,digest)
             );
-            CREATE TABLE IF NOT EXISTS changes(id TEXT PRIMARY KEY,session TEXT,run TEXT,path TEXT,before_hash TEXT,after_hash TEXT,reverts TEXT, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
             """)
         with self.tx() as c:
             c.executescript((Path(__file__).parents[1]/"work"/"schema.sql").read_text())
@@ -74,6 +74,7 @@ class Store:
         c=sqlite3.connect(self.path,timeout=5,factory=StoreConnection);c.row_factory=sqlite3.Row
         try:
             c.execute('BEGIN IMMEDIATE')
+            c.on_task_done = getattr(self, 'on_task_done', None)
             token = leases.current.get()
             if token:
                 leases.check(c, token)
@@ -110,17 +111,22 @@ class Store:
         from artorias_runtime.workspace.catalog import WorkspaceCatalog
         WorkspaceCatalog(self).current(s)
         with self.tx() as c:
-            old=c.execute('SELECT * FROM runs WHERE session=? AND request_key=?',(s,key)).fetchone()
-            if old:
-                if old['input']!=text:raise ValueError('幂等键对应不同输入')
-                return dict(old)
-            run,turn=uid(),uid()
-            c.execute('INSERT INTO runs(id,session,turn,status,input,request_key) VALUES(?,?,?,?,?,?)',(run,s,turn,'queued',text,key))
-            c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',(uid(),s,run,'user',text))
-            c.execute('INSERT INTO jobs(id,run,status) VALUES(?,?,?)',(uid(),run,'queued'))
-            c.execute('''INSERT INTO run_workspace_bindings(run,task,workspace_id,access)
-                      SELECT ?,'',workspace_id,access FROM session_workspaces WHERE session=?''',(run,s))
-            c.execute('INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',(s,run,'message.accepted',json.dumps({'text':text})))
+            return self.enqueue(c,s,text,key)
+
+    @staticmethod
+    def enqueue(c,s,text,key):
+        """Insert a normal ingress run inside the caller’s transaction."""
+        old=c.execute('SELECT * FROM runs WHERE session=? AND request_key=?',(s,key)).fetchone()
+        if old:
+            if old['input']!=text:raise ValueError('幂等键对应不同输入')
+            return dict(old)
+        run,turn=uid(),uid()
+        c.execute('INSERT INTO runs(id,session,turn,status,input,request_key) VALUES(?,?,?,?,?,?)',(run,s,turn,'queued',text,key))
+        c.execute('INSERT INTO messages(id,session,run,role,content) VALUES(?,?,?,?,?)',(uid(),s,run,'user',text))
+        c.execute('INSERT INTO jobs(id,run,status) VALUES(?,?,?)',(uid(),run,'queued'))
+        c.execute('''INSERT INTO run_workspace_bindings(run,task,workspace_id,access)
+                  SELECT ?,'',workspace_id,access FROM session_workspaces WHERE session=?''',(run,s))
+        c.execute('INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',(s,run,'message.accepted',json.dumps({'text':text})))
         return {'id':run,'turn':turn,'status':'queued'}
     def emit(self,s,run,kind,payload):
         with self.tx() as c:c.execute('INSERT INTO events(session,run,kind,payload) VALUES(?,?,?,?)',(s,run,kind,json.dumps(payload,ensure_ascii=False)))
@@ -128,11 +134,18 @@ class Store:
     def claim(self, owner=None, ttl=60):
         with self.tx() as c:
             from artorias_runtime.work.repository import claim
+            if not owner and getattr(self, 'local_dispatch_control', False) and c.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='local_runtime_control'").fetchone():
+                if c.execute('SELECT paused FROM local_runtime_control WHERE id=1').fetchone()[0]:
+                    return None
             if owner:
                 leases.recover_expired(c)
-                if c.execute("SELECT 1 FROM sqlite_master WHERE name='gateway_commands'").fetchone():
+                if mailbox := getattr(self, 'device_mailbox', None):
                     from artorias_runtime.scheduler.device_wait import wake
-                    wake(c)
+                    wake(c, mailbox)
+            if getattr(self, 'local_timers', False):
+                from artorias_runtime.scheduler.waits import wake as wake_timers
+                wake_timers(c)
             unit = claim(c)
             if unit:
                 if owner:
@@ -170,7 +183,7 @@ class Store:
                     return
             if status == 'cancelled':
                 current = c.execute('SELECT status FROM runs WHERE id=?',(run['id'],)).fetchone()
-                if not current or current[0] not in ('queued','running','waiting','awaiting_review','work_waiting','work_active','device_waiting'):
+                if not current or current[0] not in ('queued','running','waiting','awaiting_review','work_waiting','work_active','device_waiting','timer_waiting'):
                     return
                 from artorias_runtime.work.repository import event
                 if current[0] == 'waiting' and not c.execute(
@@ -183,13 +196,15 @@ class Store:
                             'task_id':pending.get('task_id'),
                             'request_ids':[item.get('request_id') for item in pending.get('requests',[])]})
                 c.execute('DELETE FROM runtime_leases WHERE run_id=?', (run['id'],))
-                if c.execute("SELECT 1 FROM sqlite_master WHERE name='gateway_commands'").fetchone():
-                    # A command already delivered may have acted. Prevent only unclaimed work.
-                    c.execute('''UPDATE gateway_commands SET deadline=0 WHERE next_delivery=0 AND receipt IS NULL
-                        AND EXISTS (SELECT 1 FROM device_dispatches d WHERE d.run_id=?
-                            AND d.location=gateway_commands.location AND d.request_id=gateway_commands.id)''',
-                        (run['id'],))
+                if mailbox := getattr(self, 'device_mailbox', None):
+                    requests = c.execute('SELECT location,request_id FROM device_dispatches WHERE run_id=?',
+                                         (run['id'],)).fetchall()
+                    mailbox.cancel_unsent(c, [(row[0], row[1]) for row in requests])
                 c.execute('DELETE FROM device_waits WHERE run_id=?', (run['id'],))
+            if getattr(self, 'local_timers', False) and status in ('completed','cancelled','failed','interrupted'):
+                c.execute('DELETE FROM unit_timers WHERE run_id=?', (run['id'],))
+                c.execute('DELETE FROM wait_conditions WHERE run_id=?', (run['id'],))
+                c.execute("UPDATE action_journal SET status='unknown' WHERE run_id=? AND status IN ('started','waiting')", (run['id'],))
             c.execute('UPDATE runs SET status=? WHERE id=?',(status,run['id']))
             c.execute("UPDATE jobs SET status='done' WHERE run=?",(run['id'],))
             if status in ('cancelled','failed','interrupted'):
@@ -232,6 +247,8 @@ class Store:
         with self.tx() as c:
             c.execute("DELETE FROM runtime_leases")
             recover(c)
+            from artorias_runtime.actions.journal import recover as recover_actions
+            recover_actions(c)
             has_plans = c.execute("SELECT 1 FROM sqlite_master WHERE name='task_plans'").fetchone()
             for run in c.execute("SELECT * FROM runs WHERE status IN ('running','analysis_waiting','work_waiting','waiting')").fetchall():
                 rid, status = run['id'], run['status']
@@ -248,7 +265,7 @@ class Store:
                 if not resume:
                     event(c, run, 'run.interrupted', {'reason': '执行中断，请核对已有产物后继续。'})
 
-    def decide(self,rid,value,request_seq=None):
+    def decide(self,rid,value,request_seq=None,*,intake=None):
         allowed = ('approve', 'remember', 'reject')
         individual = isinstance(value, dict)
         if not individual and value not in allowed:
@@ -257,6 +274,9 @@ class Store:
             row=c.execute('SELECT session,status FROM runs WHERE id=?',(rid,)).fetchone()
             if not row:
                 raise ValueError('审批不存在')
+            if intake is not None:
+                owner = intake.actor()
+                intake.require_session(c,row['session'],owner)
             if request_seq is not None:
                 previous = c.execute(
                     """SELECT payload FROM events WHERE run=? AND kind='approval.decided'
@@ -332,8 +352,14 @@ class Store:
                           (rid, resume_value))
                 c.execute("UPDATE runs SET status='queued' WHERE id=?", (rid,))
                 c.execute("UPDATE jobs SET status='queued' WHERE run=?", (rid,))
-            c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'approval.decided',?)",
-                      (row['session'],rid,json.dumps(decision,ensure_ascii=False)))
+            receipt = c.execute("INSERT INTO events(session,run,kind,payload) VALUES(?,?,'approval.decided',?) RETURNING seq",
+                      (row['session'],rid,json.dumps(decision,ensure_ascii=False))).fetchone()
+            if intake is not None:
+                key = str(request['seq']) if request else 'receipt:'+str(receipt[0])
+                eid,_ = intake.record(c,owner=owner,event_type='approval.decided',scope=rid,key=key,
+                                       payload={'decision':value,'request_seq':decision['request_seq']})
+                intake.target(c,eid,'run',rid)
+                intake.finish(c,eid,'run',rid,session=row['session'],run=rid)
 
     def bind_identity_mode(self, multi_user):
         """Keep a data directory tied to its authentication boundary across restarts."""

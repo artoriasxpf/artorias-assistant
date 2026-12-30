@@ -32,9 +32,13 @@ def test_dependency_direction():
     for directory, prefixes in targets:
         assert directory.is_dir()
         for path in directory.rglob('*.py'):
+            allowed = prefixes
+            if directory.name == 'artorias_device' and path.parent == directory/'cur':
+                # CUR runs its own model. The other device operations remain LLM-independent.
+                allowed = tuple(prefix for prefix in prefixes if prefix != 'langchain')
             for node in ast.walk(ast.parse(path.read_text())):
                 names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ''] if isinstance(node, ast.ImportFrom) and not node.level else []
-                assert not any(name.startswith(prefixes) for name in names), path
+                assert not any(name.startswith(allowed) for name in names), path
 
 
 def test_device_runs_without_server_or_llm_imports(tmp_path):

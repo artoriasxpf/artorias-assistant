@@ -156,7 +156,7 @@ def test_web_reads_bound_tree_and_reverts_disk(tmp_path,monkeypatch):
         assert {v['path'] for v in listing.json()}=={'preexisting.txt','large.bin'}
         assert client.get(url+'/file?path=preexisting.txt',headers=headers).json()['content']=='outside agent'
         assert client.get(url+'/file?path=missing',headers=headers).status_code==404
-        db=Store(data/'app.sqlite');ws=DeviceWorkspaceFiles(data/'blobs',SQLiteWorkspaceJournal(db.path),sid,'run')
+        ws=DeviceWorkspaceFiles(data/'blobs',SQLiteWorkspaceJournal(data/'workspace.sqlite'),sid,'run')
         change=ws.write('preexisting.txt','agent')
         response=client.post(url+'/changes/'+change['change_id']+'/revert',headers=headers,json={})
         assert response.status_code==200

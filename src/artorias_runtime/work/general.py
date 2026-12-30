@@ -9,7 +9,7 @@ from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.tools import tool
 from langchain_core.messages import AIMessage, ToolMessage
 
-from artorias_runtime.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS
+from artorias_runtime.tools.policy import EXECUTION_TOOLS, WRITE_TOOLS, CUR_TOOLS
 
 from artorias_runtime.tools.schemas.work import FinishWorkUnit, WorkProposal
 from artorias_runtime.agent.budget import ModelBudgetBoundary
@@ -27,9 +27,11 @@ class StepBudgetEnded(ModelBudgetBoundary):
 
 
 class Execution(AgentMiddleware):
-    def __init__(self, store, run, workspace=None):
+    def __init__(self, store, run, workspace=None, *, local_guard=False):
         self.store = store
         self.run = run
+        from artorias_runtime.agent.execution_guard import ExecutionGuard
+        self.guard = ExecutionGuard(store, run) if local_guard else None
         self.unit = store.query('SELECT * FROM execution_units WHERE id=?', (run['unit_id'],))[0]
         rows = store.query("""
             SELECT p.name,p.result,r.details
@@ -93,17 +95,59 @@ class Execution(AgentMiddleware):
                 content = system.content
                 updated = content + text if isinstance(content, str) else [*content, {'type': 'text', 'text': text}]
                 request = request.override(system_message=system.model_copy(update={'content': updated}))
+        if self.guard:
+            reservation = self.guard.reserve()
+            try:
+                return await handler(request)
+            finally:
+                self.guard.charge(reservation)
         return await handler(request)
 
     async def awrap_tool_call(self, request, handler):
         name = request.tool_call['name']
-        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step'}:
+        if name in {'propose_work_plan', 'finish_work_unit', 'finish_step', 'wait_for_retry'} or name in CUR_TOOLS or (self.guard and name in EXECUTION_TOOLS):
             message = next((item for item in reversed(request.state['messages']) if isinstance(item, AIMessage)), None)
             if message and len(message.tool_calls) + len(message.invalid_tool_calls) > 1:
                 raise ValueError(f'{name} 必须单独调用，请先核对其他工具的结果')
-        if name in WRITE_TOOLS | EXECUTION_TOOLS:
-            begin_side_effect(self.store, self.run)
-        return await handler(request)
+        effects = name in WRITE_TOOLS | EXECUTION_TOOLS | CUR_TOOLS
+        if not self.guard:
+            if effects:
+                begin_side_effect(self.store, self.run)
+            return await handler(request)
+        from artorias_runtime.actions import journal
+        from langgraph.errors import GraphBubbleUp
+        from artorias_runtime.scheduler.waits import ConditionPending
+        call = request.tool_call
+        reservation = self.guard.reserve(call['id'])
+        try:
+            self.guard.before(call)
+            if effects:
+                journal.prepare(self.store, self.run, call, resumable=name in EXECUTION_TOOLS | CUR_TOOLS)
+                begin_side_effect(self.store, self.run)
+            try:
+                result = await handler(request)
+            except (GraphBubbleUp, ConditionPending):
+                if effects:
+                    journal.record(self.store, self.run, call, 'waiting')
+                raise
+            except BaseException:
+                if effects:
+                    journal.record(self.store, self.run, call, 'unknown')
+                raise
+            if effects:
+                content = getattr(result, 'content', result)
+                try:
+                    receipt = json.loads(content) if isinstance(content, str) else content
+                except (ValueError, TypeError):
+                    receipt = {}
+                uncertain = getattr(result,'status',None) == 'error' or (
+                    isinstance(receipt, dict) and (receipt.get('execution_status') == 'unknown' or receipt.get('status') == 'needs_reconciliation'))
+                journal.record(self.store, self.run, call,
+                               'unknown' if uncertain else 'returned', str(content))
+            self.guard.after(call, result)
+            return result
+        finally:
+            self.guard.charge(reservation)
 
     def dependency_context(self):
         return {
@@ -122,7 +166,7 @@ class Execution(AgentMiddleware):
             key: Annotated[str, Field(description='Required direct dependency key from dependency_results.')],
             offset: Annotated[int, Field(description='Default 0. Character offset. Use 0 for outcome and handoff details, then resume at next_offset.')] = 0,
         ) -> dict:
-            """Read the result of a completed direct dependency when its preview omits text or handoff details."""
+            """Read a direct dependency's result when its preview omits the handoff. For CUR files, pass an ID from artifact_ids to artifact_read."""
             if key not in self.results or offset < 0:
                 raise ValueError('只能读取直接依赖的结果，请使用有效 key 和 offset')
             value = self.results[key]
@@ -136,11 +180,22 @@ class Execution(AgentMiddleware):
         @tool(args_schema=WorkProposal, description=(
             'Submit a work plan for the current root unit. Explore until the input scope is known. '
             'Call on its own when splitting permits independent delivery or retries. '
-            'Keep simple sequential work in one unit.'
+            'Keep simple sequential work in one unit. When CUR is available delegate one whole UI workflow, '
+            'including its verification, as a computer_use unit. Example: '
+            '{"units":[{"key":"inspect","executor_type":"computer_use","goal":"Inspect the visible title",'
+            '"output":"Observed title","computer_use":{"surface":{"kind":"browser","url":"https://example.com/"}}}],'
+            '"combine":"Report the observed title"}. Do not split navigation and clicks into units.'
         ))
         def propose_work_plan(**kwargs):
             proposal = WorkProposal.model_validate(kwargs, strict=True)
-            save_submission(self.store, self.run, 'plan', proposal.model_dump())
+            if any(u.executor_type=='computer_use' for u in proposal.units) and not self.run.get('cur_planning'):
+                raise ValueError('Computer use unavailable for this step')
+            if self.unit['name'] != 'root':
+                if len(proposal.units)!=1 or proposal.units[0].executor_type!='computer_use':
+                    raise ValueError('A child may request only one newly discovered computer_use dependency.')
+                save_submission(self.store,self.run,'add_cur_dependency',proposal.model_dump())
+            else:
+                save_submission(self.store, self.run, 'plan', proposal.model_dump())
             return '工作计划已保存'
 
         @tool(args_schema=FinishWorkUnit)
@@ -152,5 +207,18 @@ class Execution(AgentMiddleware):
 
         controls = [read_work_unit_result] if self.results else []
         if self.unit['name'] != 'root':
+            if self.run.get('cur_planning'):
+                row=self.store.query('SELECT proposal FROM execution_plans WHERE step_id=?',(self.unit['step_id'],))
+                if row:
+                    specs=json.loads(row[0]['proposal'])['units']
+                    if len(specs)<16 and not any(s['key'] in self.results and s.get('executor_type')=='computer_use' for s in specs):
+                        propose_work_plan.description = (
+                            'Request one newly discovered browser dependency for this child, then resume from its result. '
+                            'Provide exactly one computer_use unit, with no depends_on. Use combine for the continuation goal. '
+                            'Do not repeat previously delegated actions. Example: '
+                            '{"units":[{"key":"read","executor_type":"computer_use","goal":"Find the title",'
+                            '"output":"Page title","computer_use":{"surface":{"kind":"browser","url":"https://example.com/"}}}],'
+                            '"combine":"Continue with the title"}')
+                        controls.append(propose_work_plan)
             return [*controls, finish_work_unit]
         return [propose_work_plan] if self.can_propose() else controls

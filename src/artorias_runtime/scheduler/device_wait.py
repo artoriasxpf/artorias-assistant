@@ -35,17 +35,18 @@ def park(db, run, wait):
         (resource, run['id'], run.get('unit_id'), wait['location'], wait['request_id']))
 
 
-def wake(db):
+def wake(db, mailbox):
     from artorias_runtime.work.repository import event, refresh
 
     rows = db.execute("""SELECT w.*,r.session,s.id AS step_id,s.step_key
         FROM device_waits w JOIN runs r ON r.id=w.run_id
-        JOIN gateway_commands c ON c.location=w.location AND c.id=w.request_id
         LEFT JOIN execution_units u ON u.id=w.unit_id
         LEFT JOIN execution_steps s ON s.id=u.step_id
-        WHERE (c.receipt IS NOT NULL OR c.deadline<=unixepoch())
-        AND NOT EXISTS (SELECT 1 FROM runtime_leases WHERE resource=w.resource)""").fetchall()
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_leases WHERE resource=w.resource)""").fetchall()
+    ready = mailbox.ready(db, [(row['location'], row['request_id']) for row in rows])
     for row in rows:
+        if (row['location'], row['request_id']) not in ready:
+            continue
         rid, unit = row['run_id'], row['unit_id']
         db.execute('DELETE FROM device_waits WHERE resource=?', (row['resource'],))
         run = dict(row, id=rid)

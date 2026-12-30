@@ -55,7 +55,6 @@ final class Desktop: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         connected = false
         do {
             try await service.connect()
-            service.onExit = { [weak self] in self?.error = "本地服务已退出" }
             let resources = Bundle.main.resourceURL!
             let css = try String(contentsOf: resources.appendingPathComponent("Desktop.css"), encoding: .utf8)
             let script = try String(contentsOf: resources.appendingPathComponent("Desktop.js"), encoding: .utf8)
@@ -73,6 +72,29 @@ final class Desktop: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 try? await Task.sleep(for: .seconds(20))
                 guard !Task.isCancelled, let self, !self.connected, self.error == nil else { return }
                 self.error = "会话页面未就绪，请检查本地服务版本并重新连接。"
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func manageService(_ action: String) async {
+        guard !connecting else { return }
+        connecting = true
+        defer { connecting = false }
+        do {
+            if action == "stop" {
+                let alert = NSAlert()
+                alert.messageText = "停止常驻服务？"
+                alert.informativeText = "正在进行的工作可能中断，登录自启动也会关闭。"
+                alert.addButton(withTitle: "停止")
+                alert.addButton(withTitle: "取消")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+            }
+            try await service.manage(action)
+            if action == "stop" {
+                startupTimeout?.cancel()
+                web.stopLoading()
+                connected = false
+                error = "常驻服务已停止，重新连接可再次启动。"
             }
         } catch { self.error = error.localizedDescription }
     }

@@ -303,3 +303,59 @@ def test_runner_lifecycle_contract(deployment, tmp_path, monkeypatch):
                 await asyncio.gather(worker, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_remote_artifact_by_id(workspace):
+    mode, files = workspace
+    if mode == 'local':
+        receipt = files.write('local.txt','original')
+        assert files.change_content(receipt['change_id'],receipt['version']) == b'original'
+        return
+    from artorias_cloud_app.devices import DeviceDirectory, WorkspaceRegistration
+    from artorias_runtime.application.user_sessions import UserCommands
+    from artorias_runtime.tasks.repository import TaskRepository
+    from artorias_runtime.tasks.verification import available_evidence, resolve
+    from artorias_runtime.tasks.models import FinishStep
+    from artorias_runtime.workspace.connectors.gateway import gateway_registry
+    from artorias_runtime.tools.artifacts import artifact_tool
+    from artorias_shared.identity import principal
+    import json
+
+    store=files.store
+    TaskRepository(store)
+    catalog=WorkspaceCatalog(store)
+    registry=gateway_registry(store,[('device_fs',LOCATION,files.route)])
+    owner=principal.set('owner')
+    try:
+        commands=UserCommands(store,None,registry=registry)
+        sid=commands.create_session()['id']
+        old=commands.workspace(sid)['id']
+        with store.tx() as db:
+            db.execute('INSERT INTO devices(id,owner_user_id,name,credential_hash) VALUES(?,?,?,?)',
+                       (LOCATION,'owner','Mac','hash'))
+            db.execute("INSERT INTO workspace_locations(id,kind,root,blob_root,device_id) VALUES(?,'device_fs','/','',?)",
+                       (LOCATION,LOCATION))
+        DeviceDirectory(store).publish_workspace(LOCATION,'ws',WorkspaceRegistration(name='remote',access='write'))
+        catalog.select(sid,'ws')
+        ws=WorkspaceService(store,sid,'r',registry=registry,step_key='k')
+        ws.task='task'
+        receipt=ws.write_bytes('output.txt',b'remote',expected=None,operation_id='download_id')
+        ref=receipt['change_id']
+        ws.write('output.txt','new bytes')
+        catalog.select(sid,old)
+        assert commands.workspace_artifact(sid,ref)['content']==b'remote'
+        assert artifact_tool(ws).invoke({'artifact_id':ref})['text']=='remote'
+        run={'id':'r','session':sid}
+        assert ref in [e['ref'] for e in available_evidence(store,run,'task','k')]
+        assert ref not in [e['ref'] for e in available_evidence(store,run,'task','other')]
+        step={'key':'k','task':'task','scope':json.dumps({'step_spec':{'local_reviews':{},'criterion_refs':[]}}),
+              'effective_requirements':json.dumps({'criteria':{}})}
+        result=FinishStep(step_outcome='completed',final_text='done',deliveries=[dict(artifact_id=ref,role='report')])
+        evidence,_,_=resolve(store,run,step,result,registry=registry)
+        assert evidence[ref]['version']==receipt['version']
+        with store.tx() as db:
+            db.execute("DELETE FROM device_workspace_access WHERE workspace_id='ws'")
+        with pytest.raises(PermissionError):
+            commands.workspace_artifact(sid,ref)
+    finally:
+        principal.reset(owner)

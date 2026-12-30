@@ -60,7 +60,7 @@ def test_cloud_logical_write_read_backup_and_revert_after_switch(tmp_path,monkey
     change=ws.write('report.md','cloud report',expected=None)
     assert ws.read('report.md')=='cloud report'
     assert ws.files()==['report.md']
-    rec=db.query('SELECT * FROM resource_changes')[0]
+    rec=ws.registry.find_change(change['change_id'], sid)
     assert rec['backend']=='cloud_storage'
     assert Path(rec['blob_root'])==tmp_path/'data/cloud/blobs'
     assert (Path(rec['blob_root'])/change['version']).exists()
@@ -79,7 +79,7 @@ def test_external_grants_and_revocation_on_bound_run(tmp_path,monkeypatch):
     with pytest.raises(PermissionError):ws.write(str(target),'bad')
     cat.grant(str(outside),'write','run')
     change=ws.write(str(target),'new',expected=ws.head(str(target)))
-    assert db.query('SELECT blob_root FROM resource_changes')[0]['blob_root']==str(tmp_path/'data/blobs')
+    assert ws.registry.find_change(change['change_id'], sid)['blob_root']==str(tmp_path/'data/blobs')
     with pytest.raises(PermissionError):WorkspaceService(db,sid,'other').read(str(target))
     with db.tx() as c:c.execute("DELETE FROM workspace_grants WHERE scope_run='run'")
     with pytest.raises(PermissionError):ws.revert(change['change_id'])
@@ -180,7 +180,7 @@ def test_project_move_cross_volume_copy_and_interrupted_source_removal(tmp_path,
             ws.move('original.bin', target)
     assert source.read_bytes() == destination.read_bytes() == data
     assert destination.stat().st_mode & 0o777 == 0o640
-    assert db.query("SELECT status FROM workspace_operations WHERE kind='file.moved'") == [{'status': 'pending'}]
+    assert [(row['kind'], row['status']) for row in db.workspace_journal.pending()] == [('file.moved', 'pending')]
     with pytest.raises(ValueError, match='未解决'):
         ws.delete(target)
 

@@ -11,6 +11,8 @@ dependencies = [
     "langchain-anthropic==1.7.10",
     "deepagents==0.7.35",
     "langgraph-checkpoint-sqlite==3.1.3",
+    "langgraph==1.2.22",
+    "langchain-core==1.8.1",
     "langchain-openai==1.7.4",
     "fastapi==0.141.1",
     "uvicorn==0.52.1",
@@ -24,6 +26,7 @@ dependencies = [
 postgres = ["psycopg[binary]>=3.2,<4", "langgraph-checkpoint-postgres>=3,<4"]
 dev = ["pytest", "httpx", "artorias-memory-service"]
 memory = ["artorias-memory-service"]
+browser = ["playwright>=1.48,<2", "psutil>=6"]
 [project.scripts]
 artorias-device = "artorias_device.channel:main"
 artorias-migrate-postgres = "artorias_runtime.storage.postgres:main"

@@ -91,7 +91,7 @@ class ConversationEntry:
             """Hand off work that needs actual execution. Call alone, after any relevant history lookups.
             If memory answers the question, answer directly. If you decide to verify current workspace
             state, call this tool even when a historical answer is known. Also call it to make changes,
-            run code, or retry work. Do not claim the check or change has happened yet.
+            run code, use an available browser to inspect or operate a website, or retry work. Do not claim the check or change has happened yet.
             Execution can use project_list, project_tree, project_inventory, project_search, project_search_file, project_read,
             and project_read_many to inspect files; project_write, project_edit, project_move, and project_delete
             to change them; or run_python and run_command where supported. Tools depend on the workspace,

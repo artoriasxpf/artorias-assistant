@@ -118,6 +118,20 @@ def test_api_and_runtime_as_separate_processes(tmp_path, registration):
             session = client.post('/api/sessions', headers=headers).raise_for_status().json()['id']
             rows = client.get('/api/sessions', headers=headers).raise_for_status().json()
             assert [row['id'] for row in rows] == [session]
+            # No client needs to remain connected after a rule is saved.
+            rule = client.post('/api/automations', headers=headers, json={'session_id':session,
+                'goal':'scheduled smoke test', 'kind':'once','at':'2020-01-01T00:00:00Z'}).raise_for_status().json()
+            event_rule=client.post('/api/automations',headers=headers,json={
+                'session_id':session,'goal':'cloud event','kind':'event','event_type':'webhook.received','topic':'test'}).raise_for_status().json()
+            receipt=client.post('/api/event-intake/events',headers=headers,json={
+                'event_type':'webhook.received','topic':'test','event_key':'one'}).raise_for_status().json()
+            assert client.post('/api/event-intake/events',headers=headers,json={
+                'event_type':'local.signal','topic':'test','event_key':'one'}).status_code==403
+            time.sleep(3)
+            assert client.get('/api/event-intake/events/'+receipt['id'],headers=headers).raise_for_status().json()['deliveries'][0]['status']=='dispatched'
+            assert client.get('/api/automations/'+event_rule['id']+'/events',headers=headers).raise_for_status().json()[0]['run_id']
+            events = client.get('/api/automations/'+rule['id']+'/events',headers=headers).raise_for_status().json()
+            assert len(events)==1 and events[0]['run_id']
             if registration:
                 assert client.post(
                     f'/api/sessions/{session}/messages', headers=headers,

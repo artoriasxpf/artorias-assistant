@@ -34,12 +34,17 @@ const reviews = new Map();
 const toolCards = new Map();
 const workProgress = new Map();
 const TERMINAL = new Set(['run.completed', 'run.failed', 'run.cancelled', 'run.interrupted']);
-const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace|device)\./;
+const EVENT_CARD_KINDS = /^(work|review|tool|approval|execution|file|task|workspace|device|timer|condition|cur)\./;
 const EVENT_CARD_TERMINAL = new Set(['run.failed', 'run.cancelled', 'run.interrupted']);
 const TURN_STATES = {
   'message.accepted': '已排队',
   'execution.pause': '等待继续', 'execution.resumed': '已排队',
   'run.started': '处理中',
+  'cur.recovering': 'CUR 正在恢复', 'cur.paused': 'CUR 已暂停', 'cur.resumed': 'CUR 已继续',
+  'cur.accepted': 'CUR 已受理', 'cur.waiting': 'CUR 排队中', 'cur.started': 'CUR 开始执行',
+  'cur.model.started': 'CUR 正在决策', 'cur.model.finished': 'CUR 决策完成', 'cur.model.failed': 'CUR 决策失败',
+  'cur.action.started': 'CUR 开始操作', 'cur.action.finished': 'CUR 操作回执',
+  'cur.result': 'CUR 委派结果', 'cur.reconcile': 'CUR 结果待核对',
   'tool.call': '执行工具',
   'execution.started': '执行工具',
   'assistant.final': '正在收尾',
@@ -62,7 +67,10 @@ const EVENT_LABELS = {
   'work.unit.completed': '步骤完成', 'work.unit.suspended': '步骤暂停', 'work.source.changed': '来源已变更', 'work.plan.waiting': '工作计划已暂停',
   'work.plan.resumed': '继续工作计划', 'work.idle': '等待继续',
   'work.execution.started': '工作单元开始', 'work.unit.failed': '工作单元失败',
-  'execution.pause': '执行预算已耗尽', 'execution.resumed': '继续执行',
+  'timer.waiting': '等待重试', 'timer.resumed': '继续检查',
+  'condition.waiting': '后台执行等待', 'condition.resumed': '检查后台回执',
+  'execution.reconciled_by_user': '已人工核对',
+  'execution.pause': '执行已暂停', 'execution.resumed': '继续执行',
   'work.plan.snapshot': '工作计划进度', 'work.plan.stopped': '工作计划已停止',
   'task.revised': '任务修订',
   'workspace.selected': '切换工作空间',
@@ -189,7 +197,7 @@ function assistantBubble(run, text) {
   const entry = bubble('assistant', 'Artorias', '最终回复', run, 'reply');
   const content = element('div', undefined, 'message-text');
   entry.article.append(content);
-  showReplyMarkdown(content, text);
+  renderDelivery(content, text);
   return entry.article;
 }
 
@@ -241,7 +249,7 @@ function promoteStream(run, text) {
       turn.reply.append(stream.article);
       turn.activity.hidden = !turn.steps.childElementCount;
     }
-    showReplyMarkdown(stream.content, text ?? stream.text);
+    renderDelivery(stream.content, text ?? stream.text);
     return;
   }
   if (text) assistantBubble(run, text);
@@ -297,7 +305,8 @@ const STEP_STATUSES = {
   succeeded: '成功', success: '成功', completed: '已完成', delivered: '已交付',
   failed: '失败', error: '失败', timed_out: '超时', cancelled: '已取消',
   interrupted: '已中断', rejected: '已拒绝', partial: '部分完成',
-  waiting: '等待继续', device_waiting: '等待设备', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
+  waiting: '等待继续', device_waiting: '等待设备', timer_waiting: '等待重试', waiting_for_approval: '等待审批', awaiting_review: '等待验收',
+  candidate_done: '待主模型核验', needs_reconciliation: '待核对', returned: '已返回', not_executed: '未执行',
   blocked: '受阻', running: '进行中', pending: '待执行', suspended: '已暂停', unknown: '结果未知',
 };
 const EVENT_STATUSES = {
@@ -306,6 +315,8 @@ const EVENT_STATUSES = {
   'task.awaiting_review': '等待验收', 'device.waiting': '等待设备', 'device.resumed': '设备已响应', 'execution.pause': '等待继续',
   'work.unit.started': '进行中', 'work.unit.completed': '已完成', 'work.unit.suspended': '已暂停',
   'run.failed': '失败', 'run.cancelled': '已取消', 'run.interrupted': '已中断',
+  'cur.accepted': '已受理', 'cur.waiting': '排队中', 'cur.started': '进行中',
+  'cur.model.started': '进行中', 'cur.model.finished': '已完成', 'cur.action.started': '进行中',
 };
 
 function setStepStatus(node, status, tone = '') {
@@ -325,6 +336,7 @@ function setStepNote(node, text, error = false) {
 
 function eventCategory(kind) {
   if (kind.startsWith('tool.')) return 'tool';
+  if (kind.startsWith('cur.')) return 'execution';
   if (kind.startsWith('approval.')) return 'approval';
   if (kind.startsWith('run.')) return 'run';
   if (kind.startsWith('task.')) return 'task';
@@ -363,21 +375,41 @@ function prominentFields(kind, payload) {
   return [];
 }
 
+function renderDelivery(container, text) {
+  const sid = sessionId;
+  showReplyMarkdown(container, text);
+  for (const anchor of container.querySelectorAll('a[href^="artifact:"]')) {
+    const id = anchor.getAttribute('href').slice('artifact:'.length);
+    anchor.removeAttribute('href');
+    if (!/^[a-zA-Z0-9_-]{1,160}$/.test(id)) continue;
+    const button = element('button', '下载 · ' + anchor.textContent);
+    button.onclick = handle(() => downloadArtifact({session:sid}, {id, path:anchor.textContent}));
+    anchor.replaceWith(button);
+  }
+}
+
 async function downloadArtifact(event, artifact) {
-  const url = `/api/sessions/${encodeURIComponent(event.session)}/executions/${encodeURIComponent(event.payload.execution_id)}/artifacts/${encodeURIComponent(artifact.id)}`;
+  const base = `/api/sessions/${encodeURIComponent(event.session)}`;
+  const url = event.payload?.execution_id
+    ? `${base}/executions/${encodeURIComponent(event.payload.execution_id)}/artifacts/${encodeURIComponent(artifact.id)}`
+    : `${base}/artifacts/${encodeURIComponent(artifact.id)}`;
   const response = await fetch(url, { headers: headers() });
   if (!response.ok) throw Error('产物下载失败：' + response.status);
   const objectUrl = URL.createObjectURL(await response.blob());
   const link = document.createElement('a');
   link.href = objectUrl;
-  link.download = artifact.path.split('/').pop();
+  const name = response.headers.get('Content-Disposition')?.match(/filename\*=UTF-8''([^;]+)/i);
+  link.download = name ? decodeURIComponent(name[1]) : artifact.path.split('/').pop();
   link.click();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 function addArtifactActions(container, event) {
   const artifacts = (event.payload.artifacts || []).filter(item => item.action === 'write');
-  if (!event.payload.execution_id || !artifacts.length) return;
+  if (event.payload.artifact_id && event.payload.path) {
+    artifacts.push({id:event.payload.artifact_id, path:event.payload.path});
+  }
+  if (!artifacts.length) return;
   const actions = element('div', undefined, 'event-actions');
   for (const artifact of artifacts) {
     const button = element('button', '下载：' + artifact.path);
@@ -479,12 +511,19 @@ function approvalEvent(event) {
         request.executable_sha256 && 'sha256 ' + request.executable_sha256].filter(Boolean).join('\n')));
     }
     if (request.kind === 'code_execution' || request.kind === 'command_authorization') {
+      if (request.artifact_paths?.length) action.append(element('pre', '发布文件 · ' + request.artifact_paths.join(', ')));
       const writes = new Set(request.write_roots || []);
       const scopes = [
         ...(request.read_roots || []).filter(path => !writes.has(path)).map(path => '只读 · ' + path),
         ...Array.from(writes, path => '读写 · ' + path),
       ];
       if (scopes.length) action.append(element('pre', scopes.join('\n')));
+    }
+    if (request.kind === 'browser_action' || request.kind === 'browser_handoff') {
+      action.append(element('p', request.notice || '核对网页目标与操作参数'));
+      if (request.target) action.append(element('pre', JSON.stringify(request.target, null, 2)));
+      if (request.arguments) action.append(element('pre', JSON.stringify(request.arguments, null, 2)));
+      if (request.path) action.append(element('pre', [request.path, request.sha256].filter(Boolean).join('\n')));
     }
     if (request.kind === 'file_access' && request.directory_access?.length) {
       action.append(element('pre', request.path));
@@ -497,7 +536,7 @@ function approvalEvent(event) {
     options.setAttribute('aria-label', '审批决定：' + (row.subject || row.label.textContent));
     const decisions = [
       ['reject', '拒绝'],
-      ['approve', request.approve_scope === 'run' ? '允许本轮' : '允许本次'],
+      ['approve', request.approve_scope === 'task' ? '允许本任务操作此站点' : request.approve_scope === 'run' ? '允许本轮' : '允许本次'],
     ];
     if (request.allow_remember) decisions.push(['remember', '在此会话记住']);
     for (const [choice, label] of decisions) {
@@ -550,6 +589,35 @@ function toolEventCard(event) {
   if (payload.effects === 'workspace_may_have_changed') notes.push('原目录可能已有修改');
   setStepNote(card.note, notes.join(' · '), Boolean(error));
   addArtifactActions(card.article, event);
+  if (payload.screenshot_ref && !card.screenshot) {
+    const button = element('button', '查看浏览器截图');
+    card.screenshot = button;
+    button.onclick = handle(async () => {
+      const endpoint = payload.artifact_id ? 'artifacts' : 'browser-screenshots';
+      const response = await fetch(`/api/sessions/${encodeURIComponent(event.session)}/${endpoint}/${encodeURIComponent(payload.screenshot_ref)}`, {headers:headers()});
+      if (!response.ok) throw Error('截图读取失败');
+      const url = URL.createObjectURL(await response.blob());
+      const img = element('img');
+      img.alt = '浏览器截图';
+      img.style.maxWidth = '100%';
+      img.onload = () => URL.revokeObjectURL(url);
+      img.src = url;
+      card.article.append(img);
+      button.disabled = true;
+    });
+    card.article.append(button);
+  }
+  if (!isCloud() && payload.execution_status === 'unknown' && payload.execution_id && !card.reconcile) {
+    const button = element('button', '已核对原进程，释放执行资源');
+    card.reconcile = button;
+    button.addEventListener('click', handle(async () => {
+      if (!window.confirm('请确认原进程已经停止，并检查实际文件或外部效果。释放资源不会确认成功，也不会自动重试。')) return;
+      await api(`sessions/${encodeURIComponent(event.session)}/executions/${encodeURIComponent(payload.execution_id)}/acknowledge-unknown`, {confirmed_process_stopped:true});
+      button.disabled = true;
+      button.textContent = '已核对，效果仍需确认';
+    }));
+    card.article.append(button);
+  }
 }
 
 const WORK_STEP_NAMES = {
@@ -593,6 +661,14 @@ function workProgressCard(event) {
   details.append(list);
   if (seq) addJson(details, event, '完整事件 JSON · seq ' + seq);
   if (kind === 'execution.pause') addExecutionResume(entry.article, event);
+  else if (!isCloud() && payload.step_id && steps.some(step => ['pending','running','timer_waiting'].includes(step.status))) {
+    const pause = element('button', '暂停后续步骤');
+    pause.onclick = handle(async () => {
+      await api(`sessions/${event.session}/execution-steps/${payload.step_id}/pause`, {});
+      pause.disabled = true;
+    });
+    entry.article.append(pause);
+  }
 
   if (!workProgress.has(run)) workProgress.set(run, new Map());
   const cards = workProgress.get(run);
@@ -645,9 +721,34 @@ function addExecutionResume(article, event) {
   article.append(button);
 }
 
+function curEventNote(kind, payload) {
+  if (kind === 'cur.model.started') return `第 ${payload.decision} 次决策`;
+  if (kind === 'cur.model.finished') {
+    const decision = {act: '执行动作', done: '提交候选结果', blocked: '受阻', handoff: '请求接管'};
+    return [`第 ${payload.decision} 次决策`, decision[payload.decision_kind],
+      Number.isFinite(payload.latency_ms) ? `${(payload.latency_ms / 1000).toFixed(1)} 秒` : '', payload.reason]
+      .filter(Boolean).join(' · ');
+  }
+  if (kind === 'cur.action.started') {
+    return [Number.isFinite(payload.duration_ms) && `等待 ${payload.duration_ms} ms`,
+      payload.element_ref && `控件 ${payload.element_ref}`, payload.mode && `观察模式 ${payload.mode}`,
+      Number.isFinite(payload.amount) ? `滚动 ${payload.amount} px` : ''].filter(Boolean).join(' · ');
+  }
+  if (kind === 'cur.action.finished') {
+    return [payload.observation_id && '已更新页面观察', payload.artifact_ids?.length && `产物 ${payload.artifact_ids.length} 件`,
+      payload.effect === 'unknown' && '操作影响待核对'].filter(Boolean).join(' · ');
+  }
+  if ((kind === 'cur.result' || kind === 'cur.reconcile') && Number.isFinite(payload.actions)) {
+    return `${payload.decisions} 次决策 · ${payload.actions} 步操作 · ${payload.artifact_ids?.length || 0} 件产物`;
+  }
+  return '';
+}
+
 function eventCard(event, container, labelOverride) {
   const { kind, run, payload } = event;
-  const label = labelOverride || EVENT_LABELS[kind] || kind;
+  const title = EVENT_LABELS[kind] || kind;
+  const label = labelOverride || (kind.startsWith('cur.action.') && payload.action ?
+    `${title} · 第 ${payload.step} 步 · ${payload.action}` : title);
   const entry = bubble('event', label, kind, run, undefined, container);
   entry.article.classList.add('entry-event-' + eventCategory(kind));
   if (run) entry.article.dataset.run = run;
@@ -660,8 +761,10 @@ function eventCard(event, container, labelOverride) {
   setStepStatus(entry.sub, payload.step_outcome || payload.status || EVENT_STATUSES[kind]);
   const fields = kind.startsWith('task.') && !payload.reason ? [] : prominentFields(kind, payload);
   const { details, note } = stepDisclosure(entry, '详情', event);
-  const problem = payload.error || (kind.endsWith('.failed') && payload.reason);
-  const reason = problem || payload.reason || payload.key;
+  const issue = kind === 'cur.model.failed' ? payload.issues?.[0] : undefined;
+  const problem = payload.error || (issue && `${issue.path} · ${issue.message}`) || (kind.endsWith('.failed') && payload.reason);
+  const reason = kind === 'cur.model.finished' ? curEventNote(kind, payload) :
+    problem || payload.reason || payload.error_type || payload.key || curEventNote(kind, payload);
   setStepNote(note, typeof reason === 'string' ? reason : '', Boolean(problem));
   if (fields.length) addFields(details, fields);
 
@@ -769,6 +872,8 @@ function renderEvent(event, replay = false) {
   } else {
     if (kind === 'run.started' || kind === 'work.execution.started' || kind === 'work.unit.started') runs.set(run, 'running');
     if (kind === 'execution.pause') runs.set(run, 'waiting');
+    if (kind === 'timer.waiting' || kind === 'condition.waiting') runs.set(run, 'timer_waiting');
+    if (kind === 'timer.resumed' || kind === 'condition.resumed') runs.set(run, 'queued');
     if (kind === 'execution.resumed' || TERMINAL.has(kind)) {
       turnFor(run).section.querySelectorAll('button[data-work-step]').forEach(button => {
         if (TERMINAL.has(kind) || button.dataset.workStep === payload.step_id) button.disabled = true;
@@ -811,7 +916,7 @@ function renderEvent(event, replay = false) {
 
 const SNAPSHOT_STATES = {
   queued: ['已排队', 'queued'], running: ['处理中', 'running'], waiting: ['等待审批', 'waiting'],
-  work_waiting: ['等待继续', 'waiting'], device_waiting: ['等待设备', 'waiting'], awaiting_review: ['等待验收'],
+  work_waiting: ['等待继续', 'waiting'], device_waiting: ['等待设备', 'waiting'], timer_waiting: ['等待重试', 'waiting'], awaiting_review: ['等待验收'],
   work_active: ['执行中', 'running'], completed: ['已完成'],
   failed: ['失败'], cancelled: ['已取消'], interrupted: ['已中断'],
 };
@@ -1092,6 +1197,11 @@ let sessionStorageKey = 'artoriasSession';
 (async () => {
   setupInlineSelects();
   const settings = await bootstrap();
+  const automationsLink = document.getElementById('automationsSettings');
+  if (automationsLink) {
+    automationsLink.hidden = false;
+    automationsLink.onclick = () => window.location.assign('/automations');
+  }
   const chooseWorkspaceToPublish = setupWorkspace(() => sessionId, handle, settings.native_folder_picker);
   const user = await setupAccount(chooseWorkspaceToPublish);
   if (isCloud()) sessionStorageKey = 'artoriasCloudSession:' + user.id;

@@ -9,7 +9,7 @@ from artorias_runtime.tools.schemas.step import (
     FinishStep as FinishStep,
     Milestone as Milestone,
 )
-from artorias_runtime.tools.schemas.work import WorkProposal
+from artorias_runtime.tools.schemas.work import ToolGroup, WorkProposal
 
 
 class SelfAssessment(PlanObject):
@@ -118,6 +118,13 @@ class StepSpec(PlanObject):
 
 
 class PlannedStep(PlanObject):
+    @model_validator(mode="after")
+    def check_executor_access(self):
+        if self.work_proposal and any(u.executor_type=='computer_use' for u in self.work_proposal.units):
+            if self.allowed_tool_groups is not None and 'computer_use' not in self.allowed_tool_groups:
+                raise ValueError('A computer_use unit requires computer_use in the step permissions')
+        return self
+
     work_proposal: WorkProposal | None = Field(default=None, description="已能明确拆分本步骤的执行单元时填写。需要探索后才能拆分时省略。")
     key: Text = Field(description="本计划内唯一的步骤键，供依赖字段引用。")
     step_spec: StepSpec = Field(description="本步骤的目标、临时约束与验收规则。")
@@ -126,7 +133,7 @@ class PlannedStep(PlanObject):
     )
     input_locations: list[LocationIntent] = Field(default_factory=list, description="当前用户交互明确指定或可确定的输入文件或操作目录。")
     output_target: LocationIntent | None = Field(default=None, description="当前用户交互明确指定或可确定的输出文件或目录。")
-    allowed_tool_groups: list[Literal["project_read", "project_write", "execution"]] | None = Field(default=None, description="仅允许本步所需的工具组。只读步骤可指定 project_read。")
+    allowed_tool_groups: list[ToolGroup] | None = Field(default=None, description="仅允许本步所需的工具组。只读步骤可指定 project_read。")
 
 
 

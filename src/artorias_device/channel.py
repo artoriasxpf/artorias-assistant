@@ -13,7 +13,7 @@ import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from artorias_shared.device_channel import MAX_FRAME_BYTES, READ, WRITE, pack, unpack, websocket_url
+from artorias_shared.device_channel import CUR_OPERATIONS, MAX_FRAME_BYTES, READ, WRITE, pack, unpack, websocket_url
 from artorias_shared.execution.models import DirectoryAccessError
 from artorias_shared.execution.workspace import WorkspaceJob
 from artorias_shared.workspace import UnsupportedCapability, WorkspaceContext
@@ -28,6 +28,7 @@ class Device:
         self.data = Path(config['data']).resolve()
         self.data.mkdir(parents=True,exist_ok=True)
         self.runner = build_runner(config)
+        self.cur = None
         self.path = self.data/'runner.sqlite'
         journal = SQLiteWorkspaceJournal(self.path)
         self.connector = DeviceWorkspaceConnector(journal,runner_data=self.data)
@@ -35,21 +36,25 @@ class Device:
             db.execute("""CREATE TABLE IF NOT EXISTS delivery_receipts (
                 request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT, acknowledged INTEGER DEFAULT 0)""")
 
+    def open_workspace(self, wid, context):
+        entry = self.config['workspaces'][wid]
+        access = entry.get('access') if isinstance(entry, dict) else 'write'
+        if access not in ('read', 'write'):
+            raise PermissionError('设备工作空间未授权')
+        root = Path(entry['root'] if isinstance(entry, dict) else entry)
+        if not root.is_absolute() or root.resolve() != root or root.is_relative_to(self.data) or self.data.is_relative_to(root):
+            raise ValueError('设备工作空间根目录无效')
+        workspace = dict(id=wid, kind=self.config['kind'], location_id=self.config['location_id'],
+                         root=str(root), blob_root=str(self.data/'blobs'), create_root=False)
+        return self.connector.open(workspace, WorkspaceContext(**context)), access
+
     def file_operation(self, payload):
         operation = payload['method']
         if operation not in READ | WRITE:
             raise UnsupportedCapability(operation)
-        wid = payload['workspace_id']
-        entry = self.config['workspaces'][wid]
-        access = entry.get('access') if isinstance(entry,dict) else 'write'
-        if access not in ('read','write') or (operation in WRITE and access != 'write'):
+        fs, access = self.open_workspace(payload['workspace_id'], payload['context'])
+        if operation in WRITE and access != 'write':
             raise PermissionError('此设备未授权修改工作空间')
-        root = Path(entry['root'] if isinstance(entry,dict) else entry)
-        if not root.is_absolute() or root.resolve()!=root or root.is_relative_to(self.data) or self.data.is_relative_to(root):
-            raise ValueError('设备工作空间根目录无效')
-        workspace = dict(id=wid,kind=self.config['kind'],location_id=self.config['location_id'],
-                         root=str(root),blob_root=str(self.data/'blobs'),create_root=False)
-        fs = self.connector.open(workspace, WorkspaceContext(**payload['context']))
         if operation == 'change_content':
             change_id, version = payload['args']
             record = fs.journal.committed(change_id,fs.session,str(fs.root))
@@ -76,6 +81,10 @@ class Device:
             return await self.runner.cancel(body['execution_id'])
         if op == 'workspace':
             return await asyncio.to_thread(self.file_operation,body)
+        if op in CUR_OPERATIONS:
+            if self.cur is None:
+                raise PermissionError('Device CUR is disabled')
+            return self.cur.execute(op, body)
         raise ValueError('未知设备操作')
 
     async def receive(self, msg):
@@ -167,7 +176,8 @@ class Device:
                 else:
                     raise ValueError('Unknown Gateway device frame')
 
-        await send({'type': 'hello', 'bash': 'bash' in caps['commands'], 'live': bool(caps['live_modes'])})
+        await send({'type': 'hello', 'bash': 'bash' in caps['commands'], 'live': bool(caps['live_modes']),
+                    'cur_browser': self.cur is not None})
         async def replay_receipts():
             with closing(sqlite3.connect(self.path)) as db:
                 pending = db.execute('SELECT request_id,receipt FROM delivery_receipts WHERE receipt IS NOT NULL AND acknowledged=0').fetchall()
@@ -223,7 +233,8 @@ class Device:
             return True
         caps = self.runner.capabilities()
         response = await client.get(f'/devices/{location}/next', params={
-            'bash': 'bash' in caps['commands'], 'live': bool(caps['live_modes'])})
+            'bash': 'bash' in caps['commands'], 'live': bool(caps['live_modes']),
+            'cur_browser': self.cur is not None})
         response.raise_for_status()
         if msg := response.json():
             await self.receive(msg)
@@ -247,46 +258,58 @@ async def serve(config, *, on_connection=None):
         with closing(sqlite3.connect(device.path)) as db, db:
             db.execute('UPDATE delivery_receipts SET receipt=? WHERE receipt IS NULL',
                        (json.dumps({'status':409,'body':{'detail':'设备中断，操作结果需核对'}}),))
-        token = config.get('device_token') or os.environ[config['token_env']]
-        headers = {'Authorization': 'Bearer ' + token}
-        if transport == 'http':
-            async with httpx.AsyncClient(base_url=url, trust_env=False, headers=headers) as client:
-                delay = 1
-                while True:
-                    try:
-                        busy = await device.sync(client)
-                        delay = 1
-                        if not busy:
-                            await asyncio.sleep(.5)
-                    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
-                            raise
-                        await asyncio.sleep(delay)
-                        delay = min(15, 2*delay)
+        if os.getenv('ARTORIAS_DEVICE_CUR_ENABLED') == '1':
+            from .cur.model import ModelConfig
+            from .cur.remote import RemoteCurDevice
+            device.cur = RemoteCurDevice(device, ModelConfig.from_env())
+            async with device.cur.running():
+                await serve_channel(device, transport, url, on_connection)
         else:
-            address = websocket_url(url.rstrip('/') + f"/devices/{config['location_id']}/ws")
+            await serve_channel(device, transport, url, on_connection)
+
+
+async def serve_channel(device, transport, url, on_connection):
+    config = device.config
+    token = config.get('device_token') or os.environ[config['token_env']]
+    headers = {'Authorization': 'Bearer ' + token}
+    if transport == 'http':
+        async with httpx.AsyncClient(base_url=url, trust_env=False, headers=headers) as client:
             delay = 1
             while True:
                 try:
-                    async with connect(address, additional_headers=headers, proxy=None,
-                                       max_size=MAX_FRAME_BYTES, open_timeout=10) as socket:
-                        started = time.monotonic()
-                        if on_connection:
-                            on_connection(True)
-                        try:
-                            await device.socket_session(socket)
-                        finally:
-                            if on_connection:
-                                on_connection(False)
-                            if time.monotonic() - started > 10:
-                                delay = 1
-                except InvalidStatus as exc:
-                    if exc.response.status_code in (401, 403, 404):
+                    busy = await device.sync(client)
+                    delay = 1
+                    if not busy:
+                        await asyncio.sleep(.5)
+                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
                         raise
-                except (OSError, TimeoutError, ConnectionClosed):
-                    pass
-                await asyncio.sleep(delay)
-                delay = min(15, 2*delay)
+                    await asyncio.sleep(delay)
+                    delay = min(15, 2*delay)
+    else:
+        address = websocket_url(url.rstrip('/') + f"/devices/{config['location_id']}/ws")
+        delay = 1
+        while True:
+            try:
+                async with connect(address, additional_headers=headers, proxy=None,
+                                   max_size=MAX_FRAME_BYTES, open_timeout=10) as socket:
+                    started = time.monotonic()
+                    if on_connection:
+                        on_connection(True)
+                    try:
+                        await device.socket_session(socket)
+                    finally:
+                        if on_connection:
+                            on_connection(False)
+                        if time.monotonic() - started > 10:
+                            delay = 1
+            except InvalidStatus as exc:
+                if exc.response.status_code in (401, 403, 404):
+                    raise
+            except (OSError, TimeoutError, ConnectionClosed):
+                pass
+            await asyncio.sleep(delay)
+            delay = min(15, 2*delay)
 
 
 def main():

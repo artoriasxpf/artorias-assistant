@@ -7,7 +7,10 @@ from pathlib import Path
 
 def export_legacy(data, session, destination):
     data, destination = Path(data).resolve(), Path(destination).expanduser().resolve()
-    with sqlite3.connect(f'{(data/"app.sqlite").as_uri()}?mode=ro', uri=True) as c:
+    journal = data / 'workspace.sqlite'
+    if not journal.is_file():
+        journal = data / 'app.sqlite'
+    with sqlite3.connect(f'{journal.as_uri()}?mode=ro', uri=True) as c:
         rows = c.execute('''SELECT path,after_hash FROM changes WHERE session=? AND rowid IN
             (SELECT MAX(rowid) FROM changes WHERE session=? GROUP BY path)''', (session,session)).fetchall()
     contents = []

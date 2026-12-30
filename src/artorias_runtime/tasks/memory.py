@@ -61,6 +61,8 @@ def refresh(c, task_id, search):
         )
     ):
         status = "needs_review"
+    if status == "done" and (notify := getattr(c, "on_task_done", None)):
+        notify(c, task_id)
     inputs = [task["goal"], json.loads(task["constraints"]), rules, status, progress]
     fingerprint = digest(dump(inputs))
     parts = [task["goal"], status]

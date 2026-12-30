@@ -1,7 +1,6 @@
 from artorias_runtime.tasks.models import GroupedPlan
 from task_fixtures import PlannerModelStub
 from task_fixtures import plan_item, submission, finish_message
-from artorias_device.storage.journal import SQLiteWorkspaceJournal
 import asyncio
 import json
 import pytest
@@ -96,7 +95,6 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
     import artorias_runtime.agent.service as module
-    from artorias_device.workspace.local_workspace import DeviceWorkspaceFiles
     model_requests = []
     class Model(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):return self
@@ -117,7 +115,7 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
             {'key': 'a', 'step_spec': {'goal': '写 A'}},
             {'key': 'b', 'step_spec': {'goal': '写 B'}, 'depends_on': ['a']},
         ]}])
-    from artorias_local_app.bootstrap import create_engine
+    from artorias_local_app.bootstrap import create_engine, create_workspace
     runtime=TaskRuntime(tmp_path,db,engine=create_engine(tmp_path,db),planner=planner)
     async def collect():return [event async for event in runtime.execute(r)]
     events=asyncio.run(collect())
@@ -130,7 +128,7 @@ def test_two_tasks_with_actual_deepagents(tmp_path, monkeypatch):
     assert [p['stage'] for kind, p in (
         (row['kind'], json.loads(row['payload'])) for row in db.events(r['session'],0)
     ) if kind == 'model.started'][-1] == 'final_reply'
-    ws=DeviceWorkspaceFiles(tmp_path/'blobs',SQLiteWorkspaceJournal(db.path),r['session'],r['id'])
+    ws=create_workspace(db,r['session'])
     assert ws.read('a.txt')=='A' and ws.read('b.txt')=='B'
 
 def test_essential_budget_fails_without_snapshot(tmp_path):

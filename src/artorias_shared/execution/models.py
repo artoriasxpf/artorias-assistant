@@ -32,6 +32,8 @@ MAX_COMMAND_BYTES = 16 * 1024
 
 
 class ExecutionDirectories(BaseModel):
+    artifact_paths: list[str] = Field(default_factory=list, max_length=8,
+        description='Optional output files relative to the workspace root, up to 8. Use only in workspace_rw. Successful execution publishes versioned copies and returns artifact IDs.')
     read_roots: list[str] = Field(default_factory=list, max_length=16,
                                   description='Additional absolute local directories to read. Listed in the execution approval.')
     write_roots: list[str] = Field(default_factory=list, max_length=16,
@@ -42,7 +44,14 @@ class ExecutionDirectories(BaseModel):
     def validate_roots(cls, values):
         return absolute_directories(values)
 
+    @field_validator('artifact_paths')
+    @classmethod
+    def validate_outputs(cls, values):
+        return list(dict.fromkeys(safe_relative(path) for path in values))
+
     def validate_execution_roots(self):
+        if self.artifact_paths and self.mode != 'workspace_rw':
+            raise ValueError('artifact_paths requires workspace_rw')
         if self.write_roots and self.mode != 'workspace_rw':
             raise ValueError('write_roots 仅用于 workspace_rw')
 
@@ -57,7 +66,7 @@ class PythonRequest(ExecutionDirectories):
     working_directory: str | None = None
     environment: Literal['python-default'] = 'python-default'
     dependencies: list[str] = Field(default_factory=list, max_length=32)
-    timeout_seconds: int = Field(default=120, ge=1, le=300)
+    timeout_seconds: int = Field(default=120, ge=1, le=3600)
 
     @model_validator(mode='after')
     def validate_entrypoint(self):
@@ -85,7 +94,7 @@ class CommandRequest(ExecutionDirectories):
     command: str = Field(min_length=1, description='Bash command text; executed as bash -c.')
     mode: Literal['workspace_ro', 'workspace_rw'] = 'workspace_ro'
     working_directory: str | None = None
-    timeout_seconds: int = Field(default=120, ge=1, le=300)
+    timeout_seconds: int = Field(default=120, ge=1, le=3600)
     justification: str = Field(default='', max_length=2000)
 
     @model_validator(mode='after')

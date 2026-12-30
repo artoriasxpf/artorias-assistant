@@ -12,7 +12,7 @@ EVIDENCE_DESCRIPTION = (
 
 class Delivery(SchemaObject):
     artifact_id: Text = Field(
-        description='Required ID from the tool result. Use a published artifact_id or a committed change_id.',
+        description='Required ID from the tool result. Use a published artifact_id or a committed change_id, including screenshots and downloads. Verified files are linked automatically.',
     )
     role: Text = Field(description='Required stable file role, unique within the submission. Reuse it for updates. Match wait_for.artifact_role when review is required. response is reserved for final_text.')
 

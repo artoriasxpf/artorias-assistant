@@ -140,6 +140,10 @@ class DeviceWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, WorkspaceA
     def head(self, path):
         return digest(self._snapshot(path)[0])
 
+    def file_event_snapshot(self, directory, suffix):
+        from .file_events import snapshot
+        return snapshot(self.root, directory, suffix)
+
     def files(self):
         return self.files_under('.')
 
@@ -276,6 +280,12 @@ class DeviceWorkspaceFiles(WorkspaceFilesPort, WorkspaceAnalysisPort, WorkspaceA
         if data is None:
             return None
         return FilesystemBlobStore(self.blobs,self._atomic).put(data).sha256
+
+    def change_content(self, change_id, version):
+        row = self.journal.committed(change_id, self.session, str(self.root))
+        if not row or not version or version not in (row["before_hash"], row["after_hash"]):
+            raise KeyError(change_id)
+        return self._blob(version)
 
     def _blob(self, h):
         if h is None:

@@ -111,6 +111,11 @@ def user_app(commands, identities, lifespan=None):
         return Response(evidence['content'], media_type=evidence['media_type'],
                         headers={'X-Content-Type-Options': 'nosniff'})
 
+    @api.get('/api/sessions/{sid}/artifacts/{ref}')
+    def workspace_artifact(sid: str, ref: str):
+        from .app import artifact_response
+        return artifact_response(commands.workspace_artifact(sid, ref))
+
     @api.get('/api/sessions/{sid}/executions/{eid}/artifacts/{aid}')
     def artifact(sid: str, eid: str, aid: str):
         return Response(commands.artifact(sid, eid, aid), media_type='application/octet-stream',
@@ -153,5 +158,8 @@ def user_app(commands, identities, lifespan=None):
     @api.post('/api/sessions/{sid}/execution-steps/{step_id}/resume')
     def resume(sid: str, step_id: str, body: WorkResume):
         return commands.resume_execution(sid,step_id,body.generation,body.additional_calls,body.request_key)
+    if hasattr(commands,"automations"):
+        from artorias_runtime.automations.http import router
+        api.include_router(router(commands.automations,prefix="/api"))
     app.include_router(api)
     return app

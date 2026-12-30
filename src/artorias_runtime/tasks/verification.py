@@ -25,7 +25,10 @@ def claim_scope(spec, rules):
 def _evidence_candidates(store, run, task_id, step_key):
     """Enumerate eligible receipts without opening file blobs."""
     tables = {row["name"] for row in store.query("SELECT name FROM sqlite_master WHERE type='table'")}
-    if {"resource_changes", "workspace_operations"} <= tables:
+    if evidence := getattr(store, "workspace_evidence", None):
+        for change in evidence(run["session"], run["id"], task_id, step_key):
+            yield change["id"], "change_id", change
+    elif {"resource_changes", "workspace_operations"} <= tables:
         changes = store.query(
             """SELECT o.id,o.path,o.after_hash,r.blob_root FROM workspace_operations o
                JOIN resource_changes r ON r.change_id=o.id
@@ -35,6 +38,20 @@ def _evidence_candidates(store, run, task_id, step_key):
                AND o.after_hash IS NOT NULL ORDER BY o.rowid""", (run["id"], run["session"], task_id, step_key))
         for change in changes:
             yield change["id"], "change_id", change
+
+    if "gateway_file_changes" in tables:
+        for change in store.query("""SELECT id,path,after_hash,workspace_id FROM gateway_file_changes
+            WHERE session=? AND run=? AND task_id=? AND step_key=? AND after_hash IS NOT NULL
+            ORDER BY rowid""", (run["session"],run["id"],task_id,step_key)):
+            yield change["id"], "change_id", change
+
+    if evidence := getattr(store, "cur_evidence", None):
+        for row in evidence(run["session"],run["id"],task_id,step_key):
+            yield row["id"], "browser_observation", row
+
+    if state := getattr(store, 'browser_state', None):
+        for row in state.observations(run["session"], run["id"], task_id, step_key):
+            yield row["id"], "browser_observation", row
 
     if "python_executions" not in tables:
         return
@@ -49,7 +66,7 @@ def _evidence_candidates(store, run, task_id, step_key):
             published = {item["artifact_id"]: item for item in result.get("published", [])}
             for item in result.get("artifacts", []):
                 aid = item["id"]
-                if aid in published and item["action"] == "write":
+                if aid in published and published[aid]["change_id"] != aid and item["action"] == "write":
                     yield aid, "artifact_id", {
                         "path": item["path"], "version": item["sha256"], "execution_id": row["id"],
                         "change_id": published[aid]["change_id"],
@@ -67,13 +84,28 @@ def available_evidence(store, run, task_id, step_key):
         item = {"ref": ref, "type": kind}
         if kind == "execution_id":
             item["status"] = receipt["execution_status"]
+        elif kind == "browser_observation":
+            item.update(url=receipt["url"], title=receipt["title"])
         else:
             item["path"] = receipt["path"]
         items.append(item)
     return items
 
 
-def _verified_file(store, ref, kind, receipt):
+def _verified_file(store, ref, kind, receipt, *, registry=None, session=None):
+    if registry is not None:
+        from artorias_runtime.workspace.artifacts import read
+        version = receipt["after_hash"] if kind=="change_id" else receipt["version"]
+        cid = ref if kind=="change_id" else receipt["change_id"]
+        file = read(store, registry, session, cid, expected=version)
+        verified = dict(artifact_id=ref, change_id=cid, version=version, path=receipt["path"],
+                        workspace_id=file["workspace_id"], size_bytes=file["size_bytes"])
+        if kind=="artifact_id":
+            verified["execution_id"]=receipt["execution_id"]
+        return verified
+    if kind=="change_id" and "blob_root" not in receipt:
+        raise ValueError("Remote verification requires a workspace connector")
+    # Compatibility for legacy local verification without an injected registry.
     if kind == "change_id":
         version = receipt["after_hash"]
         path = Path(receipt["blob_root"]) / version
@@ -88,7 +120,7 @@ def _verified_file(store, ref, kind, receipt):
     return evidence
 
 
-def resolve(store, run, step, result):
+def resolve(store, run, step, result, *, registry=None):
     evidence = {
         "response": {
             "artifact_id": "response",
@@ -108,10 +140,14 @@ def resolve(store, run, step, result):
     if requested:
         for ref, kind, receipt in _evidence_candidates(store, run, step["task"], step["key"]):
             allowed_refs.add(ref)
-            if kind != "execution_id":
+            if kind == "browser_observation":
+                if ref in references:
+                    evidence[ref] = dict(role="browser_observation", observation_id=ref,
+                                         version=receipt["digest"], url=receipt["url"], title=receipt["title"])
+            elif kind != "execution_id":
                 published_ids.add(ref)
                 if ref in requested:
-                    evidence[ref] = _verified_file(store, ref, kind, receipt)
+                    evidence[ref] = _verified_file(store, ref, kind, receipt, registry=registry, session=run["session"])
             elif ref in references and ref not in evidence:
                 evidence[ref] = {
                     "role": "execution",
@@ -147,7 +183,7 @@ def resolve(store, run, step, result):
             for j, ref in enumerate(entry.evidence_refs):
                 if ref not in evidence:
                     issues.append(field_issue((group, i, "evidence_refs", j), "unknown_evidence",
-                        "正文用 response，也可直接引用本次已提交的写入变更 ID、已发布的产物 ID 或本步已结束的执行回执 ID。自然语言写入 text。",
+                        "正文用 response，也可直接引用本次已提交的写入变更 ID、已发布的产物 ID 、本步浏览器观察 ID 或本步已结束的执行回执 ID。自然语言写入 text。",
                         actual=ref, allowed=allowed_refs, item=entry.key if group == "milestones" else entry.id))
 
     valid_deliveries = published_ids & delivery_refs
@@ -177,8 +213,8 @@ def resolve(store, run, step, result):
     return evidence, rules, local
 
 
-def assess(store, run, step, result):
-    evidence, rules, local = resolve(store, run, step, result)
+def assess(store, run, step, result, *, registry=None):
+    evidence, rules, local = resolve(store, run, step, result, registry=registry)
     assessments = []
     for claim in result.criterion_claims:
         rule = local.get(claim.id) or rules[claim.id]

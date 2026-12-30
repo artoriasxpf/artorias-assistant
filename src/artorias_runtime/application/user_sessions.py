@@ -98,6 +98,10 @@ class UserCommands:
             raise ValueError('备份内容校验失败')
         return data
 
+    def workspace_artifact(self, sid, ref):
+        from artorias_runtime.workspace.artifacts import read
+        return read(self.store, self._workspace_registry(sid), sid, ref)
+
     def artifact(self, sid, execution_id, artifact_id):
         from artorias_runtime.storage.executions import ExecutionRepository
         from artorias_shared.workspace import UnsupportedCapability
@@ -110,6 +114,9 @@ class UserCommands:
                      if item['id'] == artifact_id and item['action'] == 'write'), None)
         if item is None:
             raise KeyError(artifact_id)
+        if any(p['artifact_id']==artifact_id for p in row['result'].get('published', [])):
+            from artorias_runtime.workspace.artifacts import read
+            return read(self.store, self._workspace_registry(sid), sid, artifact_id, expected=item['sha256'])['content']
         if 'runner' in row['plan']:
             raise UnsupportedCapability('remote_execution_artifact')
         for name in (execution_id, artifact_id):
@@ -128,7 +135,9 @@ class UserCommands:
         reference = row['evidence_ref']
         if evidence is None:
             return {'content': row['result'], 'media_type': 'text/plain'}
-        if execution_id := evidence.get('execution_id'):
+        if evidence.get('change_id'):
+            data = self.change_content(sid, evidence['change_id'], row['evidence_version'])
+        elif execution_id := evidence.get('execution_id'):
             data = self.artifact(sid, execution_id, reference)
         else:
             data = self.change_content(sid, reference, row['evidence_version'])

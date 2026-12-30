@@ -5,8 +5,9 @@ from typing import Literal
 from pydantic import Field, field_validator
 
 from artorias_runtime.tools.schemas.common import SchemaObject, Text
+from artorias_runtime.tools.schemas.work import ToolGroup
 
-from .models import GroupedPlan, LocationIntent, Plan
+from .models import GroupedPlan, LocationIntent, Plan, WorkProposal
 
 
 class DraftVerification(SchemaObject):
@@ -99,6 +100,7 @@ class DraftStepSpec(SchemaObject):
 
 
 class DraftStep(SchemaObject):
+    work_proposal: WorkProposal | None = Field(default=None, description='Optional execution DAG. For known UI work include one computer_use unit per independent browser workflow and separate main_agent units for data processing. Omit for simple non-UI tasks.')
     key: Text = Field(description="Required. Unique step key across this plan, used in dependency references.")
     step_spec: DraftStepSpec = Field(description="Required. Goal, constraints, and acceptance conditions for this step.")
     depends_on: list[str] = Field(
@@ -108,7 +110,7 @@ class DraftStep(SchemaObject):
         description="Required. Input locations established in the conversation. Use [] if none are established.",
     )
     output_target: LocationIntent | None = Field(default=None, description="Known output location. Omit when unspecified.")
-    allowed_tool_groups: list[Literal["project_read", "project_write", "execution"]] | None = Field(
+    allowed_tool_groups: list[ToolGroup] | None = Field(
         default=None, description="Restrict the step to the listed tool groups. Omit to use the default policy. Use project_read for read-only work.",
     )
 

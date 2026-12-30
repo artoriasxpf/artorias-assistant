@@ -1,8 +1,7 @@
 """Device-owned SQLite operation journal, usable without importing the server.
 
-The all-in-one profile points this adapter at the existing app.sqlite to retain
-atomic file journal/event commits and compatibility. A standalone device may
-use its own database; network replication of these records is not implemented.
+Local and Gateway-connected devices keep this journal in their device data.
+Runtime can consume journal records through a workspace adapter.
 """
 import json
 import sqlite3
@@ -119,6 +118,13 @@ class SQLiteWorkspaceJournal:
     def find_change(self, change_id, session_id):
         rows = self._query('SELECT o.*,r.backend,r.location_id,r.blob_root,r.task_id,r.workspace_id FROM workspace_operations o LEFT JOIN resource_changes r ON r.change_id=o.id WHERE o.id=? AND o.session=?', (change_id,session_id))
         return rows[0] if rows else None
+
+    def evidence(self, session, run, task, step, *, include_unscoped=False):
+        return self._query("""SELECT o.id,o.path,o.after_hash,r.blob_root FROM workspace_operations o
+            JOIN resource_changes r ON r.change_id=o.id
+            WHERE o.session=? AND o.run=? AND r.task_id=? AND o.status='committed'
+            AND o.after_hash IS NOT NULL AND (r.step_key=? OR (r.step_key IS NULL AND ?))
+            ORDER BY o.rowid""", (session, run, task, step, include_unscoped))
 
     def list_changes(self, session_id):
         rows = self._query('''SELECT c.*, o.move_data FROM changes c

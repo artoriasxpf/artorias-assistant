@@ -11,6 +11,8 @@ from artorias_shared.execution.models import CommandRequest, PythonRequest
 class WorkspaceExecutionArguments(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
+    artifact_paths: list[str] = Field(default_factory=list, max_length=8,
+        description='Optional output files relative to the workspace root, up to 8. Use only in workspace_rw. Successful execution publishes versioned copies and returns artifact IDs.')
     tool_call_id: Annotated[str, InjectedToolCallId, Field(description='Runtime-injected identifier for approval and results.')]
     mode: Literal['workspace_ro', 'workspace_rw'] = Field(
         default='workspace_ro',
@@ -20,7 +22,7 @@ class WorkspaceExecutionArguments(BaseModel):
         default=None, description='Optional workspace-relative working directory. Defaults to the workspace root.',
     )
     timeout_seconds: int = Field(
-        default=120, ge=1, le=300, description='Default 120. Maximum execution time in seconds.',
+        default=120, ge=1, le=3600, description='Default 120. Maximum execution time in seconds. Local background runner supports up to 3600; other runners up to 300.',
     )
     read_roots: list[str] = Field(
         default_factory=list, max_length=16,

@@ -49,6 +49,10 @@ def create_app():
         def cloud_home():
             return FileResponse(web / 'index.html')
 
+        @app.get('/automations')
+        def automation_page():
+            return FileResponse(web/'automations.html')
+
         @app.get('/bootstrap')
         def bootstrap():
             return JSONResponse({'deployment': 'cloud'}, headers={'Cache-Control': 'no-store'})
@@ -61,5 +65,6 @@ def create_app():
     data = data_directory()
     store = Store(data / 'app.sqlite')
     store.bind_identity_mode(False)
-    return create_http_app(data, store, RuntimeCommandClient(client),
+    commands = RuntimeCommandClient(client)
+    return create_http_app(data, store, commands, workspace_client=commands,
                            web_root=Path(artorias_web.__file__).parent, lifespan=lifespan)

@@ -50,10 +50,13 @@ class Permissions:
             """)
 
     def active_grants(self, session):
-        return self.store.query(
+        grants = self.store.query(
             'SELECT * FROM permission_grants WHERE session_id=? AND revoked_at IS NULL ORDER BY created_at',
             (session,),
         )
+        if state := getattr(self.store, 'browser_state', None):
+            grants.extend(state.active_grants(session))
+        return grants
 
     def revoke(self, session, grant_id):
         with self.store.tx() as db:
@@ -62,7 +65,10 @@ class Permissions:
                    WHERE id=? AND session_id=? AND revoked_at IS NULL""",
                 (grant_id, session),
             )
-            return {'revoked': bool(updated.rowcount)}
+        if updated.rowcount:
+            return {'revoked': True}
+        state = getattr(self.store, 'browser_state', None)
+        return {'revoked': bool(state and state.revoke(session, grant_id))}
 
     def matching(self, session, resource):
         candidates = self.store.query(

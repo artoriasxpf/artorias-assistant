@@ -5,6 +5,7 @@ READ_TOOLS = frozenset({'project_tree', 'project_list', 'project_read', 'project
 WRITE_TOOLS = frozenset({'project_write', 'project_edit', 'project_delete', 'project_move',
                          'project_mkdir', 'project_change_apply'})
 EXECUTION_TOOLS = frozenset({'run_python', 'run_command'})
+CUR_TOOLS = frozenset({"delegate_computer_use"})
 
 
 def step_tools(tools, groups):
@@ -18,4 +19,8 @@ def step_tools(tools, groups):
         allowed.update(WRITE_TOOLS)
     if 'execution' in groups:
         allowed.update(EXECUTION_TOOLS)
+    if 'computer_use' in groups:
+        allowed.update(CUR_TOOLS)
+    if groups & {'computer_use','browser','execution','project_write','project_read'}:
+        allowed.add('artifact_read')
     return [item for item in tools if item.name in allowed]

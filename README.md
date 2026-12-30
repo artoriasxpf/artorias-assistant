@@ -8,6 +8,28 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 
 云端同机双 Runtime、设备连接方式与验收命令见[拆分部署手册](deploy/cloud/README.md)。
 
+## 本地浏览器（CUR）
+
+默认关闭。安装 Chromium 并在 .env 中配置站点白名单：
+
+```bash
+uv run --locked --extra browser playwright install chromium
+# .env: ARTORIAS_CUR_ENABLED=1，另设 ARTORIAS_CUR_BASE_URL、ARTORIAS_CUR_MODEL、ARTORIAS_CUR_API_KEY
+# .env: ARTORIAS_BROWSER_SECURITY_MODE=balanced
+# .env: ARTORIAS_BROWSER_ORIGINS=https://example.com
+uv run --locked --extra memory --extra browser --env-file .env artorias-assistant --memory managed
+```
+
+启用浏览器后默认使用 **balanced**。白名单管理主页面，新站点按工作单元审批，页面的公网 HTTPS 资源、iframe 和播放接口自动加载。**若需保持原来的全请求白名单，请显式设置 strict**。open 允许直接浏览公网 HTTPS，建议仅用于匿名浏览。三种模式均保留文件上传审批。详见阶段 2.1 设计。
+
+网页交互由本地 CUR 的 `computer_use` 单元执行。每个工作单元使用独立浏览器 Profile。需要手动登录时设置 `ARTORIAS_BROWSER_HEADLESS=0`，通过接管审批进入专用窗口。详见 [CUR 本地配置](docs/design/cua/10-local-cur-implementation.md)。
+
+使用 macOS App（`apps/macos/build.sh`）时，构建脚本会同步 `browser` extra 并安装 Playwright Chromium；配置 CUR 模型、`ARTORIAS_CUR_ENABLED=1` 和站点白名单后重启 App。
+
+在 macOS 上，新浏览器会话自动读取系统的安全网页代理（HTTPS）或 SOCKS 代理。系统未启用这两类代理时直连。PAC 和自动代理发现当前会返回明确错误。三种模式均保留检测到的固定系统代理和绕过列表，代理请求保留目标域名，由代理决定解析和分流。此时最终出口由代理控制。仅在未检测到系统代理的 Balanced/Open 模式下使用本地 CONNECT 检查。
+
+`ARTORIAS_BROWSER_ORIGINS` 支持逗号分隔的精确来源和 HTTPS 子域通配规则。例如，`https://example.com,https://*.example.com` 允许主域和各级子域的默认 HTTPS 端口。其他主域和非默认端口需要单独授权。
+
 ## 使用外部 Memory 启动
 
 本地开发需要 Python 3.11+ 和 uv。默认以两个进程运行 Assistant 和 Memory Service。
@@ -44,6 +66,10 @@ Artorias Assistant 是基于 Deep Agents 的单用户个人助理。它提供网
 - **Task 和 Work Plan**。Task Plan 建立步骤依赖。普通依赖等待前置步骤完成，用户确认依赖等待指定交付版本验收通过。较大的步骤可拆为多个工作单元，按依赖调度，汇总后交付。关键词召回由 Search 索引提供。[Task 设计](docs/design/task/task_design.md) · [通用 Work Plan](docs/design/task/general_task_work_plan.md)
 - **工作区文件**。支持工作区相对路径、授权的本机绝对路径和 `workspace://ID/path`。可通过 `project_tree` 浏览、`project_list` 完整列出直属条目及文件大小，也可清点、搜索、分页读取、编辑、移动和保存变更。已绑定工作区内可直接读写。当前步骤从用户交互确定的外部本机位置可直接读取，写入与删除需要已有授权或审批。macOS 可用系统窗口选择本机目录。默认云端逻辑空间由当前服务的数据目录托管。[工作区设计](docs/design/workspace/workspace_design.md) · [文件工具](docs/design/workspace/project_tooling.md)
 - **脚本与命令**。Python 接受脚本路径或内联代码；`run_python` 与 `run_command` 均使用就地执行，默认 `workspace_ro`，需要修改时显式用 `workspace_rw`。`run_command` 在 macOS Seatbelt 下执行 `bash -c`，默认关闭（`ARTORIAS_COMMAND_SHELL=0`）；开启后每次调用需授权，审批卡展示命令、可执行文件、读写目录和超时。就地执行在授权允许的范围内操作原目录。[run_command 与授权设计](docs/design/execution/run_command_authorization.md) · [本地执行与远程 Runner](docs/design/execution/local_agent_execution.md)
+
+Main Agent 本地与云端共享独立常驻及持久化事件触发能力，通过本地或云端 Web 的设置或 macOS 助理菜单打开「常驻与自动化」。详见[常驻服务](docs/design/cua/03-resident.md)及[公共事件接入层](docs/design/cua/08-event-intake.md)。
+
+本地常驻与计算机操作的架构评估、阶段设计和验收进度见 [CUA 改造计划](docs/design/cua/README.md)。
 
 ## 项目结构
 
